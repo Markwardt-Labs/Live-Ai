@@ -104,7 +104,7 @@ public sealed class Prompter : IPrompter
     }
 
     private Prompter(IPromptSessionStore store, ITurnRunner runner, ILogger? logger, TimeProvider time, StrongBox<PromptEnvironment> current)
-        : this(store, new PromptSessionOpener(store, runner, new PromptToolHost(), new PromptLibraryTools(null, time), logger, time, () => current.Value!.ImageGeneration), runner, time, null, current)
+        : this(store, new PromptSessionOpener(store, runner, new PromptToolHost(), new PromptLibraryTools(null, time, () => current.Value!.ToolProcesses), logger, time, () => current.Value!.ImageGeneration, () => current.Value!.ToolProcesses), runner, time, null, current)
     {
     }
 

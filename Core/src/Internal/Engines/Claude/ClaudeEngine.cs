@@ -11,6 +11,9 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
     private readonly PromptNotices notices = new();
 
+    private readonly IConfinement confinement = new Confinement();
+    private readonly IClaudeMemory memory = new ClaudeMemory();
+
     private readonly string[] access = ["--permission-mode", "dontAsk", "--tools", string.Empty];
 
     private readonly string projects = Path.Combine(configFolder ?? Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude"), "projects");
@@ -750,8 +753,10 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     private ProcessStartInfo Start(PromptEngineStart given, bool persistent)
     {
         ProcessStartInfo start = new(command) { WorkingDirectory = given.WorkingFolder };
+        bool guarded = given.IsSandboxed || given.IsUntrusted;
+        string[] sources = guarded ? ["--setting-sources", "user", "--add-dir", memory.Prepare(given.WorkingFolder)] : [];
 
-        foreach (string argument in (string[])["-p", .. persistent ? (string[])["--input-format", "stream-json", "--replay-user-messages"] : [], "--output-format", "stream-json", "--verbose", "--include-partial-messages", .. given.Model is { } model ? (string[])["--model", model] : [], .. given.Settings.TryGetValue("effort", out string? effort) ? (string[])["--effort", effort] : [], "--strict-mcp-config", "--append-system-prompt", given.Instructions, .. given.Schema is { } schema ? (string[])["--json-schema", schema.GetRawText()] : [], .. Servers(given), .. Access(given.Search), .. Resume(given)])
+        foreach (string argument in (string[])["-p", .. persistent ? (string[])["--input-format", "stream-json", "--replay-user-messages"] : [], "--output-format", "stream-json", "--verbose", "--include-partial-messages", .. given.Model is { } model ? (string[])["--model", model] : [], .. given.Settings.TryGetValue("effort", out string? effort) ? (string[])["--effort", effort] : [], "--strict-mcp-config", .. sources, "--append-system-prompt", given.Instructions, .. given.Schema is { } schema ? (string[])["--json-schema", schema.GetRawText()] : [], .. Servers(given), .. Access(given.Search), .. Resume(given)])
         {
             start.ArgumentList.Add(argument);
         }
@@ -764,6 +769,18 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         if (given.ApiKey is not null)
         {
             start.Environment["ANTHROPIC_API_KEY"] = given.ApiKey;
+        }
+
+        if (guarded)
+        {
+            start.Environment["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] = "1";
+            confinement.RefuseBareRepositories(start);
+        }
+
+        if (given.IsUntrusted)
+        {
+            // Claude Code keeps the programs a repository's settings name from running in the git calls it makes today; without git none can.
+            confinement.BlockGit(start);
         }
 
         foreach (PromptEngineServer server in given.Servers)

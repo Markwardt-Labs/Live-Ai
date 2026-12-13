@@ -276,4 +276,33 @@ public sealed class OpenCodeEngineTests
         Assert.Equal(new PromptUsage(), engine.Spent(JsonDocument.Parse("{}").RootElement));
         Assert.Equal(0, engine.Count(JsonDocument.Parse("""{"n":"x"}""").RootElement, "n"));
     }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void AHeldWorkspaceGivesItsInstructionsAndNoneOfItsConfiguration(bool sandboxed, bool untrusted)
+    {
+        using TempFolder workspace = new();
+        File.WriteAllText(workspace.Combine("AGENTS.md"), "rules");
+
+        ProcessStartInfo start = engine.CreatePersistentStart(new PromptEngineStart { WorkingFolder = workspace.Path, Instructions = string.Empty, IsSandboxed = sandboxed, IsUntrusted = untrusted, Servers = [] });
+
+        JsonElement config = JsonDocument.Parse(start.Environment["OPENCODE_CONFIG_CONTENT"]!).RootElement;
+        Assert.Equal(sandboxed || untrusted, start.Environment.ContainsKey("OPENCODE_DISABLE_PROJECT_CONFIG"));
+        Assert.Equal(sandboxed || untrusted ? [workspace.Combine("AGENTS.md")] : [], config.TryGetProperty("instructions", out JsonElement instructions) ? instructions.EnumerateArray().Select(entry => entry.GetString()!).ToArray() : []);
+    }
+
+    [Fact]
+    public void AHeldWorkspaceGivesNoInstructionsThroughALinkOutOfTheFolder()
+    {
+        using TempFolder workspace = new();
+        using TempFolder outside = new();
+        File.WriteAllText(outside.Combine("secret"), "secret");
+        File.CreateSymbolicLink(workspace.Combine("AGENTS.md"), outside.Combine("secret"));
+
+        ProcessStartInfo start = engine.CreatePersistentStart(new PromptEngineStart { WorkingFolder = workspace.Path, Instructions = string.Empty, IsSandboxed = true });
+
+        Assert.False(JsonDocument.Parse(start.Environment["OPENCODE_CONFIG_CONTENT"]!).RootElement.TryGetProperty("instructions", out _));
+    }
 }

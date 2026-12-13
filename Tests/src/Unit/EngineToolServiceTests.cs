@@ -29,7 +29,7 @@ public sealed class EngineToolServiceTests
         temp.Track(await service.Create(TestModels.Options));
 
         Assert.False(result.IsAvailable);
-        Assert.Equal(temp.Combine("codex-state"), await File.ReadAllTextAsync(temp.Combine("config-seen.txt")));
+        Assert.Equal(temp.Combine("codex-state/liveai"), await File.ReadAllTextAsync(temp.Combine("config-seen.txt")));
         Assert.Single(Directory.GetFiles(temp.Combine("data/Sessions")));
     }
 

@@ -3,17 +3,26 @@ namespace Markwardt.LiveAi;
 /// <summary>
 /// Starts, reads and stops the processes of shell commands for the shell tool and for background tasks.
 /// </summary>
-internal sealed class ShellProcess
+/// <param name="starter">Gives the starter that runs the commands elsewhere, or <see langword="null" /> to run them here.</param>
+internal sealed class ShellProcess(Func<IToolProcessStarter?>? starter = null)
 {
     /// <summary>
     /// Starts a command with the system shell, with no input to wait for.
     /// </summary>
     /// <param name="workingFolder">The folder to run in.</param>
     /// <param name="command">The command line.</param>
+    /// <param name="workspaceFolder">The workspace folder of the session, or <see langword="null" /> when it is the folder to run in.</param>
     /// <returns>The running process.</returns>
     /// <exception cref="InvalidOperationException">The command could not be started.</exception>
-    public Process Start(string workingFolder, string command)
+    public Process Start(string workingFolder, string command, string? workspaceFolder = null)
     {
+        if (starter?.Invoke() is { } custom)
+        {
+            Process started = custom.Start(workspaceFolder ?? workingFolder, workingFolder, command);
+            started.StandardInput.Close();
+            return started;
+        }
+
         ProcessStartInfo start = new(OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh")
         {
             WorkingDirectory = workingFolder,

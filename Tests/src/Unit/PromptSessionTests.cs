@@ -38,10 +38,10 @@ public sealed class PromptSessionTests
                 new Dictionary<string, string> { ["effort"] = effort.ToString().ToLowerInvariant() }));
     }
 
-    private PromptSession Session(PromptSessionRecord record, string? apiKey = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, Func<PromptImageSetup?>? images = null)
+    private PromptSession Session(PromptSessionRecord record, string? apiKey = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, Func<PromptImageSetup?>? images = null, IToolProcessStarter? starter = null)
     {
         engine.Setup(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.ApiKey == apiKey))).Returns(new ProcessStartInfo("tool"));
-        return new PromptSession(record, apiKey, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, generators: generators, images: images);
+        return new PromptSession(record, apiKey, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, generators: generators, images: images, starter: starter is null ? null : () => starter);
     }
 
     private async IAsyncEnumerable<PromptEngineEvent> Events(params PromptEngineEvent[] events)
@@ -1152,6 +1152,7 @@ public sealed class PromptSessionTests
         libraryTools.Setup(mock => mock.CreateFetch()).Returns(() => Tool("fetch_url"));
         toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
         Plain();
+        session.Configuration.IsSystemAccessAllowed = true;
         session.Configuration.IsWebAllowed = true;
 
         await session.Messages("one");
@@ -1160,6 +1161,45 @@ public sealed class PromptSessionTests
 
         toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(new[] { "fetch_url", "download_url", "search_web", "respond" }))), Times.Once);
         libraryTools.Verify(mock => mock.CreateFetch(), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public async Task EnableWeb_KeepsTheWebToolsToThePublicInternetOnlyWithoutShellAndSystemAccess(bool shell, bool systemAccess, bool publicOnly)
+    {
+        PromptSession session = Session(Record());
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        Plain();
+        session.Configuration.IsWebAllowed = true;
+        session.Configuration.IsShellAllowed = shell;
+        session.Configuration.IsSystemAccessAllowed = systemAccess;
+        libraryTools.Setup(mock => mock.CreateShell(It.IsAny<string>(), It.IsAny<IPromptTasks>())).Returns(() => Tool("shell"));
+
+        await session.Messages("one");
+
+        libraryTools.Verify(mock => mock.CreatePublicFetch(), publicOnly ? Times.Once() : Times.Never());
+        libraryTools.Verify(mock => mock.CreateFetch(), publicOnly ? Times.Never() : Times.Once());
+    }
+
+    [Fact]
+    public async Task EnableWeb_InAConfinedWorkspaceOffersTheToolsThatReachThePublicInternetOnly()
+    {
+        Mock<IToolProcessStarter> starter = new();
+        starter.Setup(mock => mock.Confines(It.IsAny<string>())).Returns(true);
+        PromptSession session = Session(Record(), starter: starter.Object);
+        libraryTools.Setup(mock => mock.CreatePublicFetch()).Returns(() => Tool("fetch_url"));
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        Plain();
+        session.Configuration.IsWebAllowed = true;
+
+        await session.Messages("one");
+
+        libraryTools.Verify(mock => mock.CreatePublicFetch(), Times.Once);
+        libraryTools.Verify(mock => mock.CreatePublicDownload(It.IsAny<IStore>(), It.IsAny<Func<long>>()), Times.Once);
+        libraryTools.Verify(mock => mock.CreateFetch(), Times.Never);
+        libraryTools.Verify(mock => mock.CreateDownload(It.IsAny<IStore>(), It.IsAny<Func<long>>()), Times.Never);
     }
 
     [Fact]
@@ -1289,6 +1329,7 @@ public sealed class PromptSessionTests
         libraryTools.Setup(mock => mock.CreateFetch()).Returns(() => Tool("fetch_url"));
         PromptSession session = Session(Record());
         Plain();
+        session.Configuration.IsSystemAccessAllowed = true;
         session.Configuration.IsWebAllowed = true;
 
         await session.Messages("one");
@@ -1304,6 +1345,7 @@ public sealed class PromptSessionTests
         libraryTools.Setup(mock => mock.CreateFetch()).Returns(() => Tool("fetch_url"));
         PromptSession session = Session(Record());
         Plain();
+        session.Configuration.IsSystemAccessAllowed = true;
         session.Configuration.IsWebAllowed = true;
 
         await session.Messages("one");

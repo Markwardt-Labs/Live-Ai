@@ -51,6 +51,11 @@ public sealed record PromptEnvironment
     public PromptImageSetup? ImageGeneration { get; init; }
 
     /// <summary>
+    /// Gets the starter of the processes of the shell tool and of background tasks, or <see langword="null" /> to run them on this machine in the workspace folder, which is the default. It is read when a command starts, so a change reaches the sessions that are open.
+    /// </summary>
+    public IToolProcessStarter? ToolProcesses { get; init; }
+
+    /// <summary>
     /// Gets the value <see cref="IPromptSessionConfiguration.Capability" /> has in a session that is created, <see cref="PromptCapability.Balanced" /> by default. Sessions keep the value they were created with, whatever this is set to later.
     /// </summary>
     public PromptCapability Capability { get; init; } = PromptCapability.Balanced;
@@ -106,6 +111,7 @@ public sealed record PromptEnvironment
         builder.Append(", LocalCommand = ").Append(LocalCommand);
         builder.Append(", LocalSettings = ").Append(LocalSettings);
         builder.Append(", ImageGeneration = ").Append(ImageGeneration);
+        builder.Append(", ToolProcesses = ").Append(ToolProcesses);
         builder.Append(", Capability = ").Append(Capability);
         builder.Append(", Effort = ").Append(Effort);
         builder.Append(", IsShellAllowed = ").Append(IsShellAllowed);

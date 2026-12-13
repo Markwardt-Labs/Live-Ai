@@ -9,6 +9,7 @@ global using System.IO.Compression;
 global using System.Net;
 global using System.Net.Http;
 global using System.Net.Http.Headers;
+global using System.Net.NetworkInformation;
 global using System.Net.Sockets;
 global using System.Runtime.CompilerServices;
 global using System.Security.Cryptography;

@@ -19,6 +19,7 @@ internal static class PromptStarts
             => new()
             {
                 Search = record.NativeSearch,
+                IsSandboxed = !record.IsShellAllowed && !record.IsSystemAccessAllowed,
                 Model = record.Model?.Id,
                 Settings = record.ModelSettings,
                 WorkingFolder = record.WorkingFolder,

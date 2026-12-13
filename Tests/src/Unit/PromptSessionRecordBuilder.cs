@@ -16,6 +16,10 @@ internal sealed class PromptSessionRecordBuilder
 
     public IReadOnlyDictionary<string, PromptMcpServer> McpServers { get; set; } = new Dictionary<string, PromptMcpServer>();
 
+    public bool IsShellAllowed { get; set; }
+
+    public bool IsSystemAccessAllowed { get; set; }
+
     public PromptSessionRecord Build(IPromptEngine engine)
         => new()
         {
@@ -29,6 +33,8 @@ internal sealed class PromptSessionRecordBuilder
             ForkedFrom = ForkedFrom,
             ForkedAt = ForkedAt,
             Instructions = Instructions,
-            McpServers = McpServers
+            McpServers = McpServers,
+            IsShellAllowed = IsShellAllowed,
+            IsSystemAccessAllowed = IsSystemAccessAllowed
         };
 }

@@ -17,6 +17,67 @@ public sealed class DiskStoreTests : IDisposable
         outside.Dispose();
     }
 
+    [Theory]
+    [InlineData(".git/config")]
+    [InlineData("nested/.git/hooks/pre-commit")]
+    [InlineData(".GIT/config")]
+    [InlineData(".git. /config")]
+    [InlineData("git~1/config")]
+    [InlineData(".git::$INDEX_ALLOCATION/config")]
+    [InlineData(".g\u200cit/config")]
+    [InlineData(".git")]
+    public async Task ASandboxRefusesToChangeAGitFolder(string path)
+    {
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.WriteText(path, "[core]", CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.CreateFolder(path, CancellationToken.None));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(temp.Path));
+    }
+
+    [Fact]
+    public async Task ASandboxReadsAGitFolderButLeavesItAsItIs()
+    {
+        Directory.CreateDirectory(temp.Combine(".git"));
+        File.WriteAllText(temp.Combine(".git/config"), "config");
+        File.WriteAllText(temp.Combine("file.txt"), "file");
+
+        Assert.Equal("config", await disk.ReadText(".git/config", CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.Delete(".git", CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.Move(".git/config", "taken", CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.Move(".git", "taken", CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.Move("file.txt", ".git/file.txt", CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.Copy("file.txt", ".git/file.txt", CancellationToken.None));
+        Assert.Equal(["config"], Directory.EnumerateFileSystemEntries(temp.Combine(".git")).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task ASandboxRefusesToChangeAGitFolderThroughALink()
+    {
+        Directory.CreateDirectory(temp.Combine(".git"));
+        Directory.CreateSymbolicLink(temp.Combine("link"), temp.Combine(".git"));
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.WriteText("link/config", "[core]", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task WithoutASandboxAGitFolderIsAsWritableAsAnyOther()
+    {
+        await new DiskStore(temp.Path, false).WriteText(".git/config", "config", CancellationToken.None);
+
+        Assert.Equal("config", File.ReadAllText(temp.Combine(".git/config")));
+    }
+
+    [Fact]
+    public async Task ALinkThroughAnotherLinkOutOfTheFolderIsRefused()
+    {
+        File.WriteAllText(outside.Combine("secret.txt"), "secret");
+        Directory.CreateSymbolicLink(temp.Combine("b"), outside.Path);
+        File.CreateSymbolicLink(temp.Combine("a"), temp.Combine("b/secret.txt"));
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.ReadText("a", CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.WriteText("a", "changed", CancellationToken.None));
+        Assert.Equal("secret", File.ReadAllText(outside.Combine("secret.txt")));
+    }
+
     [Fact]
     public async Task Write_CreatesFoldersAndRead_ReturnsTheText()
     {

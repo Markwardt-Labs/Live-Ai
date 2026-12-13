@@ -13,6 +13,58 @@ public sealed class PromptFetchToolTests
     private HttpResponseMessage Page(string type, string body)
         => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, type) };
 
+    [Theory]
+    [InlineData("http://127.0.0.1:1/")]
+    [InlineData("http://localhost:1/")]
+    [InlineData("http://[::1]:1/")]
+    [InlineData("http://[::ffff:127.0.0.1]:1/")]
+    [InlineData("http://192.168.1.1/")]
+    [InlineData("http://2130706433/")]
+    public async Task Run_OfAPublicOnlyTool_RefusesThisComputerAndItsNetwork(string url)
+    {
+        PromptTool tool = new PromptLibraryTools().CreatePublicFetch();
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => tool.Handler(JsonSerializer.SerializeToElement(new { url }), CancellationToken.None));
+
+        Assert.Contains("may not reach", error.Message);
+    }
+
+    [Fact]
+    public async Task Run_OfAPublicOnlyTool_RefusesARedirectToAnAddressItMayNotReach()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task serving = Task.Run(async () =>
+        {
+            using TcpClient client = await listener.AcceptTcpClientAsync();
+            await using NetworkStream stream = client.GetStream();
+            _ = await stream.ReadAsync(new byte[4096]);
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        });
+        PromptTool tool = new PromptLibraryTools(network: new PublicNetwork(address => address.ToString() == "127.0.0.1")).CreatePublicFetch();
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => tool.Handler(JsonSerializer.SerializeToElement(new { url = $"http://127.0.0.1:{port}/" }), CancellationToken.None));
+
+        await serving;
+        Assert.Contains("'127.0.0.2'", error.Message);
+    }
+
+    [Theory]
+    [InlineData("8.8.8.8", true)]
+    [InlineData("2606:4700:4700::1111", true)]
+    [InlineData("10.1.2.3", false)]
+    [InlineData("172.31.0.1", false)]
+    [InlineData("169.254.169.254", false)]
+    [InlineData("100.64.0.1", false)]
+    [InlineData("0.0.0.0", false)]
+    [InlineData("fd00::1", false)]
+    [InlineData("fe80::1", false)]
+    [InlineData("64:ff9b::7f00:1", false)]
+    [InlineData("2002:7f00:1::", false)]
+    public void IsPublic_TellsTheInternetFromWhatIsReserved(string address, bool expected)
+        => Assert.Equal(expected, new PublicNetwork().IsPublic(IPAddress.Parse(address)));
+
     [Fact]
     public async Task Run_ReturnsPlainTextAsItIsAndHtmlReducedToItsReadableText()
     {

@@ -27,6 +27,8 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
     private readonly string instructions = Path.Combine(Path.GetTempPath(), "markwardt.liveai-opencode");
 
+    private readonly IConfinement confinement = new Confinement();
+
     /// <summary>
     /// Gets how long a start waits for the MCP servers of the session to connect before it fails or goes on without the optional ones.
     /// </summary>
@@ -110,7 +112,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
             body["before"] = before;
         }
 
-        string output = await Command(["api", "--standalone", "POST", $"/api/session/{origin}/fork", "-d", body.ToJsonString()], source.WorkingFolder, cancellation);
+        string output = await Command(["api", "--standalone", "POST", $"/api/session/{origin}/fork", "-d", body.ToJsonString()], source.WorkingFolder, cancellation, source);
 
         try
         {
@@ -404,9 +406,9 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     private long Created(JsonElement message)
         => message.TryGetProperty("time", out JsonElement time) && time.TryGetProperty("created", out JsonElement created) && created.TryGetInt64(out long milliseconds) ? milliseconds : long.MaxValue;
 
-    private async Task<string> Command(IReadOnlyList<string> arguments, string folder, CancellationToken cancellation = default)
+    private async Task<string> Command(IReadOnlyList<string> arguments, string folder, CancellationToken cancellation = default, PromptEngineStart? source = null)
     {
-        ProcessStartInfo start = WithEnvironment(new ProcessStartInfo(command) { WorkingDirectory = folder }, new PromptEngineStart { WorkingFolder = folder, Instructions = string.Empty }, false);
+        ProcessStartInfo start = WithEnvironment(new ProcessStartInfo(command) { WorkingDirectory = folder }, new PromptEngineStart { WorkingFolder = folder, Instructions = string.Empty, IsSandboxed = source?.IsSandboxed == true, IsUntrusted = source?.IsUntrusted == true }, false);
 
         foreach (string argument in arguments)
         {
@@ -438,6 +440,13 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         start.Environment["OPENCODE_DISABLE_AUTOUPDATE"] = "1";
         start.Environment["OPENCODE_DISABLE_CLAUDE_CODE"] = "1";
         start.Environment["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1";
+
+        if (given.IsSandboxed || given.IsUntrusted)
+        {
+            // A project's configuration names plugins and servers, which OpenCode runs as soon as it starts.
+            start.Environment["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1";
+            confinement.RefuseBareRepositories(start);
+        }
 
         if (withServers)
         {
@@ -500,9 +509,22 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
         config["permissions"] = permissions;
 
+        JsonArray instructed = [];
+
         if (!string.IsNullOrWhiteSpace(given.Instructions))
         {
-            config["instructions"] = new JsonArray(Instructions(given.Instructions));
+            instructed.Add(Instructions(given.Instructions));
+        }
+
+        // Disabling the project's configuration drops its AGENTS.md too.
+        if ((given.IsSandboxed || given.IsUntrusted) && ProjectInstructions(given.WorkingFolder) is { } project)
+        {
+            instructed.Add(project);
+        }
+
+        if (instructed.Count > 0)
+        {
+            config["instructions"] = instructed;
         }
 
         return config;
@@ -636,6 +658,19 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         }
 
         return local;
+    }
+
+    private string? ProjectInstructions(string folder)
+    {
+        try
+        {
+            string file = DiskStore.Open(folder).Resolve("AGENTS.md");
+            return File.Exists(file) ? file : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private string Instructions(string text)

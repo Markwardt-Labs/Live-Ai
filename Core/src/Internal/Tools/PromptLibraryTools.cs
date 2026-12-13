@@ -125,6 +125,20 @@ internal interface IPromptLibraryTools
     PromptTool CreateDownload(IStore store, Func<long> limit);
 
     /// <summary>
+    /// Builds the tool of <see cref="CreateFetch" /> for an AI kept to its workspace, which reaches the public internet only.
+    /// </summary>
+    /// <returns>The tool.</returns>
+    PromptTool CreatePublicFetch();
+
+    /// <summary>
+    /// Builds the tool of <see cref="CreateDownload" /> for an AI kept to its workspace, which reaches the public internet only.
+    /// </summary>
+    /// <param name="store">As for <see cref="CreateDownload" />.</param>
+    /// <param name="limit">As for <see cref="CreateDownload" />.</param>
+    /// <returns>The tool.</returns>
+    PromptTool CreatePublicDownload(IStore store, Func<long> limit);
+
+    /// <summary>
     /// Builds the tool that searches the web by reading the HTML page of DuckDuckGo, for an engine that has no web search of its own. It spaces its requests, stops for a while when it is turned away, and is not subject to the web filter.
     /// </summary>
     /// <returns>The tool.</returns>
@@ -170,7 +184,9 @@ internal interface IPromptLibraryTools
 /// <inheritdoc />
 /// <param name="handler">Sends the web requests of the tools, or <see langword="null" /> for a handler of its own.</param>
 /// <param name="time">The clock the search spacing runs on, or <see langword="null" /> for the system's.</param>
-internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, TimeProvider? time = null) : IPromptLibraryTools
+/// <param name="starter">Gives the starter that runs the shell commands elsewhere, or <see langword="null" /> to run them here.</param>
+/// <param name="network">How the web tools of a confined workspace connect, or <see langword="null" /> for the default.</param>
+internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, TimeProvider? time = null, Func<IToolProcessStarter?>? starter = null, IPublicNetwork? network = null) : IPromptLibraryTools
 {
     private readonly TimeProvider clock = time ?? TimeProvider.System;
 
@@ -205,6 +221,9 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
     private DateTimeOffset turnedAwayUntil = DateTimeOffset.MinValue;
 
     private readonly HttpClient http = new(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
+
+    // A client of its own, so that no connection it did not check is reused, and without a proxy, which would connect in its place.
+    private readonly Lazy<HttpClient> publicHttp = new(() => new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false, ConnectCallback = (network ?? new PublicNetwork()).Connect }) { Timeout = TimeSpan.FromSeconds(30) });
 
     private readonly int imageLimit = 5 * 1024 * 1024;
 
@@ -244,7 +263,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
 
     private readonly int backgroundMaxSeconds = 86400;
 
-    private readonly ShellProcess shell = new();
+    private readonly ShellProcess shell = new(starter);
 
     /// <summary>
     /// Gets how long a command's output is read after the command itself ended, for a background process that keeps the pipes open: it is waited for no longer than this.
@@ -335,7 +354,16 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
 
     /// <inheritdoc />
     public PromptTool CreateFetch()
-        => PromptTool.Create<FetchInput, string>(FetchName, $"Fetches a web page or other text from an http or https address and returns it as text (HTML is reduced to its readable text, unless raw is true, which gives the page as it is, with its markup). Use it to read documentation, an issue, an API response or a text file on the web. Binary content is refused, and long content is cut at max_chars (default {fetchDefaultChars}, at most {fetchMaxChars}); use {DownloadName} to save a binary file or the whole of a long one.", (input, cancellation) => Fetch(input, cancellation));
+        => Fetching(http, string.Empty);
+
+    /// <inheritdoc />
+    public PromptTool CreatePublicFetch()
+        => Fetching(publicHttp.Value, PublicNote);
+
+    private string PublicNote => " Addresses on this computer or its local network are refused.";
+
+    private PromptTool Fetching(HttpClient client, string note)
+        => PromptTool.Create<FetchInput, string>(FetchName, $"Fetches a web page or other text from an http or https address and returns it as text (HTML is reduced to its readable text, unless raw is true, which gives the page as it is, with its markup). Use it to read documentation, an issue, an API response or a text file on the web. Binary content is refused, and long content is cut at max_chars (default {fetchDefaultChars}, at most {fetchMaxChars}); use {DownloadName} to save a binary file or the whole of a long one.{note}", (input, cancellation) => Fetch(client, input, cancellation));
 
     private async Task<string> ViewImage(IStore store, Func<string, PromptAttachment, CancellationToken, Task> give, ImageInput input, CancellationToken cancellation = default)
     {
@@ -371,7 +399,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
         return $"The image {path} is on its way to you as a message from the user. Carry on and look at it once that message arrives; it does not come back in this result. If it has not arrived when you need it, call {ImageName} again.";
     }
 
-    private async Task<string> Fetch(FetchInput input, CancellationToken cancellation = default)
+    private async Task<string> Fetch(HttpClient client, FetchInput input, CancellationToken cancellation = default)
     {
         Uri address = Address(input.Url);
 
@@ -379,7 +407,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
 
         try
         {
-            using HttpResponseMessage response = await Get(address, cancellation);
+            using HttpResponseMessage response = await Get(client, address, cancellation);
 
             if (!response.IsSuccessStatusCode)
             {
@@ -472,14 +500,14 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
         return free;
     }
 
-    private async Task<string> Download(IStore store, Func<long> limit, DownloadInput input, CancellationToken cancellation = default)
+    private async Task<string> Download(HttpClient client, IStore store, Func<long> limit, DownloadInput input, CancellationToken cancellation = default)
     {
         Uri address = Address(input.Url);
         long maximum = limit();
 
         try
         {
-            using HttpResponseMessage response = await Get(address, cancellation);
+            using HttpResponseMessage response = await Get(client, address, cancellation);
 
             if (!response.IsSuccessStatusCode)
             {
@@ -553,13 +581,13 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
         }
     }
 
-    private async Task<HttpResponseMessage> Get(Uri address, CancellationToken cancellation)
+    private async Task<HttpResponseMessage> Get(HttpClient client, Uri address, CancellationToken cancellation)
     {
         for (int redirects = 0; ; redirects++)
         {
             using HttpRequestMessage request = new(HttpMethod.Get, address);
             request.Headers.UserAgent.ParseAdd("LiveAi");
-            HttpResponseMessage response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
+            HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
 
             if (response.StatusCode is not (HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect) || response.Headers.Location is not { } location)
             {
@@ -584,7 +612,14 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
 
     /// <inheritdoc />
     public PromptTool CreateDownload(IStore store, Func<long> limit)
-        => PromptTool.Create<DownloadInput, string>(DownloadName, $"Downloads a file from an http or https address and saves it as a file, without it passing through the conversation: use it for images, PDFs, archives and any other large or binary file, and then open the file with the file tools or {ImageName}. path says where to save it, as with the file tools, and ends in / for a folder; leave it out to save it in {CacheName}/downloads under the name in the address. It never replaces an existing file, and a file larger than {limit().DescribeSize()} is refused. Use {FetchName} to read a page as text.", (input, cancellation) => Download(store, limit, input, cancellation));
+        => Downloading(http, string.Empty, store, limit);
+
+    /// <inheritdoc />
+    public PromptTool CreatePublicDownload(IStore store, Func<long> limit)
+        => Downloading(publicHttp.Value, PublicNote, store, limit);
+
+    private PromptTool Downloading(HttpClient client, string note, IStore store, Func<long> limit)
+        => PromptTool.Create<DownloadInput, string>(DownloadName, $"Downloads a file from an http or https address and saves it as a file, without it passing through the conversation: use it for images, PDFs, archives and any other large or binary file, and then open the file with the file tools or {ImageName}. path says where to save it, as with the file tools, and ends in / for a folder; leave it out to save it in {CacheName}/downloads under the name in the address. It never replaces an existing file, and a file larger than {limit().DescribeSize()} is refused. Use {FetchName} to read a page as text.{note}", (input, cancellation) => Download(client, store, limit, input, cancellation));
 
     /// <inheritdoc />
     public PromptTool CreateSearch()
@@ -1008,12 +1043,12 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
 
         if (input.Background == true)
         {
-            return tasks.StartCommand(folder, input.Command, Math.Clamp(input.TimeoutSeconds ?? backgroundDefaultSeconds, 1, backgroundMaxSeconds));
+            return tasks.StartCommand(folder, input.Command, Math.Clamp(input.TimeoutSeconds ?? backgroundDefaultSeconds, 1, backgroundMaxSeconds), workingFolder);
         }
 
         int seconds = Math.Clamp(input.TimeoutSeconds ?? shellDefaultSeconds, 1, shellMaxSeconds);
         using IDisposable hold = tasks.Hold();
-        using Process process = shell.Start(folder, input.Command);
+        using Process process = shell.Start(folder, input.Command, workingFolder);
         ShellOutput output = new(shellOutputLimit);
         Task readers = shell.Read(process, output);
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);

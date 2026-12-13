@@ -18,7 +18,7 @@ public sealed class ClaudeEngineTests
 
         Assert.Equal("claude", start.FileName);
         Assert.Equal("/work", start.WorkingDirectory);
-        Assert.Equal(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", "sonnet", "--effort", "high", "--strict-mcp-config", "--append-system-prompt", Guidance(null), "--permission-mode", "dontAsk", "--tools", ""], start.ArgumentList);
+        Assert.Equal(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", "sonnet", "--effort", "high", "--strict-mcp-config", "--setting-sources", "user", "--add-dir", new ClaudeMemory().Prepare("/work"), "--append-system-prompt", Guidance(null), "--permission-mode", "dontAsk", "--tools", ""], start.ArgumentList);
     }
 
     [Fact]
@@ -637,5 +637,38 @@ public sealed class ClaudeEngineTests
         Assert.Equal("stream-json", start.ArgumentList[start.ArgumentList.IndexOf("--input-format") + 1]);
         Assert.DoesNotContain("/tmp/ignored.png", start.ArgumentList);
         Assert.Equal("key", start.Environment["ANTHROPIC_API_KEY"]);
+    }
+
+    [Fact]
+    public void CreatePersistentStart_ForASandboxTakesTheProjectsInstructionsAndNoneOfItsSettings()
+    {
+        using TempFolder workspace = new();
+        Directory.CreateDirectory(workspace.Combine(".claude/rules"));
+        File.WriteAllText(workspace.Combine(".claude/rules/style.md"), "rules");
+
+        ProcessStartInfo start = engine.CreatePersistentStart(Record().ToStart(null, null, null) with { WorkingFolder = workspace.Path });
+
+        List<string> arguments = [.. start.ArgumentList];
+        Assert.Equal("user", arguments[arguments.IndexOf("--setting-sources") + 1]);
+        string imports = File.ReadAllText(Path.Combine(arguments[arguments.IndexOf("--add-dir") + 1], "CLAUDE.md"));
+        Assert.Equal(string.Concat(new[] { "CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md", ".claude/rules/style.md" }.Select(file => $"@{workspace.Path}/{file}\n")), imports);
+        Assert.Equal("1", start.Environment["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"]);
+        int last = int.Parse(start.Environment["GIT_CONFIG_COUNT"]!) - 1;
+        Assert.Equal(("safe.bareRepository", "explicit"), (start.Environment[$"GIT_CONFIG_KEY_{last}"], start.Environment[$"GIT_CONFIG_VALUE_{last}"]));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void CreatePersistentStart_WithMoreThanASandboxKeepsTheProjectsSettings(bool shell, bool system)
+    {
+        ProcessStartInfo start = engine.CreatePersistentStart(Record(builder =>
+        {
+            builder.IsShellAllowed = shell;
+            builder.IsSystemAccessAllowed = system;
+        }).ToStart(null, null, null));
+
+        Assert.DoesNotContain("--setting-sources", start.ArgumentList);
+        Assert.DoesNotContain("--add-dir", start.ArgumentList);
     }
 }

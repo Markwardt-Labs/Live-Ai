@@ -116,7 +116,7 @@ internal sealed record PromptSessionRecord
     /// <param name="other">The record to compare with.</param>
     /// <returns>Whether the process can be kept.</returns>
     public bool SameProcess(PromptSessionRecord other)
-        => Instructions == other.Instructions && NativeSearch == other.NativeSearch && McpServers.Count == other.McpServers.Count && McpServers.All(server => other.McpServers.TryGetValue(server.Key, out PromptMcpServer? same) && same.Equals(server.Value)) && (!Engine.StartsWithModel || SameModel(other));
+        => Instructions == other.Instructions && NativeSearch == other.NativeSearch && (!IsShellAllowed && !IsSystemAccessAllowed) == (!other.IsShellAllowed && !other.IsSystemAccessAllowed) && McpServers.Count == other.McpServers.Count && McpServers.All(server => other.McpServers.TryGetValue(server.Key, out PromptMcpServer? same) && same.Equals(server.Value)) && (!Engine.StartsWithModel || SameModel(other));
 
     /// <summary>
     /// Tells whether the other record runs the same model with the same settings.

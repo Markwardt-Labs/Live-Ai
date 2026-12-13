@@ -2,23 +2,13 @@ namespace Markwardt.LiveAi.Tests.Unit;
 
 public sealed class CodexEngineTests
 {
-    private readonly CodexEngine engine = new("codex");
+    private readonly CodexEngine engine = new("codex", Path.Combine(Path.GetTempPath(), "liveai-codex-tests"));
 
     private PromptSessionRecord Record(Action<PromptSessionRecordBuilder>? change = null)
     {
         PromptSessionRecordBuilder builder = new();
         change?.Invoke(builder);
         return builder.Build(engine);
-    }
-
-    [Fact]
-    public void CreatePersistentStart_DefaultsToTheAppServerWithAReadOnlySandboxAndNoShell()
-    {
-        ProcessStartInfo start = engine.CreatePersistentStart(Record().ToStart(null, null, null));
-
-        Assert.Equal("codex", start.FileName);
-        Assert.Equal("/work", start.WorkingDirectory);
-        Assert.Equal(["app-server", "--disable", "shell_tool", "--disable", "multi_agent", "-c", "sandbox_mode=\"read-only\"", "-c", "approval_policy=\"never\""], start.ArgumentList);
     }
 
     [Fact]
@@ -31,8 +21,79 @@ public sealed class CodexEngineTests
     }
 
     [Fact]
-    public void CreatePersistentStart_PassesAChosenConfigFolderInTheEnvironment()
-        => Assert.Equal("/state", new CodexEngine("codex", "/state").CreatePersistentStart(Record().ToStart(null, null, null)).Environment["CODEX_HOME"]);
+    public void CreatePersistentStart_LeavesCodexNoToolsAndNoneOfTheUsersSettings()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "liveai-codex-" + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            Directory.CreateDirectory(root);
+            File.WriteAllText(Path.Combine(root, "auth.json"), "{}");
+            File.WriteAllText(Path.Combine(root, "config.toml"), "[mcp_servers.own]");
+            File.WriteAllText(Path.Combine(root, "models_cache.json"), """{"models":[{"slug":"gpt","apply_patch_tool_type":"freeform","tool_mode":"code_mode_only","multi_agent_version":"v2","shell_type":"shell_command"}]}""");
+            CodexEngine chosen = new("codex", root);
+
+            ProcessStartInfo start = chosen.CreatePersistentStart(Record(builder => builder.IsShellAllowed = true).ToStart(null, null, null));
+
+            string home = Path.Combine(root, "liveai");
+            string catalog = Path.Combine(home, "catalog.json");
+            Assert.Equal(("codex", "/work", home), (start.FileName, start.WorkingDirectory, start.Environment["CODEX_HOME"]));
+            Assert.False(File.Exists(Path.Combine(home, "config.toml")));
+            Assert.Equal(Path.Combine(root, "auth.json"), new FileInfo(Path.Combine(home, "auth.json")).LinkTarget);
+            Assert.Equal(Path.Combine(root, "sessions"), new FileInfo(Path.Combine(home, "sessions")).LinkTarget);
+            Assert.All(["features.shell_tool=false", "features.view_image=false", "tools.update_plan.enabled=false", "agents.enabled=false", "web_search=\"disabled\"", "sandbox_mode=\"read-only\"", $"model_catalog_json=\"{catalog}\""], argument => Assert.Contains(argument, start.ArgumentList));
+            Assert.Equal("""{"models":[{"slug":"gpt","shell_type":"disabled","supports_search_tool":false,"experimental_supported_tools":[]}]}""", File.ReadAllText(catalog));
+            Assert.DoesNotContain(start.ArgumentList, argument => argument.Contains("trust_level"));
+            Assert.Equal("#!/bin/sh\nexit 128\n", File.ReadAllText(Path.Combine(start.Environment["PATH"]!.Split(Path.PathSeparator)[0], "git")));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void CreatePersistentStart_ForAConfinedWorkspaceDistrustsItAndBlocksGit()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "liveai-codex-" + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            ProcessStartInfo start = new CodexEngine("not-installed", root).CreatePersistentStart(Record().ToStart(null, null, null) with { IsUntrusted = true });
+
+            Assert.Contains("projects.\"/work\".trust_level=\"untrusted\"", start.ArgumentList);
+            string git = Path.Combine(start.Environment["PATH"]!.Split(Path.PathSeparator)[0], "git");
+            Assert.Equal("#!/bin/sh\nexit 128\n", File.ReadAllText(git));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Theory]
+    [InlineData("AGENTS.md")]
+    [InlineData("AGENTS.override.md")]
+    public void CreatePersistentStart_ForASandboxReadsNoInstructionsThroughALinkOutOfTheFolder(string name)
+    {
+        using TempFolder root = new();
+        using TempFolder workspace = new();
+        using TempFolder outside = new();
+        File.WriteAllText(outside.Combine("secret"), "secret");
+        CodexEngine chosen = new("not-installed", root.Path);
+        PromptEngineStart given = Record().ToStart(null, null, null) with { WorkingFolder = workspace.Path };
+
+        File.WriteAllText(workspace.Combine("AGENTS.md"), "rules");
+        IList<string> kept = chosen.CreatePersistentStart(given).ArgumentList;
+        File.Delete(workspace.Combine("AGENTS.md"));
+        File.CreateSymbolicLink(workspace.Combine(name), outside.Combine("secret"));
+        IList<string> refused = chosen.CreatePersistentStart(given).ArgumentList;
+
+        Assert.True(given.IsSandboxed);
+        Assert.Contains($"projects.\"{workspace.Path}\".trust_level=\"untrusted\"", kept);
+        Assert.DoesNotContain("project_doc_max_bytes=0", kept);
+        Assert.Contains("project_doc_max_bytes=0", refused);
+    }
 
     [Fact]
     public void CreatePersistentStart_WithTools_ConfiguresTheServerAndPassesTheSecretInTheEnvironment()
@@ -76,23 +137,14 @@ public sealed class CodexEngineTests
     }
 
     [Fact]
-    public void CreatePersistentStart_HasNoSubAgents()
-        => Assert.Equal(["--disable", "multi_agent"], engine.CreatePersistentStart(Record().ToStart(null, null, null)).ArgumentList.Skip(engine.CreatePersistentStart(Record().ToStart(null, null, null)).ArgumentList.ToList().IndexOf("multi_agent") - 1).Take(2));
-
-    [Fact]
     public void CreatePersistentStart_WithoutTools_ConfiguresNoServer()
         => Assert.DoesNotContain(engine.CreatePersistentStart(Record().ToStart(null, null, null)).ArgumentList, argument => argument.StartsWith("mcp_servers"));
 
-    [Fact]
-    public void CreatePersistentStart_HasNoShellAndTheSandboxRefusesNativeWrites()
-    {
-        ProcessStartInfo start = engine.CreatePersistentStart(new PromptSessionRecordBuilder().Build(engine).ToStart(null, null, null));
-
-        Assert.Equal(["--disable", "shell_tool"], start.ArgumentList.Skip(start.ArgumentList.IndexOf("--disable")).Take(2));
-        Assert.Contains("sandbox_mode=\"read-only\"", start.ArgumentList);
-        Assert.Contains("approval_policy=\"never\"", start.ArgumentList);
-        Assert.DoesNotContain("--dangerously-bypass-approvals-and-sandbox", start.ArgumentList);
-    }
+    [Theory]
+    [InlineData(false, "web_search=\"disabled\"")]
+    [InlineData(true, "web_search=\"live\"")]
+    public void CreatePersistentStart_SearchesTheWebOnlyWhenAllowed(bool search, string expected)
+        => Assert.Contains(expected, engine.CreatePersistentStart(Record().ToStart(null, null, null) with { Search = search }).ArgumentList);
 
     [Fact]
     public void CreatePersistentStart_WithTools_ApprovesThemWithoutAskingBecauseTheLibraryAlreadyDecidedWhichAreOffered()

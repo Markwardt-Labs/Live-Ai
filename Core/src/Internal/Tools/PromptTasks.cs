@@ -11,9 +11,10 @@ internal interface IPromptTasks : IAsyncDisposable
     /// <param name="workingFolder">The folder to run in.</param>
     /// <param name="command">The command line.</param>
     /// <param name="seconds">How long the command may run before it is stopped.</param>
+    /// <param name="workspaceFolder">The workspace folder of the session, or <see langword="null" /> when it is the folder to run in.</param>
     /// <returns>The text the AI is told: the identifier of the task and how to follow it.</returns>
     /// <exception cref="InvalidOperationException">The command could not be started or too many tasks run.</exception>
-    string StartCommand(string workingFolder, string command, int seconds);
+    string StartCommand(string workingFolder, string command, int seconds, string? workspaceFolder = null);
 
     /// <summary>
     /// Tells the session that a command is running, which the foreground commands of the shell tool do for as long as they run, and the background commands do by themselves.
@@ -66,7 +67,8 @@ internal interface IPromptTasks : IAsyncDisposable
 /// <inheritdoc />
 /// <param name="time">The clock the times of the tasks, their time limits and the waits run on, or <see langword="null" /> for the system's.</param>
 /// <param name="hold">Called when a command starts, and the hold it returns is disposed when the command ends, or <see langword="null" /> for none.</param>
-internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? hold = null) : IPromptTasks
+/// <param name="starter">Gives the starter that runs the commands elsewhere, or <see langword="null" /> to run them here.</param>
+internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? hold = null, Func<IToolProcessStarter?>? starter = null) : IPromptTasks
 {
     private readonly TimeProvider clock = time ?? TimeProvider.System;
 
@@ -74,7 +76,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
 
     private readonly Dictionary<string, BackgroundTask> tasks = [];
 
-    private readonly ShellProcess shell = new();
+    private readonly ShellProcess shell = new(starter);
 
     private readonly int limit = 16;
 
@@ -93,7 +95,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
     private int counter;
 
     /// <inheritdoc />
-    public string StartCommand(string workingFolder, string command, int seconds)
+    public string StartCommand(string workingFolder, string command, int seconds, string? workspaceFolder = null)
     {
         BackgroundTask task = Register(command);
         ShellOutput output = new(outputLimit);
@@ -103,7 +105,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
 
         try
         {
-            Process process = shell.Start(workingFolder, command);
+            Process process = shell.Start(workingFolder, command, workspaceFolder);
             _ = Run(task, process, output, seconds, held);
         }
         catch

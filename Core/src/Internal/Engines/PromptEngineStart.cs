@@ -26,6 +26,16 @@ internal sealed record PromptEngineStart
     public required string WorkingFolder { get; init; }
 
     /// <summary>
+    /// Gets a value indicating whether the working folder's content is not trusted as configuration of the tool.
+    /// </summary>
+    public bool IsUntrusted { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the AI is held to the working folder, with no shell and no access to the rest of the computer. What it writes there must not make anything run, so the tool takes no configuration from the folder; its instruction files are still read.
+    /// </summary>
+    public bool IsSandboxed { get; init; }
+
+    /// <summary>
     /// Gets the identifier of the tool's own session to continue, or <see langword="null" /> for the first prompt.
     /// </summary>
     public string? AiSessionId { get; init; }
@@ -76,6 +86,8 @@ internal sealed record PromptEngineStart
         builder.Append(", Settings = ").Append(string.Join(", ", Settings.Select(setting => $"{setting.Key}={setting.Value}")));
         builder.Append(", Search = ").Append(Search);
         builder.Append(", WorkingFolder = ").Append(WorkingFolder);
+        builder.Append(", IsUntrusted = ").Append(IsUntrusted);
+        builder.Append(", IsSandboxed = ").Append(IsSandboxed);
         builder.Append(", AiSessionId = ").Append(AiSessionId);
         builder.Append(", ForkedFrom = ").Append(ForkedFrom);
         builder.Append(", ForkedAt = ").Append(ForkedAt);

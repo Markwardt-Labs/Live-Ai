@@ -19,6 +19,8 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
     private readonly IPromptSessionOpener opener;
 
+    private readonly Func<IToolProcessStarter?>? starter;
+
     private readonly PromptSessionSettings settings;
 
     private readonly SemaphoreSlim turn = new(1, 1);
@@ -58,6 +60,8 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
     private PromptTool? fetchTool;
 
     private PromptTool? downloadTool;
+
+    private bool webConfined;
 
     private PromptTool? searchTool;
 
@@ -181,7 +185,8 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
     /// <param name="time">The clock the timeouts, retries and schedules of the session run on, or <see langword="null" /> for the system's.</param>
     /// <param name="generators">Makes the generator for an image setup, or <see langword="null" /> to make it by the type of the setup.</param>
     /// <param name="images">Gives the image generation setup of the environment as it is when a prompt starts, or <see langword="null" /> for an environment without one.</param>
-    public PromptSession(PromptSessionRecord record, string? apiKey, IPromptSessionStore store, IPromptToolService service, IPromptEngine engine, ITurnRunner runner, IPromptToolHost toolHost, IPromptLibraryTools libraryTools, IPromptSessionOpener opener, ILogger? logger = null, TimeProvider? time = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, Func<PromptImageSetup?>? images = null)
+    /// <param name="starter">Gives the starter of the environment that runs the shell commands of the session, or <see langword="null" /> to run them here.</param>
+    public PromptSession(PromptSessionRecord record, string? apiKey, IPromptSessionStore store, IPromptToolService service, IPromptEngine engine, ITurnRunner runner, IPromptToolHost toolHost, IPromptLibraryTools libraryTools, IPromptSessionOpener opener, ILogger? logger = null, TimeProvider? time = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, Func<PromptImageSetup?>? images = null, Func<IToolProcessStarter?>? starter = null)
     {
         this.generators = generators ?? (options => options.CreateGenerator());
         imageSetups = images ?? (() => null);
@@ -189,7 +194,8 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
         persisted = record;
         log = new PromptLog(logger);
         Time = time ?? TimeProvider.System;
-        tasks = new PromptTasks(Time, BeginCommand);
+        tasks = new PromptTasks(Time, BeginCommand, starter);
+        this.starter = starter;
         this.apiKey = apiKey;
         this.store = store;
         this.service = service;
@@ -587,7 +593,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
                 throw new PromptSessionException("The session has no conversation to rewind.");
             }
 
-            PromptBranch branch = await engine.Branch(source.ToStart(apiKey, null, null), to, linked.Token);
+            PromptBranch branch = await engine.Branch(Guarded(source.ToStart(apiKey, null, null)), to, linked.Token);
 
             Update(record => record with { AiSessionId = branch.AiSessionId, ForkedFrom = branch.ForkedFrom, ForkedAt = branch.ForkedAt });
 
@@ -1434,7 +1440,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
         else
         {
             await Release(false);
-            await foreach (PromptEngineEvent output in attachments.Count == 0 ? runner.Run(engine, engine.CreateStart(start.Record.ToStart(apiKey, start.Schema, start.Endpoint)), engine.Plain(prompting), cancellation) : RunWithAttachments(start, prompting, cancellation))
+            await foreach (PromptEngineEvent output in attachments.Count == 0 ? runner.Run(engine, engine.CreateStart(Guarded(start.Record.ToStart(apiKey, start.Schema, start.Endpoint))), engine.Plain(prompting), cancellation) : RunWithAttachments(start, prompting, cancellation))
             {
                 yield return output;
             }
@@ -1447,7 +1453,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
         try
         {
-            await foreach (PromptEngineEvent output in runner.Run(engine, engine.CreateAttachmentStart(start.Record.ToStart(apiKey, start.Schema, start.Endpoint, files)), engine.Frame(prompting with { Files = files }), cancellation))
+            await foreach (PromptEngineEvent output in runner.Run(engine, engine.CreateAttachmentStart(Guarded(start.Record.ToStart(apiKey, start.Schema, start.Endpoint, files))), engine.Frame(prompting with { Files = files }), cancellation))
             {
                 yield return output;
             }
@@ -1479,7 +1485,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
     private async Task<IPromptProcess> Launch(PromptSessionRecord record, string? schema, ToolEndpoint? endpoint, CancellationToken cancellation = default)
     {
-        PromptEngineStart given = record.ToStart(apiKey, schema, endpoint);
+        PromptEngineStart given = Guarded(record.ToStart(apiKey, schema, endpoint));
         await engine.Prepare(given, cancellation);
         log.ProcessStarted(Id, engine.Identifier);
         return runner.Open(engine, engine.CreatePersistentStart(given), given);
@@ -1527,7 +1533,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
                 throw new PromptSessionException("The session has no conversation to branch at a point of.");
             }
 
-            PromptBranch branch = (source.AiSessionId ?? source.ForkedFrom) is null ? new PromptBranch() : branching is not null ? await branching(source.ToStart(apiKey, null, null), linked.Token) : await engine.Branch(source.ToStart(apiKey, null, null), at, linked.Token);
+            PromptBranch branch = (source.AiSessionId ?? source.ForkedFrom) is null ? new PromptBranch() : branching is not null ? await branching(Guarded(source.ToStart(apiKey, null, null)), linked.Token) : await engine.Branch(Guarded(source.ToStart(apiKey, null, null)), at, linked.Token);
             Guid id = Guid.NewGuid();
             string folder = source.WorkspacePath ?? store.GetWorkspaceFolder(id);
             Directory.CreateDirectory(folder);
@@ -1698,8 +1704,18 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
             PromptTool[] files = fileTools ??= libraryTools.Create(everything).ToArray();
             images = current.Model?.AcceptsImages != false && engine.Accepts("image/png") ? imageTool ??= libraryTools.CreateImage(everything, GiveImage) : null;
-            fetch = snapshot.IsWebAllowed ? fetchTool ??= libraryTools.CreateFetch() : null;
-            download = snapshot.IsWebAllowed ? downloadTool ??= libraryTools.CreateDownload(everything, () => settings.Storage.FileLimit) : null;
+            // The web tools run here, so an AI kept to its workspace, by its sandbox or by where its commands run, gets ones that cannot reach this computer or its network.
+            bool confined = (!snapshot.IsShellAllowed && !snapshot.IsSystemAccessAllowed) || starter?.Invoke()?.Confines(workspace.Folder) == true;
+
+            if (webConfined != confined)
+            {
+                fetchTool = null;
+                downloadTool = null;
+                webConfined = confined;
+            }
+
+            fetch = snapshot.IsWebAllowed ? fetchTool ??= confined ? libraryTools.CreatePublicFetch() : libraryTools.CreateFetch() : null;
+            download = snapshot.IsWebAllowed ? downloadTool ??= confined ? libraryTools.CreatePublicDownload(everything, () => settings.Storage.FileLimit) : libraryTools.CreateDownload(everything, () => settings.Storage.FileLimit) : null;
             usableTemp = WorkspaceTempOf().IsUsable;
             PromptImageSetup? imageSetup = snapshot.IsImageGenerationAllowed ? imageSetups() : null;
 
@@ -2027,6 +2043,9 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
             persisted = saving;
         }
     }
+
+    // A folder an AI writes while confined must not configure the tool that runs on this computer.
+    private PromptEngineStart Guarded(PromptEngineStart start) => start with { IsUntrusted = starter?.Invoke()?.Confines(start.WorkingFolder) == true };
 
     private async Task PersistConfiguration(CancellationToken cancellation)
     {

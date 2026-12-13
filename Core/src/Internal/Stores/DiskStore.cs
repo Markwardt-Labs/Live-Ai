@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The files of a folder on disk. A relative path is relative to the folder and an absolute path is a path on this machine. In a sandbox only what lies inside the folder is reachable: a path that leads outside, also through a link, is refused. Without one every path on the machine is.
+/// The files of a folder on disk. A relative path is relative to the folder and an absolute path is a path on this machine. In a sandbox only what lies inside the folder is reachable: a path that leads outside, also through a link, is refused. A sandbox also refuses changes inside a <c>.git</c> folder, since git runs the programs its settings name. Without one every path on the machine is.
 /// </summary>
 /// <param name="root">The full path of the folder.</param>
 /// <param name="sandbox">Whether only paths inside the folder are accepted.</param>
@@ -71,6 +71,7 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
     {
         string source = Resolve(from);
         string destination = Resolve(to);
+        Changeable(to, destination);
 
         if (source == Root || destination == Root || Path.GetPathRoot(destination) == destination)
         {
@@ -142,6 +143,11 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
             throw new FileNotFoundException($"The file '{path}' does not exist.");
         }
 
+        if (mode != StoreOpenMode.Read)
+        {
+            Changeable(path, full);
+        }
+
         if (!existing)
         {
             if (Directory.Exists(full))
@@ -173,6 +179,7 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
     public Task Delete(string path, CancellationToken cancellation = default)
     {
         string full = Resolve(path);
+        Changeable(path, full);
 
         if (full == Root || Path.GetPathRoot(full) == full)
         {
@@ -199,6 +206,7 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
     public Task CreateFolder(string path, CancellationToken cancellation = default)
     {
         string full = Resolve(path);
+        Changeable(path, full);
 
         if (File.Exists(full))
         {
@@ -239,10 +247,27 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
         return canonical;
     }
 
+    private void Changeable(string relative, string full)
+    {
+        // The name as given counts as well as where it leads, so that a .git that is itself a link stays as it is.
+        if (sandbox && (InGit(full) || InGit(Path.GetFullPath(Path.Combine(Root, relative)))))
+        {
+            throw new UnauthorizedAccessException($"'{relative}' is part of a .git folder, which cannot be changed from a sandbox.");
+        }
+    }
+
+    // Windows and macOS take other spellings for the same folder: another case, trailing dots and spaces, a stream name, a short name and characters that are not shown.
+    private bool InGit(string full)
+        => Path.GetRelativePath(Root, full).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            .Select(segment => string.Concat(segment.Split(':')[0].Where(character => char.GetUnicodeCategory(character) != UnicodeCategory.Format)).TrimEnd('.', ' '))
+            .Any(name => name.Equals(".git", StringComparison.OrdinalIgnoreCase) || name.Equals("git~1", StringComparison.OrdinalIgnoreCase));
+
     private bool Relocate(string from, DiskStore other, string to)
     {
         string source = Resolve(from);
         string destination = other.Resolve(to);
+        Changeable(from, source);
+        other.Changeable(to, destination);
 
         if (source == Root || Path.GetPathRoot(source) == source)
         {
@@ -352,7 +377,7 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
         }
     }
 
-    private string Canonical(string full)
+    private string Canonical(string full, int depth = 0)
     {
         string current = Path.GetPathRoot(full)!;
 
@@ -363,7 +388,8 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
 
             if (info.LinkTarget is not null && info.ResolveLinkTarget(true) is { } target)
             {
-                current = target.FullName;
+                // The target's own path may go through links as well, so it is resolved from its start; a loop of links resolves to nothing inside the root.
+                current = depth < 40 ? Canonical(target.FullName, depth + 1) : throw new UnauthorizedAccessException("Too many symbolic links.");
             }
         }
 

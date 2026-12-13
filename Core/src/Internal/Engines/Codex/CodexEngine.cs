@@ -13,11 +13,20 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
     private readonly TimeSpan branchTimeout = TimeSpan.FromSeconds(60);
 
-    private readonly string[] access = ["--disable", "shell_tool", "--disable", "multi_agent", "-c", "sandbox_mode=\"read-only\"", "-c", "approval_policy=\"never\""];
+    // Codex is left with nothing of its own to work with, so that it does everything through the library's tools, as Claude Code does.
+    private readonly string[] withheld = ["shell_tool", "unified_exec", "shell_snapshot", "multi_agent", "multi_agent_v2", "view_image", "image_generation", "apps", "plugins", "remote_plugin", "plugin_sharing", "hooks", "goals", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "skill_search", "skill_mcp_dependency_install", "tool_suggest", "workspace_dependencies"];
+
+    private readonly string[] access = ["-c", "tools.view_image=false", "-c", "tools.update_plan.enabled=false", "-c", "tools.experimental_request_user_input.enabled=false", "-c", "agents.enabled=false", "-c", "skills.include_instructions=false", "-c", "sandbox_mode=\"read-only\"", "-c", "approval_policy=\"never\""];
+
+    private readonly ICodexHome homes = new CodexHome();
+
+    private readonly IConfinement confinement = new Confinement();
 
     private readonly UTF8Encoding utf8 = new(false);
 
-    private readonly string sessions = Path.Combine(configFolder ?? Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex"), "sessions");
+    private readonly string home = configFolder ?? Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+
+    private string Sessions => Path.Combine(home, "sessions");
 
     /// <summary>
     /// Gets how long a read of the context window waits for the app server to report it, which it does by itself once a conversation has begun.
@@ -52,7 +61,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
     /// <inheritdoc />
     public bool HasSession(string aiSessionId)
-        => Directory.Exists(sessions) && Directory.EnumerateFiles(sessions, $"rollout-*-{aiSessionId}.jsonl", SearchOption.AllDirectories).Any();
+        => Directory.Exists(Sessions) && Directory.EnumerateFiles(Sessions, $"rollout-*-{aiSessionId}.jsonl", SearchOption.AllDirectories).Any();
 
     /// <inheritdoc />
     public string FormatSchema(JsonElement schema)
@@ -91,14 +100,23 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     {
         ProcessStartInfo start = new(command) { WorkingDirectory = given.WorkingFolder };
 
-        foreach (string argument in (string[])["app-server", .. access, .. given.Servers.SelectMany(Server)])
+        foreach (string argument in (string[])["app-server", .. Isolated(), "-c", $"web_search=\"{(given.Search ? "live" : "disabled")}\"", .. given.IsUntrusted || given.IsSandboxed ? Untrusted(given.WorkingFolder) : [], .. given.Servers.SelectMany(Server)])
         {
             start.ArgumentList.Add(argument);
         }
 
-        if (configFolder is not null)
+        // The user's settings may register servers with tools of their own, and trusted folders whose settings apply.
+        start.Environment["CODEX_HOME"] = homes.Prepare(home);
+
+        if (given.IsUntrusted || given.IsSandboxed)
         {
-            start.Environment["CODEX_HOME"] = configFolder;
+            confinement.RefuseBareRepositories(start);
+        }
+
+        // Codex runs git in the workspace by itself, and git runs the programs a repository's settings name, which an AI that only writes files could set. Windows would not find a stand-in for git.exe, so there only a confined workspace is refused.
+        if (given.IsUntrusted || !OperatingSystem.IsWindows())
+        {
+            confinement.BlockGit(start);
         }
 
         if (given.ApiKey is not null)
@@ -171,7 +189,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         }
 
         File.Delete(path);
-        string root = Path.GetFullPath(sessions);
+        string root = Path.GetFullPath(Sessions);
 
         for (string? folder = Path.GetDirectoryName(path); folder is not null && Path.GetFullPath(folder).Length > root.Length && !Directory.EnumerateFileSystemEntries(folder).Any(); folder = Path.GetDirectoryName(folder))
         {
@@ -301,12 +319,13 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         PromptModel? cheapest = models.FirstOrDefault(model => model.Description?.Contains("fast", StringComparison.OrdinalIgnoreCase) == true) ?? models.FirstOrDefault();
         ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
 
-        foreach (string argument in (string[])["exec", "--json", "--skip-git-repo-check", "--ephemeral", .. cheapest is null ? [] : (string[])["-m", cheapest.Id], .. cheapest?.Lowest().GetValueOrDefault("effort") is { } effort ? (string[])["-c", $"model_reasoning_effort=\"{effort}\""] : [], .. access, "-"])
+        foreach (string argument in (string[])["exec", "--json", "--skip-git-repo-check", "--ephemeral", .. cheapest is null ? [] : (string[])["-m", cheapest.Id], .. cheapest?.Lowest().GetValueOrDefault("effort") is { } effort ? (string[])["-c", $"model_reasoning_effort=\"{effort}\""] : [], .. Isolated(), "-c", "web_search=\"disabled\"", "-"])
         {
             start.ArgumentList.Add(argument);
         }
 
         Configure(start, apiKey);
+        start.Environment["CODEX_HOME"] = homes.Prepare(home);
         return start;
     }
 
@@ -343,7 +362,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     }
 
     private string? Find(string aiSessionId)
-        => Directory.Exists(sessions) ? Directory.EnumerateFiles(sessions, $"rollout-*-{aiSessionId}.jsonl", SearchOption.AllDirectories).FirstOrDefault() : null;
+        => Directory.Exists(Sessions) ? Directory.EnumerateFiles(Sessions, $"rollout-*-{aiSessionId}.jsonl", SearchOption.AllDirectories).FirstOrDefault() : null;
 
     /// <summary>
     /// Reads what a notification of the app server reports about the items of a turn.
@@ -495,6 +514,33 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         ];
     }
 
+    private string[] Isolated() =>
+    [
+        .. withheld.SelectMany(feature => (string[])["-c", $"features.{feature}=false"]),
+        .. access,
+        .. homes.WriteCatalog(home, command) is { } catalog ? (string[])["-c", $"model_catalog_json={Toml(catalog)}"] : []
+    ];
+
+    private string[] Untrusted(string folder) => ["-c", $"projects.{Toml(folder)}.trust_level=\"untrusted\"", .. LeadsOut(folder) ? (string[])["-c", "project_doc_max_bytes=0"] : []];
+
+    // Codex follows a link when it reads a project's instructions, and a link can name any file of this computer.
+    private bool LeadsOut(string folder)
+    {
+        foreach (string name in (string[])["AGENTS.md", "AGENTS.override.md"])
+        {
+            try
+            {
+                _ = DiskStore.Open(folder).Resolve(name);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private string[] Server(PromptEngineServer server)
     {
         string prefix = $"mcp_servers.{server.Name}";
@@ -584,6 +630,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     private ProcessStartInfo AppServer(string? apiKey)
     {
         ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
+
         start.ArgumentList.Add("app-server");
 
         if (configFolder is not null)
@@ -594,6 +641,11 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         if (apiKey is not null)
         {
             start.Environment["CODEX_API_KEY"] = apiKey;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            confinement.BlockGit(start);
         }
 
         return start;

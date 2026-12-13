@@ -19,7 +19,7 @@ public sealed class CodexEngineModelsTests : IDisposable
         => temp.Dispose();
 
     private CodexEngine Engine(string body, string? state = null, TimeSpan? timeout = null)
-        => new(temp.Script("codex", body), state) { ModelsTimeout = timeout ?? TimeSpan.FromSeconds(30) };
+        => new(temp.Script("codex", body), state ?? temp.Combine("codex-state")) { ModelsTimeout = timeout ?? TimeSpan.FromSeconds(30) };
 
     private string Prints(string json)
         => $"cat <<'EOF'\n{json}\nEOF";
@@ -110,7 +110,7 @@ public sealed class CodexEngineModelsTests : IDisposable
         string json = """{"models":[{"slug":"first","visibility":"list"},{"slug":"second","visibility":"list"}]}""";
 
         ProcessStartInfo first = await Engine(Prints(json)).CreateTestStart(null);
-        ProcessStartInfo none = await new CodexEngine(temp.Combine("not-installed")).CreateTestStart(null);
+        ProcessStartInfo none = await new CodexEngine(temp.Combine("not-installed"), temp.Combine("codex-state")).CreateTestStart(null);
 
         Assert.Equal("first", first.ArgumentList[first.ArgumentList.IndexOf("-m") + 1]);
         Assert.DoesNotContain("-m", none.ArgumentList);

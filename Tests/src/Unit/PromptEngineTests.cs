@@ -6,7 +6,7 @@ public sealed class PromptEngineTests
     public async Task TheEnginesOfTheBuiltInTools_HaveTheDefaultSettings()
     {
         ClaudeEngine claude = new();
-        CodexEngine codex = new("/nonexistent/codex");
+        CodexEngine codex = new("/nonexistent/codex", Path.Combine(Path.GetTempPath(), "liveai-codex-tests"));
 
         Assert.Equal(("Claude Code", "claude"), (claude.Identifier, (await claude.CreateTestStart(null)).FileName));
         Assert.Equal(("Codex", "/nonexistent/codex"), (codex.Identifier, (await codex.CreateTestStart(null)).FileName));
@@ -16,12 +16,13 @@ public sealed class PromptEngineTests
     public async Task EnginesMadeWithOtherSettings_UseThem()
     {
         IPromptEngine claude = new ClaudeEngine("my-claude", "/claude");
-        IPromptEngine codex = new CodexEngine("my-codex", "/codex");
+        string state = Path.Combine(Path.GetTempPath(), "liveai-codex-tests");
+        IPromptEngine codex = new CodexEngine("my-codex", state);
         ProcessStartInfo claudeStart = await claude.CreateTestStart(null);
         ProcessStartInfo codexStart = await codex.CreateTestStart(null);
 
         Assert.Equal(("my-claude", "/claude"), (claudeStart.FileName, claudeStart.Environment["CLAUDE_CONFIG_DIR"]));
-        Assert.Equal(("my-codex", "/codex"), (codexStart.FileName, codexStart.Environment["CODEX_HOME"]));
+        Assert.Equal(("my-codex", Path.Combine(state, "liveai")), (codexStart.FileName, codexStart.Environment["CODEX_HOME"]));
     }
 
     [Fact]
