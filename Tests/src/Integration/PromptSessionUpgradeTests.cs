@@ -32,7 +32,7 @@ public sealed class PromptSessionUpgradeTests : IDisposable
         await using IPromptSession session = await prompter.Load(id);
 
         Assert.Equal((id, PromptProvider.Claude), (info.Id, info.Provider));
-        Assert.Equal((PromptCapability.Strong, PromptEffort.High, true), (session.Configuration.Capability, session.Configuration.Effort, session.Configuration.IsSystemAccessAllowed));
+        Assert.Equal((PromptCapability.Strong, PromptEffort.High, true), (session.Configuration.Model.Capability, session.Configuration.Effort.Effort!.Value, session.Configuration.IsSystemAccessAllowed));
         Assert.Equal(temp.Combine("app"), session.WorkspacePath);
     }
 

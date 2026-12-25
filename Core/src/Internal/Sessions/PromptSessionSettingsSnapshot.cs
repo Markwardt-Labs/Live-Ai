@@ -6,29 +6,14 @@ namespace Markwardt.LiveAi;
 internal sealed record PromptSessionSettingsSnapshot
 {
     /// <summary>
-    /// Gets how capable the model is.
+    /// Gets which model runs.
     /// </summary>
-    public required PromptCapability Capability { get; init; }
+    public required PromptModelTarget Model { get; init; }
 
     /// <summary>
     /// Gets how much effort the model puts into each prompt.
     /// </summary>
-    public required PromptEffort Effort { get; init; }
-
-    /// <summary>
-    /// Gets the model asked for by name, or <see langword="null" /> to choose by capability.
-    /// </summary>
-    public string? Model { get; init; }
-
-    /// <summary>
-    /// Gets the version of the model to stay on, or <see langword="null" /> for the latest.
-    /// </summary>
-    public string? ModelVersion { get; init; }
-
-    /// <summary>
-    /// Gets the effort level asked for by name, or <see langword="null" /> to go by the effort.
-    /// </summary>
-    public string? EffortLevel { get; init; }
+    public required PromptEffortTarget Effort { get; init; }
 
     /// <summary>
     /// Gets a value indicating whether the AI has a shell tool.
@@ -81,11 +66,8 @@ internal sealed record PromptSessionSettingsSnapshot
     /// <param name="target">The settings to set.</param>
     public void CopyTo(PromptSessionSettings target)
     {
-        target.Capability = Capability;
-        target.Effort = Effort;
         target.Model = Model;
-        target.ModelVersion = ModelVersion;
-        target.EffortLevel = EffortLevel;
+        target.Effort = Effort;
         target.IsShellAllowed = IsShellAllowed;
         target.IsSystemAccessAllowed = IsSystemAccessAllowed;
         target.IsWebAllowed = IsWebAllowed;

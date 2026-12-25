@@ -43,7 +43,7 @@ public sealed class ConfigurationAcrossToolsTests : IAsyncLifetime
 
     private void Configure(IPromptSessionConfiguration configuration, int variant)
     {
-        configuration.Capability = variant == 0 ? PromptCapability.Strong : PromptCapability.Fast;
+        configuration.Model = variant == 0 ? PromptCapability.Strong : PromptCapability.Fast;
         configuration.Effort = variant == 0 ? PromptEffort.High : PromptEffort.Low;
         configuration.IsShellAllowed = variant == 0;
         configuration.IsWebAllowed = variant == 0;
@@ -53,7 +53,7 @@ public sealed class ConfigurationAcrossToolsTests : IAsyncLifetime
     }
 
     private (PromptCapability, PromptEffort, bool, bool, bool, string?, bool) Read(IPromptSessionConfiguration configuration)
-        => (configuration.Capability, configuration.Effort, configuration.IsShellAllowed, configuration.IsWebAllowed, configuration.IsSystemAccessAllowed, configuration.Instructions, configuration.IsImageGenerationAllowed);
+        => (configuration.Model.Capability, configuration.Effort.Effort!.Value, configuration.IsShellAllowed, configuration.IsWebAllowed, configuration.IsSystemAccessAllowed, configuration.Instructions, configuration.IsImageGenerationAllowed);
 
     [Theory]
     [MemberData(nameof(Tools))]

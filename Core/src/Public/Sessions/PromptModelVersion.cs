@@ -6,7 +6,7 @@ namespace Markwardt.LiveAi;
 public sealed record PromptModelVersion
 {
     /// <summary>
-    /// Gets the version number, such as <c>5.6</c>, which is what <see cref="IPromptSessionConfiguration.ModelVersion" /> takes, or <see langword="null" /> when it is not known.
+    /// Gets the version number, such as <c>5.6</c>, which is what <see cref="PromptModelTarget.Named" /> takes as the version, or <see langword="null" /> when it is not known.
     /// </summary>
     public string? Number { get; init; }
 
@@ -16,7 +16,7 @@ public sealed record PromptModelVersion
     public required string ModelId { get; init; }
 
     /// <summary>
-    /// Gets the effort levels this version offers, as the tool names them and the weakest first (<see cref="IPromptSessionConfiguration.EffortLevel" />), or none for a model without such a setting.
+    /// Gets the effort levels this version offers, as the tool names them and the weakest first (<see cref="PromptEffortTarget.Named" />), or none for a model without such a setting.
     /// </summary>
     public IReadOnlyList<string> Efforts { get; init; } = [];
 

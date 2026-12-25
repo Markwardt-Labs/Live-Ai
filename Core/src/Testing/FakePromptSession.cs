@@ -963,7 +963,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
         {
             lock (gate)
             {
-                Dictionary<string, string> found = new(StringComparer.Ordinal) { ["Provider"] = "Fake", ["Model"] = settings.Model is { } model ? string.Join(' ', new[] { model, settings.ModelVersion }.OfType<string>()) : $"Fake {settings.Capability}", ["Effort"] = settings.EffortLevel ?? settings.Effort.ToString() };
+                Dictionary<string, string> found = new(StringComparer.Ordinal) { ["Provider"] = "Fake", ["Model"] = settings.Model.Name is null ? $"Fake {settings.Model.Capability}" : settings.Model.ToString(), ["Effort"] = settings.Effort.Level ?? $"{settings.Effort.Effort}" };
 
                 if (!found.OrderBy(entry => entry.Key, StringComparer.Ordinal).SequenceEqual(descriptors.OrderBy(entry => entry.Key, StringComparer.Ordinal)))
                 {
@@ -992,11 +992,8 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
                 Text = run.Text,
                 Attachments = run.Attachments,
                 Schema = run.Schema,
-                Capability = settings.Capability,
-                Effort = settings.Effort,
                 Model = settings.Model,
-                ModelVersion = settings.ModelVersion,
-                EffortLevel = settings.EffortLevel,
+                Effort = settings.Effort,
                 Notes = [.. notes]
             };
 

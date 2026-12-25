@@ -297,6 +297,43 @@ public sealed class PrompterTests
     }
 
     [Fact]
+    public async Task Resolve_SaysWhatAGeneralAndANamedChoiceComeTo()
+    {
+        Prompter prompter = new(store.Object, opener.Object, runner.Object, TimeProvider.System, _ =>
+        {
+            Mock<IPromptEngine> engine = new();
+            engine.SetupGet(mock => mock.Identifier).Returns("Claude");
+            engine.SetupGet(mock => mock.Provider).Returns(PromptProvider.Claude);
+            engine.Setup(mock => mock.GetModels(It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(
+            [
+                new PromptModel { Id = "sonnet", Name = "Sonnet", Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "high"])] },
+                new PromptModel { Id = "opus", Settings = [] }
+            ]);
+            return engine.Object;
+        });
+        prompter.Environment = new PromptEnvironment { Capability = PromptCapability.Balanced, Effort = PromptEffort.Low };
+
+        PromptModelResolution byDefault = await prompter.Resolve(new ClaudeSetup());
+        PromptModelResolution general = await prompter.Resolve(new ClaudeSetup(), PromptCapability.Strong, PromptEffort.High);
+        PromptModelResolution named = await prompter.Resolve(new ClaudeSetup(), PromptModelTarget.Named("sonnet"), PromptEffortTarget.Named("max"));
+
+        Assert.Equal(("sonnet", "Sonnet", "low"), (byDefault.ModelId, byDefault.Name, byDefault.EffortLevel));
+        Assert.Equal(("opus", "opus", null), (general.ModelId, general.Name, general.EffortLevel));
+        Assert.Equal(("sonnet", "high"), (named.ModelId, named.EffortLevel));
+        store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ASetupThatLeavesTheModelOfACapabilityBlank_IsRefused()
+    {
+        ClaudeSetup blank = new() { Models = PromptCapabilityModels.All(" ") };
+
+        await Assert.ThrowsAsync<ArgumentException>(() => Subject().Create(blank));
+        await Assert.ThrowsAsync<ArgumentException>(() => Subject().Resolve(blank));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => Subject().Resolve(null!));
+    }
+
+    [Fact]
     public async Task LocalWithTheModelsOfTheEnvironment_NeedsNoneInItsSetup()
     {
         Prompter prompter = Subject(PromptProvider.Local);

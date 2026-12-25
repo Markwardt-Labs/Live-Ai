@@ -44,12 +44,12 @@ public sealed class EnvironmentTests : IDisposable
         Prompter prompter = new(temp.Combine("data")) { Environment = new PromptEnvironment { ClaudeCommand = Claude("claude-one", "from one"), ClaudeConfigFolder = temp.Combine("claude-state"), Capability = PromptCapability.Strong, Effort = PromptEffort.High, IsShellAllowed = true, IsSystemAccessAllowed = true, Instructions = "Be brief." } };
         IPromptSession created = temp.Track(await prompter.Create(new ClaudeSetup()));
 
-        Assert.Equal((PromptCapability.Strong, PromptEffort.High, true, true, "Be brief."), (created.Configuration.Capability, created.Configuration.Effort, created.Configuration.IsShellAllowed, created.Configuration.IsSystemAccessAllowed, created.Configuration.Instructions));
-        created.Configuration.Capability = PromptCapability.Fast;
+        Assert.Equal((PromptCapability.Strong, PromptEffort.High, true, true, "Be brief."), (created.Configuration.Model.Capability, created.Configuration.Effort.Effort!.Value, created.Configuration.IsShellAllowed, created.Configuration.IsSystemAccessAllowed, created.Configuration.Instructions));
+        created.Configuration.Model = PromptCapability.Fast;
         await created.DisposeAsync();
         IPromptSession loaded = temp.Track(await prompter.Load(created.Id));
 
-        Assert.Equal((PromptCapability.Fast, PromptEffort.High, true, true, "Be brief."), (loaded.Configuration.Capability, loaded.Configuration.Effort, loaded.Configuration.IsShellAllowed, loaded.Configuration.IsSystemAccessAllowed, loaded.Configuration.Instructions));
+        Assert.Equal((PromptCapability.Fast, PromptEffort.High, true, true, "Be brief."), (loaded.Configuration.Model.Capability, loaded.Configuration.Effort.Effort!.Value, loaded.Configuration.IsShellAllowed, loaded.Configuration.IsSystemAccessAllowed, loaded.Configuration.Instructions));
     }
 
     [Theory]
@@ -89,14 +89,14 @@ public sealed class EnvironmentTests : IDisposable
         Prompter prompter = new(temp.Combine("data")) { Environment = new PromptEnvironment { ClaudeCommand = Claude("claude-one", "from one"), ClaudeConfigFolder = temp.Combine("claude-state"), Capability = PromptCapability.Strong, Effort = PromptEffort.Low, IsWebAllowed = true } };
         IPromptSession created = temp.Track(await prompter.Create(new ClaudeSetup()));
 
-        Assert.Equal((PromptCapability.Strong, PromptEffort.Low, true, false, false), (created.Configuration.Capability, created.Configuration.Effort, created.Configuration.IsWebAllowed, created.Configuration.IsSystemAccessAllowed, created.Configuration.IsShellAllowed));
-        created.Configuration.Capability = PromptCapability.Fast;
+        Assert.Equal((PromptCapability.Strong, PromptEffort.Low, true, false, false), (created.Configuration.Model.Capability, created.Configuration.Effort.Effort!.Value, created.Configuration.IsWebAllowed, created.Configuration.IsSystemAccessAllowed, created.Configuration.IsShellAllowed));
+        created.Configuration.Model = PromptCapability.Fast;
         await created.DisposeAsync();
         prompter.Environment = prompter.Environment with { Capability = PromptCapability.Max, IsWebAllowed = false, IsSystemAccessAllowed = true };
         IPromptSession loaded = temp.Track(await prompter.Load(created.Id));
         IPromptSession another = temp.Track(await prompter.Create(new ClaudeSetup()));
 
-        Assert.Equal((PromptCapability.Fast, PromptEffort.Low, true, false), (loaded.Configuration.Capability, loaded.Configuration.Effort, loaded.Configuration.IsWebAllowed, loaded.Configuration.IsSystemAccessAllowed));
-        Assert.Equal((PromptCapability.Max, false, true), (another.Configuration.Capability, another.Configuration.IsWebAllowed, another.Configuration.IsSystemAccessAllowed));
+        Assert.Equal((PromptCapability.Fast, PromptEffort.Low, true, false), (loaded.Configuration.Model.Capability, loaded.Configuration.Effort.Effort!.Value, loaded.Configuration.IsWebAllowed, loaded.Configuration.IsSystemAccessAllowed));
+        Assert.Equal((PromptCapability.Max, false, true), (another.Configuration.Model.Capability, another.Configuration.IsWebAllowed, another.Configuration.IsSystemAccessAllowed));
     }
 }

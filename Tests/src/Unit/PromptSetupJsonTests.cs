@@ -27,6 +27,18 @@ public sealed class PromptSetupJsonTests
     }
 
     [Fact]
+    public void ClaudeAndCodex_KeepTheModelsOfTheCapabilities()
+    {
+        PromptCapabilityModels models = new() { Fast = "a", Balanced = "b", Strong = "c", Max = "d" };
+
+        foreach (PromptSetup options in (PromptSetup[])[new ClaudeSetup { Models = models }, new CodexSetup { Models = models }])
+        {
+            Assert.Equal(options, JsonSerializer.Deserialize<PromptSetup>(JsonSerializer.Serialize(options)));
+            Assert.Contains("Balanced = b", options.ToString(), StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void Local_KeepsTheOverridesOfTheServerTheModelsAndTheContextOfEachCapability()
     {
         PromptSetup options = new LocalSetup { Overrides = new PromptServerSettings { Server = new Uri("http://box:11434/v1"), Models = new PromptCapabilityModels { Fast = "small", Balanced = "gemma4:26b", Strong = "big", Max = "huge" }, Contexts = new PromptCapabilityContexts { Fast = 4096, Max = 65536 } } };

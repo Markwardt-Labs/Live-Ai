@@ -23,7 +23,7 @@ public sealed class FakePromptSessionTests
         Assert.Equal(new Dictionary<string, string> { ["Provider"] = "Fake" }, session.Descriptors);
 
         await session.Request("one");
-        session.Configuration.Capability = PromptCapability.Max;
+        session.Configuration.Model = PromptCapability.Max;
         await session.Request("two");
         await session.Request("three");
         await recorder.Until(values => values.OfType<PromptDescriptorsEvent>().Count() == 2);
@@ -192,7 +192,7 @@ public sealed class FakePromptSessionTests
 
         Assert.Equal("look\n\nmore", prompt.Text);
         Assert.Equal([file], prompt.Attachments);
-        Assert.Equal((PromptCapability.Balanced, PromptEffort.High), (prompt.Capability, prompt.Effort));
+        Assert.Equal((PromptCapability.Balanced, PromptEffort.High), (prompt.Model.Capability, prompt.Effort.Effort!.Value));
         Assert.True(DateTimeOffset.UtcNow - prompt.Time < TimeSpan.FromMinutes(1));
     }
 
@@ -253,7 +253,7 @@ public sealed class FakePromptSessionTests
         session.Transient.Tools.Add(tool);
         session.Transient.McpServers["db"] = PromptMcpServer.Http("https://example.com/mcp");
 
-        Assert.Equal(PromptEffort.Low, session.Configuration.Effort);
+        Assert.Equal(PromptEffort.Low, session.Configuration.Effort.Effort!.Value);
         Assert.Equal("Be brief.", session.Configuration.Instructions);
         Assert.Equal([tool], session.Transient.Tools);
         Assert.Throws<ArgumentException>(() => session.Transient.Tools.Add(PromptTool.Create<Question, string>("read_file", "d", (_, _) => Task.FromResult("x"))));

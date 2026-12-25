@@ -199,7 +199,7 @@ public sealed class ForkSessionTests : IDisposable
     {
         await using IPromptSession origin = await Create(Claude);
         PromptTool tool = PromptTool.Create<Question, string>("ask", "asks", (_, _) => Task.FromResult("a"));
-        origin.Configuration.Capability = PromptCapability.Strong;
+        origin.Configuration.Model = PromptCapability.Strong;
         origin.Configuration.Effort = PromptEffort.High;
         origin.Configuration.IsShellAllowed = true;
         origin.Configuration.IsSystemAccessAllowed = true;
@@ -211,7 +211,7 @@ public sealed class ForkSessionTests : IDisposable
 
         await using IPromptSession fork = temp.Track(await origin.Fork());
 
-        Assert.Equal((PromptCapability.Strong, PromptEffort.High), (fork.Configuration.Capability, fork.Configuration.Effort));
+        Assert.Equal((PromptCapability.Strong, PromptEffort.High), (fork.Configuration.Model.Capability, fork.Configuration.Effort.Effort!.Value));
         Assert.True(fork.Configuration.IsShellAllowed);
         Assert.True(fork.Configuration.IsSystemAccessAllowed);
         Assert.True(fork.Configuration.IsWebAllowed);

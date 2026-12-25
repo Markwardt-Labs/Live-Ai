@@ -16,7 +16,7 @@ internal static class TestServices
         /// <returns>The model and its settings.</returns>
         public async Task<(PromptModel Model, IReadOnlyDictionary<string, string> Settings)> Select(PromptCapability capability, PromptEffort effort, string? apiKey = null)
         {
-            PromptModelSelection selection = await service.Select(new PromptModelRequest { Capability = capability, Effort = effort }, apiKey);
+            PromptModelSelection selection = await service.Select(new PromptModelRequest { Model = capability, Effort = effort }, apiKey);
             return (selection.Model, selection.Settings);
         }
     }

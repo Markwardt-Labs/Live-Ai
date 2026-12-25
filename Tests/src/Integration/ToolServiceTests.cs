@@ -209,7 +209,7 @@ public sealed class ToolServiceTests : IDisposable
 
         foreach (IPromptSession session in new[] { created, loaded })
         {
-            Assert.Equal((PromptCapability.Balanced, PromptEffort.High), (session.Configuration.Capability, session.Configuration.Effort));
+            Assert.Equal((PromptCapability.Balanced, PromptEffort.High), (session.Configuration.Model.Capability, session.Configuration.Effort.Effort!.Value));
             Assert.Empty(session.Transient.Tools);
         }
     }
@@ -243,9 +243,9 @@ public sealed class ToolServiceTests : IDisposable
         IPromptSession loaded = await Service(Claude).Load(created.Id);
 
         Assert.Equal(created.Id, loaded.Id);
-        Assert.Equal((PromptEffort.High, true, "Be brief."), (loaded.Configuration.Effort, loaded.Configuration.IsShellAllowed, loaded.Configuration.Instructions));
+        Assert.Equal((PromptEffort.High, true, "Be brief."), (loaded.Configuration.Effort.Effort!.Value, loaded.Configuration.IsShellAllowed, loaded.Configuration.Instructions));
         Assert.Empty(loaded.Transient.McpServers);
-        loaded.Configuration.Capability = PromptCapability.Strong;
+        loaded.Configuration.Model = PromptCapability.Strong;
         Assert.Equal("claude says hi", await loaded.Request("second"));
         string[] arguments = await File.ReadAllLinesAsync(temp.Combine("claude-args.txt"));
         Assert.Equal("claude-session", arguments[Array.IndexOf(arguments, "--resume") + 1]);
@@ -266,7 +266,7 @@ public sealed class ToolServiceTests : IDisposable
         Assert.Contains("mcp__liveai__write_file", first[Array.IndexOf(first, "--allowedTools") + 1].Split(','));
         Assert.DoesNotContain("opus", first);
 
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         await session.Request("second");
 
         Assert.Contains("opus", await File.ReadAllLinesAsync(temp.Combine("claude-args.txt")));
@@ -343,7 +343,7 @@ public sealed class ToolServiceTests : IDisposable
     {
         Prompter prompter = TestServices.MakePrompter(Claude, temp.Combine("data"));
         IPromptSession created = temp.Track(await prompter.Create(new ClaudeSetup { ApiKey = "very-secret" }));
-        created.Configuration.Capability = PromptCapability.Strong;
+        created.Configuration.Model = PromptCapability.Strong;
         created.Configuration.Effort = PromptEffort.High;
         created.Configuration.IsShellAllowed = true;
         created.Configuration.IsSystemAccessAllowed = true;
@@ -354,7 +354,7 @@ public sealed class ToolServiceTests : IDisposable
 
         IPromptSession loaded = temp.Track(await prompter.Load(created.Id));
 
-        Assert.Equal((PromptCapability.Strong, PromptEffort.High, true, true, true, "Be brief."), (loaded.Configuration.Capability, loaded.Configuration.Effort, loaded.Configuration.IsShellAllowed, loaded.Configuration.IsSystemAccessAllowed, loaded.Configuration.IsWebAllowed, loaded.Configuration.Instructions));
+        Assert.Equal((PromptCapability.Strong, PromptEffort.High, true, true, true, "Be brief."), (loaded.Configuration.Model.Capability, loaded.Configuration.Effort.Effort!.Value, loaded.Configuration.IsShellAllowed, loaded.Configuration.IsSystemAccessAllowed, loaded.Configuration.IsWebAllowed, loaded.Configuration.Instructions));
         Assert.True(loaded.Configuration.IsImageGenerationAllowed);
         Assert.Contains("very-secret", await Stored(), StringComparison.Ordinal);
         await loaded.Request("again");

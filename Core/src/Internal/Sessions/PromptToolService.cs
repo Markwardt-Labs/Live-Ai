@@ -302,7 +302,9 @@ internal sealed class PromptToolService : IPromptToolService
         PromptModel? model = null;
         PromptModelChoice? latest = null;
 
-        if (request.Model is { } name)
+        PromptCapability capability = request.Model.Capability;
+
+        if (request.Model.Name is { } name)
         {
             IReadOnlyList<PromptModelChoice> choices = models.ToChoices(engine.Provider);
 
@@ -310,7 +312,7 @@ internal sealed class PromptToolService : IPromptToolService
             {
                 (PromptModelChoice choice, PromptModelVersion? version) = found;
 
-                if (request.Version is { } number)
+                if (request.Model.Version is { } number)
                 {
                     version = choice.Versions.FirstOrDefault(candidate => candidate.Number == number);
 
@@ -330,18 +332,18 @@ internal sealed class PromptToolService : IPromptToolService
 
             if (model is null)
             {
-                model = models.ChooseFor(request.Capability, engine.PreferredModels?.For(request.Capability));
+                model = ForCapability(models, capability, listedByTool, notes);
                 notes.Add($"The model '{name}' is not offered{(listedByTool ? " any more" : " right now")}, so {(string.IsNullOrWhiteSpace(model.Name) ? model.Id : model.Name)} is used.");
             }
         }
 
-        model ??= models.ChooseFor(request.Capability, engine.PreferredModels?.For(request.Capability));
-        IReadOnlyDictionary<string, string>? overrides = engine.ModelOverrides(request.Capability);
+        model ??= ForCapability(models, capability, listedByTool, notes);
+        IReadOnlyDictionary<string, string>? overrides = engine.ModelOverrides(capability);
 
         return new PromptModelSelection
         {
             Model = model,
-            Settings = request.EffortLevel is { } level ? model.SettingsFor(level, overrides) : model.SettingsFor(request.Effort, overrides),
+            Settings = request.Effort.Level is { } level ? model.SettingsFor(level, overrides) : model.SettingsFor(request.Effort.Effort ?? PromptEffort.High, overrides),
             Latest = latest?.Id,
             LatestName = latest?.Name,
             LatestVersion = latest?.Latest.Number,
@@ -357,6 +359,26 @@ internal sealed class PromptToolService : IPromptToolService
     {
         IReadOnlyList<PromptModel> models = (await Models(apiKey, false, cancellation)).Models;
         return models.Count > 0 ? (models, true) : (engine.FallbackModels ?? [], false);
+    }
+
+    // A local setup names the models it runs, so a missing one fails instead of loading another; for the other tools the names only steer the choice.
+    private PromptModel ForCapability(IReadOnlyList<PromptModel> models, PromptCapability capability, bool listedByTool, List<string> notes)
+    {
+        string? preferred = engine.PreferredModels?.For(capability);
+
+        if (preferred is null || engine.Provider == PromptProvider.Local)
+        {
+            return models.ChooseFor(capability, preferred);
+        }
+
+        if (models.ToChoices(engine.Provider).Named(preferred) is { } found && Find(models, (found.Version ?? found.Choice.Latest).ModelId, found.Choice.Latest.ModelId) is { } named)
+        {
+            return named;
+        }
+
+        PromptModel chosen = models.ChooseFor(capability);
+        notes.Add($"The model '{preferred}' set for {capability} capability is not offered{(listedByTool ? string.Empty : " right now")}, so {(string.IsNullOrWhiteSpace(chosen.Name) ? chosen.Id : chosen.Name)} is used.");
+        return chosen;
     }
 
     // A version that another model stands for (the one an alias resolves to) is not listed by itself, so it takes what the alias offers.

@@ -234,7 +234,7 @@ public sealed class PersistentSessionTests : IDisposable
         await using IPromptSession session = await Session(Reply("hi"));
         await session.Request("first");
 
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Effort = PromptEffort.Low;
         await session.Request("second");
 
@@ -299,7 +299,7 @@ public sealed class PersistentSessionTests : IDisposable
         await using IPromptSession session = await Session(Reply("hi"), controls: refusing);
         await session.Request("first");
 
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("second"));
 
         Assert.Equal("no such model", exception.Message);
@@ -379,7 +379,7 @@ public sealed class PersistentSessionTests : IDisposable
         await using IPromptSession session = temp.Track(await Service(engine).Create(TestModels.Options));
         await session.Request("first");
 
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Effort = PromptEffort.Low;
         await session.Request("second");
 

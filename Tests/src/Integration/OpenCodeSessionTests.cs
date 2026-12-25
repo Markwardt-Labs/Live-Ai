@@ -249,12 +249,12 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     {
         server.OnPrompt = _ => server.Reply("ok");
         await using IPromptSession session = await Create();
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Effort = PromptEffort.Max;
 
         await session.Request("one");
         await session.Request("two");
-        session.Configuration.Capability = PromptCapability.Balanced;
+        session.Configuration.Model = PromptCapability.Balanced;
         session.Configuration.Effort = PromptEffort.Low;
         await session.Request("three");
 
@@ -306,10 +306,10 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         await using IPromptSession session = await TestServices.Make(engine, temp.Combine("data")).Create(new PromptToolServiceOptions { WorkspacePath = temp.Path });
         string providerId = new LocalServer(ollama.Api).ProviderId;
 
-        session.Configuration.Capability = PromptCapability.Fast;
+        session.Configuration.Model = PromptCapability.Fast;
         await session.Request("one");
         int fast = (await fake.Config()).GetProperty("provider").GetProperty(providerId).GetProperty("models").GetProperty("gemma4:26b").GetProperty("limit").GetProperty("context").GetInt32();
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         await session.Request("two");
         int strong = (await fake.Config()).GetProperty("provider").GetProperty(providerId).GetProperty("models").GetProperty("gemma4:26b").GetProperty("limit").GetProperty("context").GetInt32();
 

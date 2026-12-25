@@ -35,8 +35,8 @@ public sealed class PromptSessionTests
         provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((PromptModelRequest request, string? _, CancellationToken _) => new PromptModelSelection
             {
-                Model = new PromptModel { Id = request.Capability switch { PromptCapability.Fast => "haiku", PromptCapability.Balanced => "sonnet", PromptCapability.Strong => "opus", _ => "fable" }, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high", "max"])] },
-                Settings = new Dictionary<string, string> { ["effort"] = request.Effort.ToString().ToLowerInvariant() }
+                Model = new PromptModel { Id = request.Model.Capability switch { PromptCapability.Fast => "haiku", PromptCapability.Balanced => "sonnet", PromptCapability.Strong => "opus", _ => "fable" }, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high", "max"])] },
+                Settings = new Dictionary<string, string> { ["effort"] = request.Effort.Effort.ToString()!.ToLowerInvariant() }
             });
     }
 
@@ -115,7 +115,7 @@ public sealed class PromptSessionTests
         session.Subscribe(recorder);
 
         await session.Messages("one");
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Effort = PromptEffort.Low;
         await session.Messages("two");
         await session.Messages("three");
@@ -174,10 +174,10 @@ public sealed class PromptSessionTests
     {
         PromptSession session = Session(Record());
 
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Effort = PromptEffort.Low;
 
-        Assert.Equal((PromptCapability.Strong, PromptEffort.Low), (session.Configuration.Capability, session.Configuration.Effort));
+        Assert.Equal((PromptCapability.Strong, PromptEffort.Low), (session.Configuration.Model.Capability, session.Configuration.Effort.Effort!.Value));
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -186,9 +186,9 @@ public sealed class PromptSessionTests
     {
         PromptSession session = Session(Record());
 
-        Assert.Throws<ArgumentOutOfRangeException>(() => session.Configuration.Capability = (PromptCapability)99);
+        Assert.Throws<ArgumentOutOfRangeException>(() => session.Configuration.Model = (PromptCapability)99);
         Assert.Throws<ArgumentOutOfRangeException>(() => session.Configuration.Effort = (PromptEffort)99);
-        Assert.Equal((PromptCapability.Balanced, PromptEffort.High), (session.Configuration.Capability, session.Configuration.Effort));
+        Assert.Equal((PromptCapability.Balanced, PromptEffort.High), (session.Configuration.Model.Capability, session.Configuration.Effort.Effort!.Value));
     }
 
     private PromptSession Persistent(PromptSessionRecord? record = null)
@@ -334,7 +334,7 @@ public sealed class PromptSessionTests
         PromptSession session = Persistent();
         await session.Messages("one");
 
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Effort = PromptEffort.Max;
         await session.Messages("two");
 
@@ -368,7 +368,7 @@ public sealed class PromptSessionTests
         PromptSession session = Persistent();
         await session.Messages("one");
 
-        session.Configuration.Capability = session.Configuration.Capability;
+        session.Configuration.Model = session.Configuration.Model.Capability;
         await Task.Delay(100);
         await session.Messages("two");
 
@@ -1405,7 +1405,7 @@ public sealed class PromptSessionTests
         string answer = await run!("look into x", false, CancellationToken.None);
 
         Assert.Equal("the helper found it", answer);
-        Assert.Equal((PromptCapability.Balanced, "/work"), (session.Configuration.Capability, created!.WorkspacePath));
+        Assert.Equal((PromptCapability.Balanced, "/work"), (session.Configuration.Model.Capability, created!.WorkspacePath));
         Assert.Equal("Be brief.", helper.Configuration.Instructions);
         Assert.Contains("look into x", turns[^1].Text, StringComparison.Ordinal);
         Assert.Contains("delegated to you", turns[^1].Text, StringComparison.Ordinal);
@@ -1603,7 +1603,7 @@ public sealed class PromptSessionTests
 
         Assert.Throws<ObjectDisposedException>(() => session.Configuration.Effort = PromptEffort.High);
         Assert.Throws<ObjectDisposedException>(() => session.Transient.Tools.Add(Tool("late")));
-        Assert.Equal(PromptEffort.High, session.Configuration.Effort);
+        Assert.Equal(PromptEffort.High, session.Configuration.Effort.Effort!.Value);
     }
 
     [Fact]
@@ -1614,7 +1614,7 @@ public sealed class PromptSessionTests
         Assert.Throws<ArgumentException>(() => session.Transient.Tools.Add(Tool("bad name")));
         Assert.Throws<ArgumentOutOfRangeException>(() => session.Configuration.Effort = (PromptEffort)99);
 
-        Assert.Equal(PromptEffort.High, session.Configuration.Effort);
+        Assert.Equal(PromptEffort.High, session.Configuration.Effort.Effort!.Value);
         Assert.Empty(session.Transient.Tools);
     }
 
@@ -1625,7 +1625,7 @@ public sealed class PromptSessionTests
         await session.Messages("one");
 
         session.Configuration.Effort = PromptEffort.High;
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Instructions = "Be brief.";
         await session.Messages("two");
 
@@ -1638,7 +1638,7 @@ public sealed class PromptSessionTests
     {
         PromptSession session = Session(Record());
         runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events());
-        session.Configuration.Capability = PromptCapability.Strong;
+        session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Effort = PromptEffort.Low;
 
         await session.Messages("one");
@@ -1654,7 +1654,7 @@ public sealed class PromptSessionTests
         PromptSession session = Session(Record());
         IPromptSessionConfiguration configuration = session.Configuration;
 
-        Assert.Equal((PromptCapability.Balanced, PromptEffort.High, false), (configuration.Capability, configuration.Effort, configuration.IsShellAllowed));
+        Assert.Equal((PromptCapability.Balanced, PromptEffort.High, false), (configuration.Model.Capability, configuration.Effort.Effort!.Value, configuration.IsShellAllowed));
         Assert.Empty(session.Transient.Tools);
         Assert.Empty(session.Transient.McpServers);
         Assert.Null(session.Transient.Asker);

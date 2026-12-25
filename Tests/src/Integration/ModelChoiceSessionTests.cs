@@ -32,15 +32,15 @@ public sealed class ModelChoiceSessionTests : IDisposable
     {
         ScriptEngine before = Engine("claude-opus-5-6");
         IPromptSession first = temp.Track(await TestServices.Make(before, temp.Combine("data")).Create(TestModels.Options));
-        first.Configuration.Model = "opus";
-        first.Configuration.EffortLevel = "max";
+        first.Configuration.Model = PromptModelTarget.Named("opus");
+        first.Configuration.Effort = PromptEffortTarget.Named("max");
         Assert.Empty(await Ask(first));
         await first.DisposeAsync();
 
         ScriptEngine after = Engine("claude-opus-5-7");
         await using IPromptSession loaded = temp.Track(await TestServices.Make(after, temp.Combine("data")).Load(first.Id));
 
-        Assert.Equal(("opus", "max"), (loaded.Configuration.Model, loaded.Configuration.EffortLevel));
+        Assert.Equal(("opus", "max"), (loaded.Configuration.Model.Name, loaded.Configuration.Effort.Level));
         Assert.Equal(["Opus now runs version 5.7, up from 5.6."], await Ask(loaded));
         Assert.Equal(("opus", "high"), (after.Starts[^1].Model, after.Starts[^1].Settings["effort"]));
         Assert.Empty(await Ask(loaded));
@@ -51,13 +51,12 @@ public sealed class ModelChoiceSessionTests : IDisposable
     {
         ScriptEngine engine = Engine("claude-opus-5-6");
         await using IPromptSession session = temp.Track(await TestServices.Make(engine, temp.Combine("data")).Create(TestModels.Options));
-        session.Configuration.Model = "opus";
-        session.Configuration.ModelVersion = "5";
+        session.Configuration.Model = PromptModelTarget.Named("opus", "5");
 
         Assert.Empty(await Ask(session));
         Assert.Equal("claude-opus-5", engine.Starts[^1].Model);
 
-        session.Configuration.ModelVersion = "1";
+        session.Configuration.Model = PromptModelTarget.Named("opus", "1");
 
         Assert.Equal(["Opus 1 is not offered any more, so the latest Opus (5.6) is used."], await Ask(session));
         Assert.Equal("opus", engine.Starts[^1].Model);

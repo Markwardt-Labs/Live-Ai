@@ -11,6 +11,11 @@ public sealed record ClaudeSetup : PromptSetup
     public string? ApiKey { get; init; }
 
     /// <summary>
+    /// Gets the model that runs for each capability, by a name <see cref="IPrompter.ListModels" /> reports, or <see langword="null" />, the default, to have the library tell them apart by their names. A named model the tool does not offer is passed over for the library's choice, and a <see cref="PromptNoticeEvent" /> says so. It is stored with the session.
+    /// </summary>
+    public PromptCapabilityModels? Models { get; init; }
+
+    /// <summary>
     /// Describes the members for <see cref="object.ToString" />, with the API key hidden, so it does not end up in a log or a failure message.
     /// </summary>
     /// <param name="builder">Receives the text.</param>
@@ -20,6 +25,12 @@ public sealed record ClaudeSetup : PromptSetup
         base.PrintMembers(builder);
         builder.Append(", ");
         builder.Append("ApiKey = ").Append(ApiKey is null ? string.Empty : "***");
+
+        if (Models is not null)
+        {
+            builder.Append(", Models = ").Append(Models);
+        }
+
         return true;
     }
 }

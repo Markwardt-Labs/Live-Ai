@@ -30,9 +30,9 @@ IPrompter prompter = new Prompter();
 
 // ClaudeSetup, CodexSetup or LocalSetup (models on this machine or the network) name the tool
 IPromptSession session = await prompter.Create(new ClaudeSetup { WorkspacePath = "/path/to/project" });
-session.Configuration.Capability = PromptCapability.Strong;   // how capable the model should be
+session.Configuration.Model = PromptCapability.Strong;        // how capable the model should be
 session.Configuration.Effort = PromptEffort.High;             // how hard it should work
-// or name them: Configuration.Model = "opus", EffortLevel = "xhigh" (prompter.ListModels says what there is)
+// or name them: PromptModelTarget.Named("opus"), PromptEffortTarget.Named("xhigh") (prompter.ListModels says what there is)
 
 Console.WriteLine(await session.Request("Which file holds the entry point?"));
 string id = session.Id;
@@ -43,7 +43,7 @@ await using IPromptSession resumed = await prompter.Load(id);
 Console.WriteLine(await resumed.Request("And what does it do?"));
 ```
 
-The library picks the model and its reasoning level in the background from the capability and the effort, or runs the model, version and level a caller names from the list `ListModels` gives. The setup carries only what a session of the tool needs (an API key, which is stored with the session in plain text in a file only the current user can read, and the workspace), where the tools are and what new sessions start with is the `Environment` of the prompter, and the identifier alone is enough to load or delete a session.
+The library picks the model and its reasoning level in the background from a general capability and effort, or runs the model, version and level a caller names from the list `ListModels` gives. The setup carries only what a session of the tool needs (an API key, which is stored with the session in plain text in a file only the current user can read, and the workspace), where the tools are and what new sessions start with is the `Environment` of the prompter, and the identifier alone is enough to load or delete a session.
 
 ## Documentation
 

@@ -73,6 +73,19 @@ public interface IPrompter
     Task<IReadOnlyList<PromptModelChoice>> ListModels(PromptSetup setup, CancellationToken cancellation = default);
 
     /// <summary>
+    /// Says what a choice of model and effort comes to on a tool right now, without creating a session or sending a prompt. A session makes the same choice when its prompt starts, from the models the tool lists then.
+    /// </summary>
+    /// <param name="setup">The tool, the key it signs in with (the one of the environment when the setup has none), and the models it sets for the capabilities. The workspace is ignored.</param>
+    /// <param name="model">The model, general or named, or <see langword="null" /> for the capability of the environment (<see cref="PromptEnvironment.Capability" />).</param>
+    /// <param name="effort">The effort, general or named, or <see langword="null" /> for the one of the environment (<see cref="PromptEnvironment.Effort" />).</param>
+    /// <param name="cancellation">Cancels the choice.</param>
+    /// <returns>The model and effort level that would run.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="setup" /> is <see langword="null" />.</exception>
+    /// <exception cref="ArgumentException">The setup is of a kind the library does not know, or it leaves the model of a capability blank, or local models have none named.</exception>
+    /// <exception cref="PromptSessionException">The tool offers no usable model.</exception>
+    Task<PromptModelResolution> Resolve(PromptSetup setup, PromptModelTarget? model = null, PromptEffortTarget? effort = null, CancellationToken cancellation = default);
+
+    /// <summary>
     /// Finds out whether a tool is usable, with the cheapest model it has and the smallest prompt that will do. A missing command, a missing sign in and a wrong key all show up as the reason, and not as a failure in the middle of real work. Where the tool says how much of the subscription is used, the result carries that too.
     /// </summary>
     /// <param name="setup">The tool, and the key it signs in with (the one of the environment when the setup has none). The workspace is ignored.</param>
@@ -203,6 +216,25 @@ public sealed class Prompter : IPrompter
     }
 
     /// <inheritdoc />
+    public async Task<PromptModelResolution> Resolve(PromptSetup setup, PromptModelTarget? model = null, PromptEffortTarget? effort = null, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        PromptEnvironment environment = Environment;
+        Check(setup, environment);
+        PromptSetup given = WithKey(setup, environment);
+        PromptModelRequest request = new() { Model = model ?? environment.Capability, Effort = effort ?? environment.Effort };
+        PromptModelSelection selection = await Service(given, environment).Select(request, ApiKey(given), cancellation);
+
+        return new PromptModelResolution
+        {
+            ModelId = selection.Model.Id,
+            Name = string.IsNullOrWhiteSpace(selection.Model.Name) ? selection.Model.Id : selection.Model.Name,
+            EffortLevel = selection.Model.EffortSetting() is { } setting ? selection.Settings.GetValueOrDefault(setting.Id) : null,
+            Notes = selection.Notes
+        };
+    }
+
+    /// <inheritdoc />
     public Task<PromptTestResult> Test(PromptSetup setup, CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(setup);
@@ -252,7 +284,19 @@ public sealed class Prompter : IPrompter
                 throw new ArgumentException("Every capability needs the name of a model to run.", nameof(setup));
             }
         }
+        else if (Preferred(setup) is { } chosen && new[] { chosen.Fast, chosen.Balanced, chosen.Strong, chosen.Max }.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new ArgumentException("Every capability needs the name of a model to run.", nameof(setup));
+        }
     }
+
+    private PromptCapabilityModels? Preferred(PromptSetup setup)
+        => setup switch
+        {
+            ClaudeSetup claude => claude.Models,
+            CodexSetup codex => codex.Models,
+            _ => null
+        };
 
     private void CheckImages(bool allowed, PromptEnvironment environment)
     {
@@ -285,8 +329,8 @@ public sealed class Prompter : IPrompter
     private IPromptEngine CreateEngine(PromptSetup setup, PromptEnvironment environment)
         => setup switch
         {
-            ClaudeSetup => new ClaudeEngine(environment.ClaudeCommand, environment.ClaudeConfigFolder),
-            CodexSetup => new CodexEngine(environment.CodexCommand, environment.CodexConfigFolder),
+            ClaudeSetup claude => new ClaudeEngine(environment.ClaudeCommand, environment.ClaudeConfigFolder) { PreferredModels = claude.Models },
+            CodexSetup codex => new CodexEngine(environment.CodexCommand, environment.CodexConfigFolder) { PreferredModels = codex.Models },
             LocalSetup local => CreateOpenCodeEngine(local, environment),
             _ => throw new ArgumentException($"{setup.GetType().Name} is not a kind of session setup the library knows.", nameof(setup))
         };
@@ -300,8 +344,8 @@ public sealed class Prompter : IPrompter
     private string EngineKey(PromptSetup setup, PromptEnvironment environment)
         => setup switch
         {
-            ClaudeSetup => $"claude|{environment.ClaudeCommand}|{environment.ClaudeConfigFolder}",
-            CodexSetup => $"codex|{environment.CodexCommand}|{environment.CodexConfigFolder}",
+            ClaudeSetup claude => $"claude|{environment.ClaudeCommand}|{environment.ClaudeConfigFolder}|{claude.Models}",
+            CodexSetup codex => $"codex|{environment.CodexCommand}|{environment.CodexConfigFolder}|{codex.Models}",
             LocalSetup local => $"local|{environment.LocalCommand}|{Settle(local, environment)}",
             _ => throw new ArgumentException($"{setup.GetType().Name} is not a kind of session setup the library knows.", nameof(setup))
         };

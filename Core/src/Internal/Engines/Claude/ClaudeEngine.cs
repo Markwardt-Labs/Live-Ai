@@ -350,6 +350,9 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     }
 
     /// <inheritdoc />
+    public PromptCapabilityModels? PreferredModels { get; init; }
+
+    /// <inheritdoc />
     public IReadOnlyList<PromptModel> FallbackModels { get; } = [.. new[] { "haiku", "sonnet", "opus", "fable" }
         .Select(alias => new PromptModel { Id = alias, Name = PromptDescriptors.Capitalized(alias), AcceptsImages = true, CallsTools = true, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high", "max"], "medium")] })];
 

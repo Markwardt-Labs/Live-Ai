@@ -25,7 +25,7 @@ public sealed class PromptModelSelectionTests
     [Fact]
     public async Task Select_OfAModelByName_RunsItsLatestAndSaysWhichVersionThatIs()
     {
-        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = "opus", EffortLevel = "xhigh" });
+        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = PromptModelTarget.Named("opus"), Effort = PromptEffortTarget.Named("xhigh") });
 
         Assert.Equal(("opus", "high"), (selection.Model.Id, selection.Settings["effort"]));
         Assert.Equal(("opus", "Opus", "5.6"), (selection.Latest, selection.LatestName, selection.LatestVersion));
@@ -35,7 +35,7 @@ public sealed class PromptModelSelectionTests
     [Fact]
     public async Task Select_OfAnOlderVersion_RunsItWithoutAskingForTheLatest()
     {
-        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = "opus", Version = "5.5" });
+        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = PromptModelTarget.Named("opus", "5.5") });
 
         Assert.Equal(("claude-opus-5-5", "low"), (selection.Model.Id, selection.Settings["effort"]));
         Assert.Null(selection.Latest);
@@ -44,7 +44,7 @@ public sealed class PromptModelSelectionTests
     [Fact]
     public async Task Select_OfTheVersionTheAliasStandsFor_PinsItWithTheSettingsOfTheAlias()
     {
-        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = "opus", Version = "5.6", EffortLevel = "max" });
+        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = PromptModelTarget.Named("opus", "5.6"), Effort = PromptEffortTarget.Named("max") });
 
         Assert.Equal(("claude-opus-5-6", "max"), (selection.Model.Id, selection.Settings["effort"]));
     }
@@ -52,7 +52,7 @@ public sealed class PromptModelSelectionTests
     [Fact]
     public async Task Select_OfAVersionThatIsGone_RunsTheLatestAndSaysSo()
     {
-        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = "opus", Version = "4.1" });
+        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = PromptModelTarget.Named("opus", "4.1") });
 
         Assert.Equal("opus", selection.Model.Id);
         Assert.Equal(["Opus 4.1 is not offered any more, so the latest Opus (5.6) is used."], selection.Notes);
@@ -61,10 +61,32 @@ public sealed class PromptModelSelectionTests
     [Fact]
     public async Task Select_OfAModelThatIsGone_RunsTheOneForTheCapabilityAndSaysSo()
     {
-        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = "ghost", Capability = PromptCapability.Strong });
+        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = PromptModelTarget.Named("ghost", fallback: PromptCapability.Strong) });
 
         Assert.Equal("opus", selection.Model.Id);
         Assert.Equal(["The model 'ghost' is not offered any more, so opus is used."], selection.Notes);
+    }
+
+    [Fact]
+    public async Task Select_OfACapabilityTheSetupNamesAModelFor_RunsThatModel()
+    {
+        engine.SetupGet(mock => mock.PreferredModels).Returns(PromptCapabilityModels.All("claude-opus-5-5"));
+
+        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = PromptCapability.Fast });
+
+        Assert.Equal("claude-opus-5-5", selection.Model.Id);
+        Assert.Empty(selection.Notes);
+    }
+
+    [Fact]
+    public async Task Select_WhenTheModelTheSetupNamesIsNotOffered_PicksForTheCapabilityAndSaysSo()
+    {
+        engine.SetupGet(mock => mock.PreferredModels).Returns(PromptCapabilityModels.All("ghost"));
+
+        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = PromptCapability.Balanced });
+
+        Assert.Equal("sonnet", selection.Model.Id);
+        Assert.Equal(["The model 'ghost' set for Balanced capability is not offered, so sonnet is used."], selection.Notes);
     }
 
     [Fact]
@@ -72,7 +94,7 @@ public sealed class PromptModelSelectionTests
     {
         listed = [];
 
-        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = "sonnet" });
+        PromptModelSelection selection = await Subject().Select(new PromptModelRequest { Model = PromptModelTarget.Named("sonnet") });
 
         Assert.Equal("sonnet", selection.Model.Id);
         Assert.Null(selection.Latest);

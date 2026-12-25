@@ -13,15 +13,9 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
     private readonly string reservedServerName = "liveai";
 
-    private PromptCapability capability;
+    private PromptModelTarget model;
 
-    private PromptEffort effort;
-
-    private string? model;
-
-    private string? modelVersion;
-
-    private string? effortLevel;
+    private PromptEffortTarget effort;
 
     private bool isShellAllowed;
 
@@ -47,11 +41,8 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     public PromptSessionSettings(PromptSessionRecord record, IReadOnlyList<string> reservedToolNames)
     {
         this.reservedToolNames = reservedToolNames;
-        capability = record.Capability;
-        effort = record.Effort;
-        model = record.ModelChoice;
-        modelVersion = record.ModelVersion;
-        effortLevel = record.EffortLevel;
+        model = string.IsNullOrWhiteSpace(record.ModelChoice) ? record.Capability : PromptModelTarget.Named(record.ModelChoice, record.ModelVersion, record.Capability);
+        effort = string.IsNullOrWhiteSpace(record.EffortLevel) ? record.Effort : PromptEffortTarget.Named(record.EffortLevel);
         isShellAllowed = record.IsShellAllowed;
         isSystemAccessAllowed = record.IsSystemAccessAllowed;
         isWebAllowed = record.IsWebAllowed;
@@ -68,29 +59,25 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     public event Action? Changed;
 
     /// <inheritdoc />
-    public PromptCapability Capability
+    public PromptModelTarget Model
     {
         get
         {
             lock (gate)
             {
-                return capability;
+                return model;
             }
         }
 
         set
         {
-            if (!Enum.IsDefined(value))
-            {
-                throw new ArgumentOutOfRangeException(nameof(value), value, "The capability is not a defined value.");
-            }
-
-            Set(() => capability = value);
+            ArgumentNullException.ThrowIfNull(value);
+            Set(() => model = value);
         }
     }
 
     /// <inheritdoc />
-    public PromptEffort Effort
+    public PromptEffortTarget Effort
     {
         get
         {
@@ -102,55 +89,9 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
         set
         {
-            if (!Enum.IsDefined(value))
-            {
-                throw new ArgumentOutOfRangeException(nameof(value), value, "The effort is not a defined value.");
-            }
-
+            ArgumentNullException.ThrowIfNull(value);
             Set(() => effort = value);
         }
-    }
-
-    /// <inheritdoc />
-    public string? Model
-    {
-        get
-        {
-            lock (gate)
-            {
-                return model;
-            }
-        }
-
-        set => Set(() => model = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
-    }
-
-    /// <inheritdoc />
-    public string? ModelVersion
-    {
-        get
-        {
-            lock (gate)
-            {
-                return modelVersion;
-            }
-        }
-
-        set => Set(() => modelVersion = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
-    }
-
-    /// <inheritdoc />
-    public string? EffortLevel
-    {
-        get
-        {
-            lock (gate)
-            {
-                return effortLevel;
-            }
-        }
-
-        set => Set(() => effortLevel = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
     }
 
     /// <inheritdoc />
@@ -280,11 +221,8 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         {
             return new PromptSessionSettingsSnapshot
             {
-                Capability = capability,
-                Effort = effort,
                 Model = model,
-                ModelVersion = modelVersion,
-                EffortLevel = effortLevel,
+                Effort = effort,
                 IsShellAllowed = isShellAllowed,
                 IsSystemAccessAllowed = isSystemAccessAllowed,
                 IsWebAllowed = isWebAllowed,

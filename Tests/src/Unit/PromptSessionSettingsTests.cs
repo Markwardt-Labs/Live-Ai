@@ -21,7 +21,7 @@ public sealed class PromptSessionSettingsTests
 
         PromptSessionSettings settings = Settings(record);
 
-        Assert.Equal((PromptCapability.Strong, PromptEffort.High, false, "Be brief."), (settings.Capability, settings.Effort, settings.IsShellAllowed, settings.Instructions));
+        Assert.Equal((PromptCapability.Strong, PromptEffort.High, false, "Be brief."), (settings.Model.Capability, settings.Effort.Effort!.Value, settings.IsShellAllowed, settings.Instructions));
         Assert.Equal(["db"], settings.McpServers.Keys);
         Assert.Empty(settings.Tools);
         Assert.Null(settings.Asker);
@@ -29,11 +29,37 @@ public sealed class PromptSessionSettingsTests
     }
 
     [Fact]
+    public void ItStartsWithTheNamedModelAndLevelThatAreStored()
+    {
+        PromptSessionRecord record = new PromptSessionRecordBuilder().Build(new ClaudeEngine()) with { Capability = PromptCapability.Max, ModelChoice = "opus", ModelVersion = "5.6", EffortLevel = "xhigh" };
+
+        PromptSessionSettings settings = Settings(record);
+
+        Assert.Equal(PromptModelTarget.Named("opus", "5.6", PromptCapability.Max), settings.Model);
+        Assert.Equal(PromptEffortTarget.Named("xhigh"), settings.Effort);
+    }
+
+    [Fact]
+    public void TheLastAssignmentOfTheModelAndOfTheEffortWins()
+    {
+        PromptSessionSettings settings = Settings();
+        settings.Model = PromptModelTarget.Named("opus");
+        settings.Effort = PromptEffortTarget.Named("max");
+
+        settings.Model = PromptCapability.Fast;
+        settings.Effort = PromptEffort.Low;
+
+        Assert.Equal((PromptModelTarget.Capable(PromptCapability.Fast), PromptEffortTarget.At(PromptEffort.Low)), (settings.Model, settings.Effort));
+        Assert.Throws<ArgumentNullException>(() => settings.Model = null!);
+        Assert.Throws<ArgumentNullException>(() => settings.Effort = null!);
+    }
+
+    [Fact]
     public void EverySetterTellsTheOwnerOnce()
     {
         PromptSessionSettings settings = Settings();
 
-        settings.Capability = PromptCapability.Strong;
+        settings.Model = PromptCapability.Strong;
         settings.Effort = PromptEffort.Low;
         settings.IsShellAllowed = true;
         settings.IsSystemAccessAllowed = true;
@@ -77,11 +103,11 @@ public sealed class PromptSessionSettingsTests
     {
         PromptSessionSettings settings = Settings();
 
-        Assert.Throws<ArgumentOutOfRangeException>(() => settings.Capability = (PromptCapability)99);
+        Assert.Throws<ArgumentOutOfRangeException>(() => settings.Model = (PromptCapability)99);
         Assert.Throws<ArgumentOutOfRangeException>(() => settings.Effort = (PromptEffort)99);
 
         Assert.Equal(0, changes);
-        Assert.Equal((PromptCapability.Balanced, PromptEffort.High), (settings.Capability, settings.Effort));
+        Assert.Equal((PromptCapability.Balanced, PromptEffort.High), (settings.Model.Capability, settings.Effort.Effort!.Value));
     }
 
     [Fact]
@@ -232,16 +258,16 @@ public sealed class PromptSessionSettingsTests
     public void ASnapshotIsACopyThatLaterChangesDoNotReach()
     {
         PromptSessionSettings settings = Settings();
-        settings.Capability = PromptCapability.Strong;
+        settings.Model = PromptCapability.Strong;
         settings.Tools.Add(Tool("alpha"));
         settings.McpServers["db"] = PromptMcpServer.Http("https://example.com");
 
         PromptSessionSettingsSnapshot snapshot = settings.Snapshot();
-        settings.Capability = PromptCapability.Fast;
+        settings.Model = PromptCapability.Fast;
         settings.Tools.Clear();
         settings.McpServers.Clear();
 
-        Assert.Equal((PromptCapability.Strong, PromptEffort.High), (snapshot.Capability, snapshot.Effort));
+        Assert.Equal((PromptCapability.Strong, PromptEffort.High), (snapshot.Model.Capability, snapshot.Effort.Effort!.Value));
         Assert.Equal(["alpha"], snapshot.Tools.Select(tool => tool.Name));
         Assert.Equal(["db"], snapshot.McpServers.Keys);
     }

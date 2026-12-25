@@ -6,29 +6,16 @@ namespace Markwardt.LiveAi;
 public interface IPromptSessionConfiguration
 {
     /// <summary>
-    /// Gets or sets how capable the model is, <see cref="PromptCapability.Balanced" /> by default. The library picks the model of the tool that fits, in the background, when the next prompt starts, so a caller never lists or names models; changing it between prompts changes the model from then on, and the conversation goes on. It is stored with the session.
+    /// Gets or sets which model runs: a general <see cref="PromptCapability" /> (<see cref="PromptCapability.Balanced" /> by default), from which the library picks the model of the tool that fits, or a model named with <see cref="PromptModelTarget.Named" />. It takes effect when the next prompt starts, and the conversation goes on. A named model or version the tool no longer offers is replaced, and a <see cref="PromptNoticeEvent" /> says so. It is stored with the session.
     /// </summary>
-    PromptCapability Capability { get; set; }
+    /// <exception cref="ArgumentNullException">Assigning <see langword="null" />.</exception>
+    PromptModelTarget Model { get; set; }
 
     /// <summary>
-    /// Gets or sets how much effort the model puts into each prompt, <see cref="PromptEffort.High" /> by default. The library maps it to the nearest level the chosen model offers, and a model with no such setting ignores it. It is stored with the session.
+    /// Gets or sets how much effort the model puts into each prompt: a general <see cref="PromptEffort" /> (<see cref="PromptEffort.High" /> by default), which the library maps to the nearest level the chosen model offers, or a level named with <see cref="PromptEffortTarget.Named" />. A model with no such setting ignores it. It is stored with the session.
     /// </summary>
-    PromptEffort Effort { get; set; }
-
-    /// <summary>
-    /// Gets or sets the model to run, by the <see cref="PromptModelChoice.Id" /> that <see cref="IPrompter.ListModels" /> reports (or the <see cref="PromptModelVersion.ModelId" /> of one of its versions), or <see langword="null" />, the default, to have it chosen by <see cref="Capability" />. A model the tool no longer offers is replaced by the one <see cref="Capability" /> stands for, and a <see cref="PromptNoticeEvent" /> says so. It is stored with the session.
-    /// </summary>
-    string? Model { get; set; }
-
-    /// <summary>
-    /// Gets or sets the version of <see cref="Model" /> to stay on (<see cref="PromptModelVersion.Number" />), or <see langword="null" />, the default, to run the latest; a <see cref="PromptNoticeEvent" /> says when the latest moved to a newer version since the session last ran. A version that is no longer offered is replaced by the latest, and a notice says so. It has no effect without <see cref="Model" />, and it is stored with the session.
-    /// </summary>
-    string? ModelVersion { get; set; }
-
-    /// <summary>
-    /// Gets or sets the effort level by the name the tool has for it (<c>low</c>, <c>xhigh</c>, <c>ultra</c>; see <see cref="PromptModelVersion.Efforts" />), or <see langword="null" />, the default, to go by <see cref="Effort" />. A model that does not offer the level runs the next one below it that it does offer, or its lowest when there is none below. It is stored with the session.
-    /// </summary>
-    string? EffortLevel { get; set; }
+    /// <exception cref="ArgumentNullException">Assigning <see langword="null" />.</exception>
+    PromptEffortTarget Effort { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether the AI gets a shell tool (<c>shell</c>) with which it can run any command on this machine, as the user the host process runs as, with that user's full rights. It is <see langword="false" /> by default. This is outside everything else the library limits: the confinement of the file tools (<see cref="IsSystemAccessAllowed" />) does not apply to what a command can reach, so turn it on only for an AI and a task that deserve that trust. The tool starts commands in the workspace folder unless the AI gives a working directory.

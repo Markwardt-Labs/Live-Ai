@@ -2018,7 +2018,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
     }
 
     private PromptSessionRecord Merge(PromptSessionRecord record, PromptSessionSettingsSnapshot snapshot)
-        => record with { Capability = snapshot.Capability, Effort = snapshot.Effort, ModelChoice = snapshot.Model, ModelVersion = snapshot.ModelVersion, EffortLevel = snapshot.EffortLevel, IsShellAllowed = snapshot.IsShellAllowed, IsSystemAccessAllowed = snapshot.IsSystemAccessAllowed, IsWebAllowed = snapshot.IsWebAllowed, IsImageGenerationAllowed = snapshot.IsImageGenerationAllowed, Instructions = snapshot.Instructions, Storage = snapshot.Storage, NativeSearch = snapshot.IsWebAllowed && engine.NativeSearch, McpServers = new Dictionary<string, PromptMcpServer>(snapshot.McpServers) };
+        => record with { Capability = snapshot.Model.Capability, Effort = snapshot.Effort.Effort ?? PromptEffort.High, ModelChoice = snapshot.Model.Name, ModelVersion = snapshot.Model.Version, EffortLevel = snapshot.Effort.Level, IsShellAllowed = snapshot.IsShellAllowed, IsSystemAccessAllowed = snapshot.IsSystemAccessAllowed, IsWebAllowed = snapshot.IsWebAllowed, IsImageGenerationAllowed = snapshot.IsImageGenerationAllowed, Instructions = snapshot.Instructions, Storage = snapshot.Storage, NativeSearch = snapshot.IsWebAllowed && engine.NativeSearch, McpServers = new Dictionary<string, PromptMcpServer>(snapshot.McpServers) };
 
     private void Update(Func<PromptSessionRecord, PromptSessionRecord> change)
     {
@@ -2068,12 +2068,12 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
     private async Task Select(PromptSessionSettingsSnapshot snapshot, CancellationToken cancellation)
     {
-        PromptModelRequest request = new() { Capability = snapshot.Capability, Effort = snapshot.Effort, Model = snapshot.Model, Version = snapshot.ModelVersion, EffortLevel = snapshot.EffortLevel };
+        PromptModelRequest request = new() { Model = snapshot.Model, Effort = snapshot.Effort };
 
         lock (gate)
         {
             // The latest version of a model asked for by name can move while the session is open, so that choice is made again now and then.
-            if (selected is { } made && made.Request == request && (request.Model is null || Time.GetUtcNow() - made.Time < selectionLifetime))
+            if (selected is { } made && made.Request == request && (request.Model.Name is null || Time.GetUtcNow() - made.Time < selectionLifetime))
             {
                 return;
             }
@@ -2116,7 +2116,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
             output.Publish(new PromptDescriptorsEvent { Descriptors = changed });
         }
 
-        log.ModelChanged(Id, $"{engine.Identifier} runs {selection.Model.Id} for {request.Model ?? $"{request.Capability} capability"} and {request.EffortLevel ?? $"{request.Effort} effort"}");
+        log.ModelChanged(Id, $"{engine.Identifier} runs {selection.Model.Id} for {request.Model} and {request.Effort}");
     }
 
     private sealed record Queued(string Text, IReadOnlyList<PromptAttachment> Attachments, string? Request, IReadOnlyList<string> Notes);

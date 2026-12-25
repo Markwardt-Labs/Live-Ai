@@ -58,29 +58,14 @@ public sealed record FakePrompt
     public JsonElement? Schema { get; init; }
 
     /// <summary>
-    /// Gets how capable the model was that the prompt ran with: the session's at the time.
+    /// Gets which model the prompt asked for.
     /// </summary>
-    public PromptCapability Capability { get; init; } = PromptCapability.Balanced;
+    public PromptModelTarget Model { get; init; } = PromptCapability.Balanced;
 
     /// <summary>
-    /// Gets how much effort the model put into the prompt: the session's at the time.
+    /// Gets the effort the prompt asked for.
     /// </summary>
-    public PromptEffort Effort { get; init; } = PromptEffort.High;
-
-    /// <summary>
-    /// Gets the model the session asked for by name when the prompt was asked, or <see langword="null" />.
-    /// </summary>
-    public string? Model { get; init; }
-
-    /// <summary>
-    /// Gets the version of the model the session asked for, or <see langword="null" /> for the latest.
-    /// </summary>
-    public string? ModelVersion { get; init; }
-
-    /// <summary>
-    /// Gets the effort level the session asked for by name, or <see langword="null" />.
-    /// </summary>
-    public string? EffortLevel { get; init; }
+    public PromptEffortTarget Effort { get; init; } = PromptEffort.High;
 
     /// <summary>
     /// Gets the notes the session was told (with <see cref="IPromptSession.Send(object, PromptSendOptions?, CancellationToken)" />) since the prompt before this one, which are delivered with it.

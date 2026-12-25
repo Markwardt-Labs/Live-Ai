@@ -43,7 +43,7 @@ void Show(PromptEvent output)
 
 ```csharp
 IPromptSession session = await prompter.Create(new CodexSetup { WorkspacePath = "/path/to/project" });
-session.Configuration.Capability = PromptCapability.Strong;
+session.Configuration.Model = PromptCapability.Strong;
 session.Configuration.Effort = PromptEffort.High;
 
 await session.Request("Add a unit test for the parser and make it pass.");
@@ -58,12 +58,19 @@ The AI never asks for permission and may create, edit and delete in its workspac
 ```csharp
 IReadOnlyList<PromptModelChoice> models = await prompter.ListModels(new ClaudeSetup());
 
-session.Configuration.Model = models[0].Id;                        // "fable", "opus", ... for Claude Code; "sol", "terra", ... for Codex
-session.Configuration.ModelVersion = null;                         // the latest, or a number of models[0].Versions
-session.Configuration.EffortLevel = models[0].Latest.Efforts[^1];  // the tool's own names, weakest first
+session.Configuration.Model = PromptModelTarget.Named(models[0].Id);                  // "fable", "opus", ... for Claude Code; "sol", "terra", ... for Codex
+session.Configuration.Effort = PromptEffortTarget.Named(models[0].Latest.Efforts[^1]); // the tool's own names, weakest first
+
+session.Configuration.Model = PromptModelTarget.Named("opus", "5.6", PromptCapability.Max); // pinned to a version, with a fallback
+session.Configuration.Model = PromptCapability.Strong;                                // back to a general choice
 ```
 
-Without a version the session follows the tool to newer ones and says when it moved. What is named but no longer offered is replaced and said in a `PromptNoticeEvent` whose `IsModelChange` is set; a level the model does not offer becomes the next one below it.
+`Model` and `Effort` each hold one choice, general or named, and are independent of each other. Without a version the session follows the tool to newer ones and says when it moved. What is named but no longer offered is replaced and said in a `PromptNoticeEvent` whose `IsModelChange` is set: a missing model by the one for the fallback capability (the one its name implies when none is given, else `Balanced`), and a level the model does not offer by the next one below it.
+
+```csharp
+PromptModelResolution found = await prompter.Resolve(new ClaudeSetup(), PromptCapability.Max, PromptEffort.High);
+// found.ModelId and found.EffortLevel are what a session would run right now
+```
 
 ## A session with an API key
 
@@ -86,12 +93,12 @@ IPromptSession resumed = await prompter.Load(id);
 Console.WriteLine(await resumed.Request("What did I ask you before?"));
 ```
 
-`Load` needs only the identifier: the stored link holds the setup the session was created with, so the tool is read from it, and where the tool is found comes from the environment of the prompter that loads it. The session comes back with its workspace and its whole configuration (capability, effort, the shell, system access, web and image generation switches and the instructions); the tools, MCP servers, asker and cache belong to the session object and are set again. The prompter that loads must use the same data folder as the one that created the session, and a tool configured with another configuration folder than the one that made the session cannot find it.
+`Load` needs only the identifier: the stored link holds the setup the session was created with, so the tool is read from it, and where the tool is found comes from the environment of the prompter that loads it. The session comes back with its workspace and its whole configuration (model, effort, the shell, system access, web and image generation switches and the instructions); the tools, MCP servers, asker and cache belong to the session object and are set again. The prompter that loads must use the same data folder as the one that created the session, and a tool configured with another configuration folder than the one that made the session cannot find it.
 
 ## Changing capability and effort mid-conversation
 
 ```csharp
-session.Configuration.Capability = PromptCapability.Max;
+session.Configuration.Model = PromptCapability.Max;
 session.Configuration.Effort = PromptEffort.High;
 
 await session.Request("Now make the change you proposed.");
@@ -302,7 +309,7 @@ await session.Request("Fix the failing test in project/.");
 ## Setting up a session before a prompt
 
 ```csharp
-session.Configuration.Capability = PromptCapability.Fast;
+session.Configuration.Model = PromptCapability.Fast;
 session.Configuration.Effort = PromptEffort.Low;
 session.Transient.Tools.Add(PromptTool.Create<Lookup, Customer>("find_customer", "Finds a customer.", (input, cancellation) => customers.Find(input.Name, cancellation)));
 
@@ -538,11 +545,11 @@ Console.WriteLine(await session.Request("Which file holds the entry point?"));
 ## How a model is chosen
 
 ```csharp
-session.Configuration.Capability = PromptCapability.Strong;   // Fast, Balanced, Strong or Max
+session.Configuration.Model = PromptCapability.Strong;   // Fast, Balanced, Strong or Max
 session.Configuration.Effort = PromptEffort.High;             // Low, Medium, High or Max
 ```
 
-The tools differ in what they offer, so a capability and an effort are all a caller has to say (naming a model is under "Naming the model"). For Claude Code the capabilities are `haiku`, `sonnet`, `opus` and `fable`, for Codex the models its catalog describes by size, and for a local server the models it lists in order. When a tier does not exist the nearest one is used, the higher on a tie. The effort becomes the reasoning level of the chosen model: the one of the same name, the highest for `Max`, otherwise the levels are spread in order, and a model without one runs as it is. The choice is made when a prompt starts, from the models the tool lists at that moment (kept for a minute), with models the library knows as a fallback when the tool cannot be asked; changing either setting between prompts changes the model for the next prompt. Both are stored with the session.
+The tools differ in what they offer, so a capability and an effort are all a caller has to say (naming a model is under "Naming the model"). For Claude Code the capabilities are `haiku`, `sonnet`, `opus` and `fable`, for Codex the models its catalog describes by size, and for a local server the models its setup maps to them. A `ClaudeSetup` or `CodexSetup` can map them too (`Models = new PromptCapabilityModels { ... }`), for instance when a new model has a name the library cannot place; a mapped model the tool does not offer is passed over with a notice. When a tier does not exist the nearest one is used, the higher on a tie. The effort becomes the reasoning level of the chosen model: the one of the same name, the highest for `Max`, otherwise the levels are spread in order, and a model without one runs as it is. The choice is made when a prompt starts, from the models the tool lists at that moment (kept for a minute), with models the library knows as a fallback when the tool cannot be asked; changing either setting between prompts changes the model for the next prompt. Both are stored with the session.
 
 ## Handling failures and cancelling
 

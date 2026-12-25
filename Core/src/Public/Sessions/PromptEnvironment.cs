@@ -56,7 +56,7 @@ public sealed record PromptEnvironment
     public IToolProcessStarter? ToolProcesses { get; init; }
 
     /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.Capability" /> has in a session that is created, <see cref="PromptCapability.Balanced" /> by default. Sessions keep the value they were created with, whatever this is set to later.
+    /// Gets the capability that <see cref="IPromptSessionConfiguration.Model" /> has in a session that is created, <see cref="PromptCapability.Balanced" /> by default. Sessions keep the value they were created with, whatever this is set to later.
     /// </summary>
     public PromptCapability Capability { get; init; } = PromptCapability.Balanced;
 

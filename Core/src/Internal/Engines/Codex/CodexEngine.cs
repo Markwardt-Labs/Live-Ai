@@ -330,6 +330,9 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     }
 
     /// <inheritdoc />
+    public PromptCapabilityModels? PreferredModels { get; init; }
+
+    /// <inheritdoc />
     public IReadOnlyList<PromptModel> FallbackModels { get; } = [.. new[] { "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol" }
         .Select(id => new PromptModel { Id = id, Name = id, AcceptsImages = true, CallsTools = true, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high"], "medium")] })];
 

@@ -35,7 +35,7 @@ public sealed class FakePrompterTests
 
         FakePromptSession session = (FakePromptSession)await prompter.Create(new ClaudeSetup());
 
-        Assert.Equal((PromptCapability.Strong, PromptEffort.Low, true, true, true, true, "Be brief."), (session.Configuration.Capability, session.Configuration.Effort, session.Configuration.IsShellAllowed, session.Configuration.IsSystemAccessAllowed, session.Configuration.IsWebAllowed, session.Configuration.IsImageGenerationAllowed, session.Configuration.Instructions));
+        Assert.Equal((PromptCapability.Strong, PromptEffort.Low, true, true, true, true, "Be brief."), (session.Configuration.Model.Capability, session.Configuration.Effort.Effort!.Value, session.Configuration.IsShellAllowed, session.Configuration.IsSystemAccessAllowed, session.Configuration.IsWebAllowed, session.Configuration.IsImageGenerationAllowed, session.Configuration.Instructions));
     }
 
     [Fact]

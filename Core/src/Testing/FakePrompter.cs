@@ -104,6 +104,15 @@ public sealed class FakePrompter : IPrompter
     public Func<PromptSetup, IReadOnlyList<PromptModelChoice>> Models { get; set; } = _ => [];
 
     /// <summary>
+    /// Gets or sets what <see cref="Resolve" /> returns: by default the model asked for, or <c>Fake</c> and the capability, at the level asked for.
+    /// </summary>
+    public Func<PromptSetup, PromptModelTarget, PromptEffortTarget, PromptModelResolution> Resolutions { get; set; } = static (_, model, effort) =>
+    {
+        string name = model.Name ?? $"Fake {model.Capability}";
+        return new PromptModelResolution { ModelId = name, Name = name, EffortLevel = effort.Level ?? $"{effort.Effort}".ToLowerInvariant() };
+    };
+
+    /// <summary>
     /// Makes <see cref="Test" /> report that the tool is not available.
     /// </summary>
     /// <param name="error">The reason.</param>
@@ -129,7 +138,7 @@ public sealed class FakePrompter : IPrompter
 
         FakePromptSession session = new(apiKey, Time, provider);
         session.UseWorkspace(setup.WorkspacePath is { } path ? Path.GetFullPath(path) : null);
-        session.Configuration.Capability = Environment.Capability;
+        session.Configuration.Model = Environment.Capability;
         session.Configuration.Effort = Environment.Effort;
         session.Configuration.IsShellAllowed = Environment.IsShellAllowed;
         session.Configuration.IsSystemAccessAllowed = Environment.IsSystemAccessAllowed;
@@ -233,6 +242,14 @@ public sealed class FakePrompter : IPrompter
         ArgumentNullException.ThrowIfNull(setup);
         cancellation.ThrowIfCancellationRequested();
         return Task.FromResult(Models(setup));
+    }
+
+    /// <inheritdoc />
+    public Task<PromptModelResolution> Resolve(PromptSetup setup, PromptModelTarget? model = null, PromptEffortTarget? effort = null, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        cancellation.ThrowIfCancellationRequested();
+        return Task.FromResult(Resolutions(setup, model ?? Environment.Capability, effort ?? Environment.Effort));
     }
 
     /// <inheritdoc />
