@@ -62,15 +62,22 @@ internal interface IPromptToolService
     Task<PromptTestResult> Test(string? apiKey = null, CancellationToken cancellation = default);
 
     /// <summary>
-    /// Chooses the model that fits a capability among the ones the tool offers, and the settings that fit an effort.
+    /// Chooses the model a session asks for, by name or by capability, among the ones the tool offers, and the settings that fit its effort.
     /// </summary>
-    /// <param name="capability">How capable the model should be.</param>
-    /// <param name="effort">How much effort the model should put into each prompt.</param>
+    /// <param name="request">What is asked for.</param>
     /// <param name="apiKey">The API key the tool is used with, or <see langword="null" /> for the configured sign in.</param>
     /// <param name="cancellation">Cancels the choice.</param>
-    /// <returns>The model and its settings.</returns>
+    /// <returns>The model, its settings and what to say about the choice.</returns>
     /// <exception cref="PromptSessionException">The tool offers no usable model.</exception>
-    Task<(PromptModel Model, IReadOnlyDictionary<string, string> Settings)> Select(PromptCapability capability, PromptEffort effort, string? apiKey = null, CancellationToken cancellation = default);
+    Task<PromptModelSelection> Select(PromptModelRequest request, string? apiKey = null, CancellationToken cancellation = default);
+
+    /// <summary>
+    /// Lists the models that can be asked for by name.
+    /// </summary>
+    /// <param name="apiKey">The API key the tool is used with, or <see langword="null" /> for the configured sign in.</param>
+    /// <param name="cancellation">Cancels the listing.</param>
+    /// <returns>The models, which are the ones the library knows when the tool could not be asked.</returns>
+    Task<IReadOnlyList<PromptModelChoice>> ListModels(string? apiKey = null, CancellationToken cancellation = default);
 }
 
 /// <inheritdoc />
@@ -282,23 +289,79 @@ internal sealed class PromptToolService : IPromptToolService
     }
 
     /// <inheritdoc />
-    public async Task<(PromptModel Model, IReadOnlyDictionary<string, string> Settings)> Select(PromptCapability capability, PromptEffort effort, string? apiKey = null, CancellationToken cancellation = default)
+    public async Task<PromptModelSelection> Select(PromptModelRequest request, string? apiKey = null, CancellationToken cancellation = default)
     {
-        IReadOnlyList<PromptModel> models = (await Models(apiKey, false, cancellation)).Models;
-
-        if (models.Count == 0)
-        {
-            models = engine.FallbackModels ?? [];
-        }
+        (IReadOnlyList<PromptModel> models, bool listedByTool) = await Known(apiKey, cancellation);
 
         if (models.Count == 0)
         {
             throw new PromptSessionException($"{engine.Identifier} offers no model. Check that it is installed and signed in.");
         }
 
-        PromptModel model = models.ChooseFor(capability, engine.PreferredModels?.For(capability));
-        return (model, model.SettingsFor(effort, engine.ModelOverrides(capability)));
+        List<string> notes = [];
+        PromptModel? model = null;
+        PromptModelChoice? latest = null;
+
+        if (request.Model is { } name)
+        {
+            IReadOnlyList<PromptModelChoice> choices = models.ToChoices(engine.Provider);
+
+            if (choices.Named(name) is { } found)
+            {
+                (PromptModelChoice choice, PromptModelVersion? version) = found;
+
+                if (request.Version is { } number)
+                {
+                    version = choice.Versions.FirstOrDefault(candidate => candidate.Number == number);
+
+                    if (version is null)
+                    {
+                        notes.Add($"{choice.Name} {number} is not offered{(listedByTool ? " any more" : " right now")}, so the latest {choice.Name}{(choice.Latest.Number is { } newest ? $" ({newest})" : string.Empty)} is used.");
+                    }
+                }
+
+                if (version is null && listedByTool)
+                {
+                    latest = choice;
+                }
+
+                model = Find(models, (version ?? choice.Latest).ModelId, choice.Latest.ModelId);
+            }
+
+            if (model is null)
+            {
+                model = models.ChooseFor(request.Capability, engine.PreferredModels?.For(request.Capability));
+                notes.Add($"The model '{name}' is not offered{(listedByTool ? " any more" : " right now")}, so {(string.IsNullOrWhiteSpace(model.Name) ? model.Id : model.Name)} is used.");
+            }
+        }
+
+        model ??= models.ChooseFor(request.Capability, engine.PreferredModels?.For(request.Capability));
+        IReadOnlyDictionary<string, string>? overrides = engine.ModelOverrides(request.Capability);
+
+        return new PromptModelSelection
+        {
+            Model = model,
+            Settings = request.EffortLevel is { } level ? model.SettingsFor(level, overrides) : model.SettingsFor(request.Effort, overrides),
+            Latest = latest?.Id,
+            LatestName = latest?.Name,
+            LatestVersion = latest?.Latest.Number,
+            Notes = notes
+        };
     }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<PromptModelChoice>> ListModels(string? apiKey = null, CancellationToken cancellation = default)
+        => (await Known(apiKey, cancellation)).Models.ToChoices(engine.Provider);
+
+    private async Task<(IReadOnlyList<PromptModel> Models, bool Listed)> Known(string? apiKey, CancellationToken cancellation)
+    {
+        IReadOnlyList<PromptModel> models = (await Models(apiKey, false, cancellation)).Models;
+        return models.Count > 0 ? (models, true) : (engine.FallbackModels ?? [], false);
+    }
+
+    // A version that another model stands for (the one an alias resolves to) is not listed by itself, so it takes what the alias offers.
+    private PromptModel? Find(IReadOnlyList<PromptModel> models, string id, string latest)
+        => models.FirstOrDefault(model => model.Id == id) ?? (models.FirstOrDefault(model => model.Id == latest) is { } alias ? alias with { Id = id, Name = null } : null);
 
     private async Task<(IReadOnlyList<PromptModel> Models, bool Cached)> Models(string? apiKey, bool fresh, CancellationToken cancellation)
     {

@@ -167,7 +167,11 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
     private PromptSessionRecord persisted;
 
-    private (PromptCapability Capability, PromptEffort Effort)? selected;
+    private readonly TimeSpan selectionLifetime = TimeSpan.FromHours(1);
+
+    private (PromptModelRequest Request, DateTimeOffset Time)? selected;
+
+    private IReadOnlyList<string> said = [];
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PromptSession" /> class.
@@ -2014,7 +2018,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
     }
 
     private PromptSessionRecord Merge(PromptSessionRecord record, PromptSessionSettingsSnapshot snapshot)
-        => record with { Capability = snapshot.Capability, Effort = snapshot.Effort, IsShellAllowed = snapshot.IsShellAllowed, IsSystemAccessAllowed = snapshot.IsSystemAccessAllowed, IsWebAllowed = snapshot.IsWebAllowed, IsImageGenerationAllowed = snapshot.IsImageGenerationAllowed, Instructions = snapshot.Instructions, Storage = snapshot.Storage, NativeSearch = snapshot.IsWebAllowed && engine.NativeSearch, McpServers = new Dictionary<string, PromptMcpServer>(snapshot.McpServers) };
+        => record with { Capability = snapshot.Capability, Effort = snapshot.Effort, ModelChoice = snapshot.Model, ModelVersion = snapshot.ModelVersion, EffortLevel = snapshot.EffortLevel, IsShellAllowed = snapshot.IsShellAllowed, IsSystemAccessAllowed = snapshot.IsSystemAccessAllowed, IsWebAllowed = snapshot.IsWebAllowed, IsImageGenerationAllowed = snapshot.IsImageGenerationAllowed, Instructions = snapshot.Instructions, Storage = snapshot.Storage, NativeSearch = snapshot.IsWebAllowed && engine.NativeSearch, McpServers = new Dictionary<string, PromptMcpServer>(snapshot.McpServers) };
 
     private void Update(Func<PromptSessionRecord, PromptSessionRecord> change)
     {
@@ -2064,25 +2068,47 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
     private async Task Select(PromptSessionSettingsSnapshot snapshot, CancellationToken cancellation)
     {
+        PromptModelRequest request = new() { Capability = snapshot.Capability, Effort = snapshot.Effort, Model = snapshot.Model, Version = snapshot.ModelVersion, EffortLevel = snapshot.EffortLevel };
+
         lock (gate)
         {
-            if (selected == (snapshot.Capability, snapshot.Effort))
+            // The latest version of a model asked for by name can move while the session is open, so that choice is made again now and then.
+            if (selected is { } made && made.Request == request && (request.Model is null || Time.GetUtcNow() - made.Time < selectionLifetime))
             {
                 return;
             }
         }
 
-        (PromptModel model, IReadOnlyDictionary<string, string> chosen) = await service.Select(snapshot.Capability, snapshot.Effort, apiKey, cancellation);
+        PromptModelSelection selection = await service.Select(request, apiKey, cancellation);
         IReadOnlyDictionary<string, string> changed;
         bool different;
+        List<string> notes;
 
         lock (gate)
         {
-            selected = (snapshot.Capability, snapshot.Effort);
-            current = current with { Model = model, ModelSettings = chosen };
+            selected = (request, Time.GetUtcNow());
+            notes = [.. selection.Notes.Except(said)];
+            said = selection.Notes;
+
+            if (selection.Latest is { } name && selection.LatestVersion is { } version)
+            {
+                if (current.RanModel == name && current.RanVersion is { } before && version.CompareVersion(before) > 0)
+                {
+                    notes.Add($"{selection.LatestName} now runs version {version}, up from {before}.");
+                }
+
+                current = current with { RanModel = name, RanVersion = version };
+            }
+
+            current = current with { Model = selection.Model, ModelSettings = selection.Settings };
             changed = Describe(current);
             different = !changed.OrderBy(entry => entry.Key, StringComparer.Ordinal).SequenceEqual(descriptors.OrderBy(entry => entry.Key, StringComparer.Ordinal));
             descriptors = changed;
+        }
+
+        foreach (string note in notes)
+        {
+            output.Publish(new PromptNoticeEvent { Text = note, IsModelChange = true });
         }
 
         if (different)
@@ -2090,7 +2116,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
             output.Publish(new PromptDescriptorsEvent { Descriptors = changed });
         }
 
-        log.ModelChanged(Id, $"{engine.Identifier} runs {model.Id} for {snapshot.Capability} capability and {snapshot.Effort} effort");
+        log.ModelChanged(Id, $"{engine.Identifier} runs {selection.Model.Id} for {request.Model ?? $"{request.Capability} capability"} and {request.EffortLevel ?? $"{request.Effort} effort"}");
     }
 
     private sealed record Queued(string Text, IReadOnlyList<PromptAttachment> Attachments, string? Request, IReadOnlyList<string> Notes);

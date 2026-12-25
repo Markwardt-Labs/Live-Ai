@@ -5,6 +5,22 @@ namespace Markwardt.LiveAi.Tests;
 /// </summary>
 internal static class TestServices
 {
+    extension(IPromptToolService service)
+    {
+        /// <summary>
+        /// Chooses by capability and effort alone.
+        /// </summary>
+        /// <param name="capability">How capable the model should be.</param>
+        /// <param name="effort">How much effort it should put in.</param>
+        /// <param name="apiKey">The API key, or <see langword="null" />.</param>
+        /// <returns>The model and its settings.</returns>
+        public async Task<(PromptModel Model, IReadOnlyDictionary<string, string> Settings)> Select(PromptCapability capability, PromptEffort effort, string? apiKey = null)
+        {
+            PromptModelSelection selection = await service.Select(new PromptModelRequest { Capability = capability, Effort = effort }, apiKey);
+            return (selection.Model, selection.Settings);
+        }
+    }
+
     /// <summary>
     /// Makes a tool service over an engine, with stored sessions in a folder.
     /// </summary>

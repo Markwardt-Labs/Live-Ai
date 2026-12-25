@@ -425,6 +425,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         return new PromptModel
         {
             Id = model.GetProperty("value").GetString()!,
+            ResolvedId = model.TryGetProperty("resolvedModel", out JsonElement resolved) && resolved.ValueKind == JsonValueKind.String ? resolved.GetString() : null,
             Name = model.TryGetProperty("displayName", out JsonElement name) && name.ValueKind == JsonValueKind.String ? name.GetString() : null,
             Description = model.TryGetProperty("description", out JsonElement description) && description.ValueKind == JsonValueKind.String ? description.GetString() : null,
             Settings = efforts.Length == 0 ? [] : [PromptModelSetting.Choose("effort", "Effort", efforts)]

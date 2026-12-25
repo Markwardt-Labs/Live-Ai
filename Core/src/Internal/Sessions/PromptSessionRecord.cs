@@ -26,7 +26,32 @@ internal sealed record PromptSessionRecord
     public PromptEffort Effort { get; init; } = PromptEffort.High;
 
     /// <summary>
-    /// Gets the model chosen for the capability, or <see langword="null" /> until a prompt has started. It is not stored.
+    /// Gets the model asked for by name, or <see langword="null" /> to choose by capability, which is stored.
+    /// </summary>
+    public string? ModelChoice { get; init; }
+
+    /// <summary>
+    /// Gets the version of the model to stay on, or <see langword="null" /> for the latest, which is stored.
+    /// </summary>
+    public string? ModelVersion { get; init; }
+
+    /// <summary>
+    /// Gets the effort level asked for by name, or <see langword="null" /> to go by the effort, which is stored.
+    /// </summary>
+    public string? EffortLevel { get; init; }
+
+    /// <summary>
+    /// Gets the name of the model that last ran as the latest version of it, or <see langword="null" />, which is stored so that a newer version can be told of.
+    /// </summary>
+    public string? RanModel { get; init; }
+
+    /// <summary>
+    /// Gets the version of <see cref="RanModel" /> that ran, which is stored.
+    /// </summary>
+    public string? RanVersion { get; init; }
+
+    /// <summary>
+    /// Gets the model the last prompt ran on, or <see langword="null" /> until a prompt has started. It is not stored.
     /// </summary>
     public PromptModel? Model { get; init; }
 
@@ -139,7 +164,7 @@ internal sealed record PromptSessionRecord
     /// </summary>
     /// <returns>The link.</returns>
     public PromptSessionLink ToLink()
-        => new() { Id = Id, LastLoaded = LastLoaded, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, IsImageGenerationAllowed = IsImageGenerationAllowed };
+        => new() { Id = Id, LastLoaded = LastLoaded, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, IsImageGenerationAllowed = IsImageGenerationAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion };
 
     /// <inheritdoc />
     public bool Equals(PromptSessionRecord? other)

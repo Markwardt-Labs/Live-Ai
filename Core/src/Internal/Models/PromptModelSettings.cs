@@ -10,8 +10,11 @@ internal static class PromptModelSettings
         ["haiku", "mini", "luna", "flash", "lite", "nano", "small"],
         ["sonnet", "terra", "balanced"],
         ["opus"],
-        ["fable", "sol", "max", "pro", "large", "ultra"]
+        ["fable", "sol", "astra", "max", "pro", "large", "ultra"]
     ];
+
+    // Every effort level a tool is known to name, the weakest first.
+    private static readonly string[] effortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
     extension(string modelId)
     {
@@ -70,7 +73,7 @@ internal static class PromptModelSettings
         {
             Dictionary<string, string> wanted = new(overrides ?? new Dictionary<string, string>(), StringComparer.Ordinal);
 
-            if (model.Settings?.FirstOrDefault(setting => setting.Id is "effort" or "variant" && setting.Kind == PromptModelSettingKind.Choice && setting.Choices.Count > 0) is { } level)
+            if (model.EffortSetting() is { } level)
             {
                 string name = effort.ToString();
                 wanted[level.Id] = level.Choices.FirstOrDefault(choice => string.Equals(choice, name, StringComparison.OrdinalIgnoreCase)) ?? (effort == PromptEffort.Max ? level.Choices[^1] : level.Choices[(int)Math.Round((double)(int)effort / (Enum.GetValues<PromptEffort>().Length - 1) * (level.Choices.Count - 1))]);
@@ -78,6 +81,42 @@ internal static class PromptModelSettings
 
             return model.Reconcile(wanted).Settings;
         }
+
+        /// <summary>
+        /// Makes the settings a model runs with for an effort level asked for by name: that level when the model offers it, else the next one below it that it offers, else its lowest. A name that is not a known level and is not offered leaves the default.
+        /// </summary>
+        /// <param name="level">The name of the level.</param>
+        /// <param name="overrides">Values the caller asked for, or <see langword="null" /> for none.</param>
+        /// <returns>The settings.</returns>
+        public Dictionary<string, string> SettingsFor(string level, IReadOnlyDictionary<string, string>? overrides = null)
+        {
+            Dictionary<string, string> wanted = new(overrides ?? new Dictionary<string, string>(), StringComparer.Ordinal);
+
+            if (model.EffortSetting() is { } setting)
+            {
+                string? found = setting.Choices.FirstOrDefault(choice => string.Equals(choice, level, StringComparison.OrdinalIgnoreCase));
+                int rank = Rank(level);
+
+                if (found is null && rank >= 0)
+                {
+                    found = setting.Choices.Where(choice => Rank(choice) >= 0 && Rank(choice) < rank).MaxBy(Rank) ?? setting.Choices.Where(choice => Rank(choice) >= 0).MinBy(Rank);
+                }
+
+                if (found is not null)
+                {
+                    wanted[setting.Id] = found;
+                }
+            }
+
+            return model.Reconcile(wanted).Settings;
+        }
+
+        /// <summary>
+        /// Gives the setting that says how much effort the model puts in, when it has one.
+        /// </summary>
+        /// <returns>The setting, or <see langword="null" />.</returns>
+        public PromptModelSetting? EffortSetting()
+            => model.Settings?.FirstOrDefault(setting => setting.Id is "effort" or "variant" && setting.Kind == PromptModelSettingKind.Choice && setting.Choices.Count > 0);
 
         /// <summary>
         /// Brings the settings a session was stored with up to date with what the model offers now: settings the model no longer has are dropped, values it no longer accepts go back to the setting's default, and settings the stored session lacks get theirs. A model whose settings are not known keeps the stored ones as they are.
@@ -122,4 +161,7 @@ internal static class PromptModelSettings
         public Dictionary<string, string> Lowest()
             => new((model.Settings ?? []).Select(setting => KeyValuePair.Create(setting.Id, setting.Kind == PromptModelSettingKind.Choice ? setting.Choices[0] : setting.Default)), StringComparer.Ordinal);
     }
+
+    private static int Rank(string level)
+        => Array.FindIndex(effortOrder, known => string.Equals(known, level, StringComparison.OrdinalIgnoreCase));
 }

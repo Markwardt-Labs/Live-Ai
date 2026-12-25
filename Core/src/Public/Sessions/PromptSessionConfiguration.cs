@@ -16,6 +16,21 @@ public interface IPromptSessionConfiguration
     PromptEffort Effort { get; set; }
 
     /// <summary>
+    /// Gets or sets the model to run, by the <see cref="PromptModelChoice.Id" /> that <see cref="IPrompter.ListModels" /> reports (or the <see cref="PromptModelVersion.ModelId" /> of one of its versions), or <see langword="null" />, the default, to have it chosen by <see cref="Capability" />. A model the tool no longer offers is replaced by the one <see cref="Capability" /> stands for, and a <see cref="PromptNoticeEvent" /> says so. It is stored with the session.
+    /// </summary>
+    string? Model { get; set; }
+
+    /// <summary>
+    /// Gets or sets the version of <see cref="Model" /> to stay on (<see cref="PromptModelVersion.Number" />), or <see langword="null" />, the default, to run the latest; a <see cref="PromptNoticeEvent" /> says when the latest moved to a newer version since the session last ran. A version that is no longer offered is replaced by the latest, and a notice says so. It has no effect without <see cref="Model" />, and it is stored with the session.
+    /// </summary>
+    string? ModelVersion { get; set; }
+
+    /// <summary>
+    /// Gets or sets the effort level by the name the tool has for it (<c>low</c>, <c>xhigh</c>, <c>ultra</c>; see <see cref="PromptModelVersion.Efforts" />), or <see langword="null" />, the default, to go by <see cref="Effort" />. A model that does not offer the level runs the next one below it that it does offer, or its lowest when there is none below. It is stored with the session.
+    /// </summary>
+    string? EffortLevel { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether the AI gets a shell tool (<c>shell</c>) with which it can run any command on this machine, as the user the host process runs as, with that user's full rights. It is <see langword="false" /> by default. This is outside everything else the library limits: the confinement of the file tools (<see cref="IsSystemAccessAllowed" />) does not apply to what a command can reach, so turn it on only for an AI and a task that deserve that trust. The tool starts commands in the workspace folder unless the AI gives a working directory.
     /// </summary>
     bool IsShellAllowed { get; set; }

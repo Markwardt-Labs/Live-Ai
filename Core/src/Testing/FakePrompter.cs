@@ -99,6 +99,11 @@ public sealed class FakePrompter : IPrompter
     }
 
     /// <summary>
+    /// Gets or sets what <see cref="ListModels" /> returns for each tool: nothing by default.
+    /// </summary>
+    public Func<PromptSetup, IReadOnlyList<PromptModelChoice>> Models { get; set; } = _ => [];
+
+    /// <summary>
     /// Makes <see cref="Test" /> report that the tool is not available.
     /// </summary>
     /// <param name="error">The reason.</param>
@@ -220,6 +225,14 @@ public sealed class FakePrompter : IPrompter
 
             return Task.FromResult<IPromptSession>(sessions[index]);
         }
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<PromptModelChoice>> ListModels(PromptSetup setup, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        cancellation.ThrowIfCancellationRequested();
+        return Task.FromResult(Models(setup));
     }
 
     /// <inheritdoc />

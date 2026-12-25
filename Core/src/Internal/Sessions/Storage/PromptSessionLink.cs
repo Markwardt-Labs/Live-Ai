@@ -97,6 +97,31 @@ internal sealed record PromptSessionLink
     public PromptEffort Effort { get; init; } = PromptEffort.High;
 
     /// <summary>
+    /// Gets the model asked for by name, or <see langword="null" /> to choose by capability.
+    /// </summary>
+    public string? Model { get; init; }
+
+    /// <summary>
+    /// Gets the version of the model to stay on, or <see langword="null" /> for the latest.
+    /// </summary>
+    public string? ModelVersion { get; init; }
+
+    /// <summary>
+    /// Gets the effort level asked for by name, or <see langword="null" /> to go by the effort.
+    /// </summary>
+    public string? EffortLevel { get; init; }
+
+    /// <summary>
+    /// Gets the name of the model that last ran as its latest version, or <see langword="null" />.
+    /// </summary>
+    public string? RanModel { get; init; }
+
+    /// <summary>
+    /// Gets the version of <see cref="RanModel" /> that ran.
+    /// </summary>
+    public string? RanVersion { get; init; }
+
+    /// <summary>
     /// Makes the in-memory description of a session that was just opened: its link, and the settings every session starts with.
     /// </summary>
     /// <param name="engine">The command line tool the session runs on.</param>
@@ -110,6 +135,11 @@ internal sealed record PromptSessionLink
             Setup = Setup,
             Capability = Capability,
             Effort = Effort,
+            ModelChoice = Model,
+            ModelVersion = ModelVersion,
+            EffortLevel = EffortLevel,
+            RanModel = RanModel,
+            RanVersion = RanVersion,
             IsShellAllowed = IsShellAllowed,
             IsWebAllowed = IsWebAllowed,
             Instructions = Instructions,

@@ -32,10 +32,12 @@ public sealed class PromptSessionTests
         libraryTools.Setup(mock => mock.CreateShell(It.IsAny<string>(), It.IsAny<IPromptTasks>())).Returns(() => Tool("shell"));
         libraryTools.Setup(mock => mock.Create(It.IsAny<IStore>())).Returns([]);
         toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(() => Server().Object);
-        provider.Setup(mock => mock.Select(It.IsAny<PromptCapability>(), It.IsAny<PromptEffort>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((PromptCapability capability, PromptEffort effort, string? _, CancellationToken _) => (
-                new PromptModel { Id = capability switch { PromptCapability.Fast => "haiku", PromptCapability.Balanced => "sonnet", PromptCapability.Strong => "opus", _ => "fable" }, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high", "max"])] },
-                new Dictionary<string, string> { ["effort"] = effort.ToString().ToLowerInvariant() }));
+        provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((PromptModelRequest request, string? _, CancellationToken _) => new PromptModelSelection
+            {
+                Model = new PromptModel { Id = request.Capability switch { PromptCapability.Fast => "haiku", PromptCapability.Balanced => "sonnet", PromptCapability.Strong => "opus", _ => "fable" }, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high", "max"])] },
+                Settings = new Dictionary<string, string> { ["effort"] = request.Effort.ToString().ToLowerInvariant() }
+            });
     }
 
     private PromptSession Session(PromptSessionRecord record, string? apiKey = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, Func<PromptImageSetup?>? images = null, IToolProcessStarter? starter = null)

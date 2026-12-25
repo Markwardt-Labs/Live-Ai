@@ -53,6 +53,18 @@ The configuration a new session starts with is set once for the prompter, on its
 
 The AI never asks for permission and may create, edit and delete in its workspace, its session storage and its cache, so point it only at a folder it may change. A relative path the AI uses is relative to the workspace, like in a shell. Which model runs is the library's business, see "How a model is chosen".
 
+## Naming the model
+
+```csharp
+IReadOnlyList<PromptModelChoice> models = await prompter.ListModels(new ClaudeSetup());
+
+session.Configuration.Model = models[0].Id;                        // "fable", "opus", ... for Claude Code; "sol", "terra", ... for Codex
+session.Configuration.ModelVersion = null;                         // the latest, or a number of models[0].Versions
+session.Configuration.EffortLevel = models[0].Latest.Efforts[^1];  // the tool's own names, weakest first
+```
+
+Without a version the session follows the tool to newer ones and says when it moved. What is named but no longer offered is replaced and said in a `PromptNoticeEvent` whose `IsModelChange` is set; a level the model does not offer becomes the next one below it.
+
 ## A session with an API key
 
 ```csharp
@@ -530,7 +542,7 @@ session.Configuration.Capability = PromptCapability.Strong;   // Fast, Balanced,
 session.Configuration.Effort = PromptEffort.High;             // Low, Medium, High or Max
 ```
 
-The tools differ in what they offer, so the library hides it: a capability and an effort are all a caller says. For Claude Code the capabilities are `haiku`, `sonnet`, `opus` and `fable`, for Codex the models its catalog describes by size, and for a local server the models it lists in order. When a tier does not exist the nearest one is used, the higher on a tie. The effort becomes the reasoning level of the chosen model: the one of the same name, the highest for `Max`, otherwise the levels are spread in order, and a model without one runs as it is. The choice is made when a prompt starts, from the models the tool lists at that moment (kept for a minute), with models the library knows as a fallback when the tool cannot be asked; changing either setting between prompts changes the model for the next prompt. Both are stored with the session.
+The tools differ in what they offer, so a capability and an effort are all a caller has to say (naming a model is under "Naming the model"). For Claude Code the capabilities are `haiku`, `sonnet`, `opus` and `fable`, for Codex the models its catalog describes by size, and for a local server the models it lists in order. When a tier does not exist the nearest one is used, the higher on a tie. The effort becomes the reasoning level of the chosen model: the one of the same name, the highest for `Max`, otherwise the levels are spread in order, and a model without one runs as it is. The choice is made when a prompt starts, from the models the tool lists at that moment (kept for a minute), with models the library knows as a fallback when the tool cannot be asked; changing either setting between prompts changes the model for the next prompt. Both are stored with the session.
 
 ## Handling failures and cancelling
 

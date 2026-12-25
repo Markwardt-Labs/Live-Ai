@@ -16,6 +16,21 @@ internal sealed record PromptSessionSettingsSnapshot
     public required PromptEffort Effort { get; init; }
 
     /// <summary>
+    /// Gets the model asked for by name, or <see langword="null" /> to choose by capability.
+    /// </summary>
+    public string? Model { get; init; }
+
+    /// <summary>
+    /// Gets the version of the model to stay on, or <see langword="null" /> for the latest.
+    /// </summary>
+    public string? ModelVersion { get; init; }
+
+    /// <summary>
+    /// Gets the effort level asked for by name, or <see langword="null" /> to go by the effort.
+    /// </summary>
+    public string? EffortLevel { get; init; }
+
+    /// <summary>
     /// Gets a value indicating whether the AI has a shell tool.
     /// </summary>
     public required bool IsShellAllowed { get; init; }
@@ -68,6 +83,9 @@ internal sealed record PromptSessionSettingsSnapshot
     {
         target.Capability = Capability;
         target.Effort = Effort;
+        target.Model = Model;
+        target.ModelVersion = ModelVersion;
+        target.EffortLevel = EffortLevel;
         target.IsShellAllowed = IsShellAllowed;
         target.IsSystemAccessAllowed = IsSystemAccessAllowed;
         target.IsWebAllowed = IsWebAllowed;

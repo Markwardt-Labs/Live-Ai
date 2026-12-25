@@ -63,6 +63,16 @@ public interface IPrompter
     Task Move(string id, string workspacePath, CancellationToken cancellation = default);
 
     /// <summary>
+    /// Lists the models a session of a tool can be told to run by name (<see cref="IPromptSessionConfiguration.Model" />), with their versions and effort levels, as the tool itself reports them for the account or key of the setup. The list is kept for a minute. When the tool cannot be asked, the models the library knows are listed, and none for local models.
+    /// </summary>
+    /// <param name="setup">The tool, and the key it signs in with (the one of the environment when the setup has none). The workspace is ignored.</param>
+    /// <param name="cancellation">Cancels the listing.</param>
+    /// <returns>The models, the strongest first where their names say which that is.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="setup" /> is <see langword="null" />.</exception>
+    /// <exception cref="ArgumentException">The setup is of a kind the library does not know.</exception>
+    Task<IReadOnlyList<PromptModelChoice>> ListModels(PromptSetup setup, CancellationToken cancellation = default);
+
+    /// <summary>
     /// Finds out whether a tool is usable, with the cheapest model it has and the smallest prompt that will do. A missing command, a missing sign in and a wrong key all show up as the reason, and not as a failure in the middle of real work. Where the tool says how much of the subscription is used, the result carries that too.
     /// </summary>
     /// <param name="setup">The tool, and the key it signs in with (the one of the environment when the setup has none). The workspace is ignored.</param>
@@ -181,6 +191,15 @@ public sealed class Prompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(workspacePath);
         await Service(await Stored(id, cancellation), Environment).Move(id, workspacePath, cancellation);
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<PromptModelChoice>> ListModels(PromptSetup setup, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        PromptEnvironment environment = Environment;
+        PromptSetup given = WithKey(setup, environment);
+        return Service(given, environment).ListModels(ApiKey(given), cancellation);
     }
 
     /// <inheritdoc />

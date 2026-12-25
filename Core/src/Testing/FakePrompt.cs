@@ -68,6 +68,21 @@ public sealed record FakePrompt
     public PromptEffort Effort { get; init; } = PromptEffort.High;
 
     /// <summary>
+    /// Gets the model the session asked for by name when the prompt was asked, or <see langword="null" />.
+    /// </summary>
+    public string? Model { get; init; }
+
+    /// <summary>
+    /// Gets the version of the model the session asked for, or <see langword="null" /> for the latest.
+    /// </summary>
+    public string? ModelVersion { get; init; }
+
+    /// <summary>
+    /// Gets the effort level the session asked for by name, or <see langword="null" />.
+    /// </summary>
+    public string? EffortLevel { get; init; }
+
+    /// <summary>
     /// Gets the notes the session was told (with <see cref="IPromptSession.Send(object, PromptSendOptions?, CancellationToken)" />) since the prompt before this one, which are delivered with it.
     /// </summary>
     public IReadOnlyList<string> Notes { get; init; } = [];

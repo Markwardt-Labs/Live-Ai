@@ -17,6 +17,12 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
     private PromptEffort effort;
 
+    private string? model;
+
+    private string? modelVersion;
+
+    private string? effortLevel;
+
     private bool isShellAllowed;
 
     private bool isSystemAccessAllowed;
@@ -43,6 +49,9 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         this.reservedToolNames = reservedToolNames;
         capability = record.Capability;
         effort = record.Effort;
+        model = record.ModelChoice;
+        modelVersion = record.ModelVersion;
+        effortLevel = record.EffortLevel;
         isShellAllowed = record.IsShellAllowed;
         isSystemAccessAllowed = record.IsSystemAccessAllowed;
         isWebAllowed = record.IsWebAllowed;
@@ -100,6 +109,48 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
             Set(() => effort = value);
         }
+    }
+
+    /// <inheritdoc />
+    public string? Model
+    {
+        get
+        {
+            lock (gate)
+            {
+                return model;
+            }
+        }
+
+        set => Set(() => model = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    /// <inheritdoc />
+    public string? ModelVersion
+    {
+        get
+        {
+            lock (gate)
+            {
+                return modelVersion;
+            }
+        }
+
+        set => Set(() => modelVersion = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    /// <inheritdoc />
+    public string? EffortLevel
+    {
+        get
+        {
+            lock (gate)
+            {
+                return effortLevel;
+            }
+        }
+
+        set => Set(() => effortLevel = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
     }
 
     /// <inheritdoc />
@@ -231,6 +282,9 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
             {
                 Capability = capability,
                 Effort = effort,
+                Model = model,
+                ModelVersion = modelVersion,
+                EffortLevel = effortLevel,
                 IsShellAllowed = isShellAllowed,
                 IsSystemAccessAllowed = isSystemAccessAllowed,
                 IsWebAllowed = isWebAllowed,

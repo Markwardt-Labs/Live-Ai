@@ -37,6 +37,14 @@ public sealed class ClaudeEngineModelsTests : IDisposable
     }
 
     [Fact]
+    public async Task GetModels_ReadsWhatAnAliasStandsFor()
+    {
+        string listed = """{"type":"control_response","response":{"request_id":"liveai-models","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6"}]}}}""";
+
+        Assert.Equal("claude-opus-5-6", Assert.Single(await Engine(Answer(listed)).GetModels()).ResolvedId);
+    }
+
+    [Fact]
     public async Task GetModels_LeavesOutTheDefaultEntryBecauseItIsANameForOneOfTheOthers()
         => Assert.DoesNotContain(await Engine(Answer(models)).GetModels(), model => model.Id == "default");
 

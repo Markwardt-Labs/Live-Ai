@@ -16,6 +16,11 @@ internal sealed record PromptModel
     public string? Name { get; init; }
 
     /// <summary>
+    /// Gets the full identifier that <see cref="Id" /> stands for when it is another name for a model, or <see langword="null" /> when the tool does not say.
+    /// </summary>
+    public string? ResolvedId { get; init; }
+
+    /// <summary>
     /// Gets what the tool says about the model, or <see langword="null" /> when it says nothing.
     /// </summary>
     public string? Description { get; init; }
