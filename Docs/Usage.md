@@ -208,7 +208,7 @@ session.Configuration.IsShellAllowed = true;
 Console.WriteLine(await session.Request("Run the unit tests in /path/to/project and tell me which ones fail."));
 ```
 
-The `shell` tool runs any command on this machine with the rights of the user your program runs as, so enable it only for an AI and a task you trust that far; the confinement of the file tools does not limit it. It is off by default. Commands start in the workspace in the workspace, unless the AI gives a working directory, and a command that runs longer than its timeout is stopped.
+The `shell` tool runs any command on this machine with the rights of the user your program runs as, so enable it only for an AI and a task you trust that far; the confinement of the file tools does not limit it. It is off by default. Commands start in the workspace in the workspace, unless the AI gives a working directory, and a command that runs longer than its timeout is stopped. A command can signal any process the user may, but the AI's tools and commands run apart from your program (their own session, or their own console on Windows), so one that signals its process group or parent, such as `kill 0` in a script's cleanup, does not end your program.
 
 ## Letting the AI look at images and read the web
 

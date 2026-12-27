@@ -3,6 +3,9 @@ namespace Markwardt.LiveAi;
 /// <summary>
 /// Starts the processes of the shell tool and of background tasks, so that a caller can run them somewhere other than the machine of the library, such as in a virtual machine that fences the AI in.
 /// </summary>
+/// <remarks>
+/// The library keeps the commands it starts itself apart from the program, so that one that signals its process group or its parent, such as <c>kill 0</c>, does not end the program. It uses the process a starter returns as it is, so a starter that runs commands on the same machine has to do that itself, for example with <c>setsid</c>.
+/// </remarks>
 public interface IToolProcessStarter
 {
     /// <summary>

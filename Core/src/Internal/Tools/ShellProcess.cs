@@ -32,7 +32,7 @@ internal sealed class ShellProcess(Func<IToolProcessStarter?>? starter = null)
         };
         start.ArgumentList.Add(OperatingSystem.IsWindows() ? "/c" : "-c");
         start.ArgumentList.Add(command);
-        Process process = new() { StartInfo = start };
+        Process process = new() { StartInfo = start.Apart() };
 
         try
         {

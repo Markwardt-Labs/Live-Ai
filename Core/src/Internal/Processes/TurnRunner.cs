@@ -142,7 +142,8 @@ internal sealed class TurnRunner : ITurnRunner
 
     private Process Launch(string name, ProcessStartInfo start)
     {
-        Process process = new() { StartInfo = start };
+        string program = start.FileName;
+        Process process = new() { StartInfo = start.Apart() };
 
         try
         {
@@ -152,7 +153,7 @@ internal sealed class TurnRunner : ITurnRunner
         catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
         {
             process.Dispose();
-            throw new PromptToolStartException($"{name} could not be started ('{start.FileName}'): {exception.Message}");
+            throw new PromptToolStartException($"{name} could not be started ('{program}'): {exception.Message}");
         }
     }
 
