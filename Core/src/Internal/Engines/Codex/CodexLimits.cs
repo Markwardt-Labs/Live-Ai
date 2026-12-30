@@ -84,13 +84,8 @@ internal sealed class CodexLimits(string command, string? configFolder)
             if (root.TryGetProperty("result", out JsonElement result) && result.TryGetProperty("rateLimits", out JsonElement limits) && limits.ValueKind == JsonValueKind.Object)
             {
 
-                foreach (string name in (string[])["primary", "secondary"])
-                {
-                    if (Window(limits, name, readAt) is { } window)
-                    {
-                        windows.Add(window);
-                    }
-                }
+                windows.AddRange(Windows(limits, readAt, null));
+                windows.AddRange(Scoped(result, limits, readAt));
             }
 
             return windows.Count == 0 ? throw new PromptSessionException("Codex reported no subscription limits. It needs a ChatGPT login: an API key has none.") : windows;
@@ -101,9 +96,29 @@ internal sealed class CodexLimits(string command, string? configFolder)
         }
     }
 
+    // The list by identifier holds every limit; the one the answer also gives by itself is that on all use.
+    private IEnumerable<PromptWindow> Scoped(JsonElement result, JsonElement main, DateTimeOffset readAt)
+    {
+        if (Text(main, "limitId") is not { } all || !result.TryGetProperty("rateLimitsByLimitId", out JsonElement listed) || listed.ValueKind != JsonValueKind.Object)
+        {
+            return [];
+        }
+
+        return listed.EnumerateObject()
+            .Where(entry => entry.Value.ValueKind == JsonValueKind.Object && entry.Name != all && Text(entry.Value, "limitId") != all)
+            .SelectMany(entry => Windows(entry.Value, readAt, Text(entry.Value, "limitName") ?? Text(entry.Value, "limitId") ?? entry.Name));
+    }
+
+    private IEnumerable<PromptWindow> Windows(JsonElement limits, DateTimeOffset readAt, string? scope)
+        => ((string[])["primary", "secondary"]).Select(name => Window(limits, name, readAt)).OfType<PromptWindow>()
+            .Select(window => scope is null ? window : window with { Name = $"{window.Name} ({scope})", Scope = scope });
+
+    private string? Text(JsonElement element, string name)
+        => element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
     private PromptWindow? Window(JsonElement limits, string name, DateTimeOffset readAt)
     {
-        if (!limits.TryGetProperty(name, out JsonElement window) || window.ValueKind != JsonValueKind.Object || !window.TryGetProperty("usedPercent", out JsonElement used) || !window.TryGetProperty("windowDurationMins", out JsonElement minutes) || !window.TryGetProperty("resetsAt", out JsonElement at))
+        if (!limits.TryGetProperty(name, out JsonElement window) || window.ValueKind != JsonValueKind.Object || !window.TryGetProperty("usedPercent", out JsonElement used) || !window.TryGetProperty("windowDurationMins", out JsonElement minutes) || !window.TryGetProperty("resetsAt", out JsonElement at) || used.ValueKind != JsonValueKind.Number || minutes.ValueKind != JsonValueKind.Number || at.ValueKind != JsonValueKind.Number)
         {
             return null;
         }

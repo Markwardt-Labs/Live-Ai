@@ -23,6 +23,12 @@ public sealed class EngineWindowTests : IDisposable
     private IReadOnlyList<PromptWindow> Parsed(string text)
         => Claude(Usage(text)).GetWindows().GetAwaiter().GetResult();
 
+    private string Listing(object response)
+        => $"printf '%s\\n' \"$@\" > \"$PWD/claude-args.txt\"\ncat > \"$PWD/claude-input.txt\"\ncat <<'EOF'\n{JsonSerializer.Serialize(new { type = "control_response", response = new { subtype = "success", request_id = "usage", response } })}\nEOF";
+
+    private ClaudeEngine ListingClaude(string script)
+        => new ClaudeEngine(temp.Script("claude", script, false), temp.Combine("claude-state"));
+
     private PromptWindow? Find(IReadOnlyList<PromptWindow> windows, string name)
         => windows.SingleOrDefault(window => window.Name == name);
 
@@ -138,6 +144,58 @@ public sealed class EngineWindowTests : IDisposable
         ClaudeEngine claude = Claude();
 
         await Assert.ThrowsAsync<PromptToolStartException>(() => claude.GetWindows());
+    }
+
+    [Fact]
+    public async Task Claude_ReadsTheListOfLimitsAndWhatEachIsLimitedTo()
+    {
+        ClaudeEngine claude = ListingClaude(Listing(new
+        {
+            rate_limits = new
+            {
+                limits = new object[]
+                {
+                    new { kind = "session", group = "session", percent = 20, resets_at = "2027-01-01T05:00:00+00:00", scope = (object?)null },
+                    new { kind = "weekly_all", group = "weekly", percent = 32, percent_precise = 31.7, resets_at = "2027-01-02T07:00:00+00:00", scope = (object?)null },
+                    new { kind = "weekly_scoped", group = "weekly", percent = 4, resets_at = (string?)null, scope = new { model = new { id = (string?)null, display_name = "Fable" }, surface = (string?)null } },
+                    new { kind = "weekly_surface", group = "weekly", percent = 5, scope = new { surface = "Cowork" } },
+                    new { kind = "new", group = "monthly", percent = 6, scope = new { } }
+                }
+            }
+        }));
+
+        IReadOnlyList<PromptWindow> windows = await claude.GetWindows();
+
+        Assert.Equal(["Session", "Week", "Week (Fable)", "Week (Cowork)", "Monthly (Other)"], windows.Select(window => window.Name));
+        Assert.Equal([null, null, "Fable", "Cowork", "Other"], windows.Select(window => window.Scope));
+        Assert.Equal(0.317, Find(windows, "Week")!.Used, 6);
+        Assert.Equal(DateTimeOffset.Parse("2027-01-02T07:00:00Z", CultureInfo.InvariantCulture), Find(windows, "Week")!.ResetsAt);
+        Assert.Null(Find(windows, "Week (Fable)")!.ResetsAt);
+        Assert.Equal([TimeSpan.FromHours(5), TimeSpan.FromDays(7), TimeSpan.FromDays(7), TimeSpan.FromDays(7), TimeSpan.Zero], windows.Select(window => window.Length));
+        Assert.Equal(["-p", "--input-format", "stream-json"], (await File.ReadAllLinesAsync(temp.Combine("claude-args.txt"))).Take(3));
+        Assert.Contains("get_usage", await File.ReadAllTextAsync(temp.Combine("claude-input.txt")));
+    }
+
+    [Fact]
+    public async Task Claude_WithoutAListOfLimits_ReadsTheTextWithoutScopes()
+    {
+        ClaudeEngine claude = ListingClaude("case \"$*\" in\n*stream-json*) echo '{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"usage\"}}'; exit 1;;\nesac\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"Current week (all models): 10% used\\nCurrent week (Fable): 7% used\"}'");
+
+        IReadOnlyList<PromptWindow> windows = await claude.GetWindows();
+
+        Assert.Equal(["Week", "Week (Fable)"], windows.Select(window => window.Name));
+        Assert.All(windows, window => Assert.Null(window.Scope));
+    }
+
+    [Fact]
+    public async Task Codex_LimitsOtherThanTheOneGivenByItselfAreScoped()
+    {
+        CodexEngine codex = Codex(CodexAnswers("""{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":22,"windowDurationMins":300,"resetsAt":1795542194}},"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":22,"windowDurationMins":300,"resetsAt":1795542194}},"codex_bengalfox":{"limitId":"codex_bengalfox","limitName":"GPT-5.3-Codex-Spark","primary":{"usedPercent":40,"windowDurationMins":300,"resetsAt":1795542194},"secondary":{"usedPercent":50,"windowDurationMins":10080,"resetsAt":1795542194}},"unnamed":{"primary":{"usedPercent":1,"windowDurationMins":10080,"resetsAt":null}}}}}"""));
+
+        IReadOnlyList<PromptWindow> windows = await codex.GetWindows();
+
+        Assert.Equal(["5 hours", "5 hours (GPT-5.3-Codex-Spark)", "Week (GPT-5.3-Codex-Spark)"], windows.Select(window => window.Name));
+        Assert.Equal([null, "GPT-5.3-Codex-Spark", "GPT-5.3-Codex-Spark"], windows.Select(window => window.Scope));
     }
 
     [Fact]

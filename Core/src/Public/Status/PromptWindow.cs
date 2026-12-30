@@ -6,7 +6,7 @@ namespace Markwardt.LiveAi;
 public sealed record PromptWindow
 {
     /// <summary>
-    /// Gets what the window is called, for display: <c>Session</c>, <c>Week</c> or <c>Week (Opus)</c> for Claude Code, and its length (<c>Week</c>, <c>5 hours</c>) for Codex. It is not a stable key: the windows of a plan can change.
+    /// Gets what the window is called, for display: <c>Session</c>, <c>Week</c> or <c>Week (Opus)</c> for Claude Code, and its length (<c>Week</c>, <c>5 hours</c>) for Codex, followed by <see cref="Scope" /> in brackets where it has one. It is not a stable key: the windows of a plan can change.
     /// </summary>
     public required string Name { get; init; }
 
@@ -16,7 +16,7 @@ public sealed record PromptWindow
     public required double Used { get; init; }
 
     /// <summary>
-    /// Gets the length of the window. Codex reports it; for Claude Code it is the length of its session (five hours) or week (seven days).
+    /// Gets the length of the window. Codex reports it; for Claude Code it is the length of its session (five hours) or week (seven days), and zero for a kind of window it does not know.
     /// </summary>
     public required TimeSpan Length { get; init; }
 
@@ -29,6 +29,11 @@ public sealed record PromptWindow
     /// Gets when the window resets, or <see langword="null" /> when the tool did not report it in a form that could be read.
     /// </summary>
     public DateTimeOffset? ResetsAt { get; init; }
+
+    /// <summary>
+    /// Gets what the limit is limited to, as the tool names it: one model (<c>Fable</c>, <c>GPT-5.3-Codex-Spark</c>) or another part of the plan. It is <see langword="null" /> for a limit on all use of the subscription.
+    /// </summary>
+    public string? Scope { get; init; }
 }
 
 /// <summary>
