@@ -92,28 +92,26 @@ public sealed class CodexEngineModelsTests : IDisposable
     }
 
     [Fact]
-    public async Task CreateTestStart_RunsTheModelDescribedAsFastAtItsLowestEffort()
+    public async Task CreateTest_RunsTheModelDescribedAsFastAtItsLowestEffortAndStoresNothing()
     {
         string json = """{"models":[{"slug":"big","visibility":"list","description":"Frontier.","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"quick","visibility":"list","description":"Older fast and efficient model.","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]}]}""";
 
-        ProcessStartInfo start = await Engine(Prints(json)).CreateTestStart("key");
+        PromptEngineStart start = await Engine(Prints(json)).CreateTest("key");
 
-        Assert.Equal("quick", start.ArgumentList[start.ArgumentList.IndexOf("-m") + 1]);
-        Assert.Contains("model_reasoning_effort=\"low\"", start.ArgumentList);
-        Assert.Equal("key", start.Environment["CODEX_API_KEY"]);
-        Assert.Equal("-", start.ArgumentList[^1]);
+        Assert.Equal(("quick", "low", "key"), (start.Model, start.Settings["effort"], start.ApiKey));
+        Assert.True(start.IsEphemeral);
     }
 
     [Fact]
-    public async Task CreateTestStart_FallsBackToTheFirstModelAndThenToNoneAtAll()
+    public async Task CreateTest_FallsBackToTheFirstModelAndThenToNoneAtAll()
     {
         string json = """{"models":[{"slug":"first","visibility":"list"},{"slug":"second","visibility":"list"}]}""";
 
-        ProcessStartInfo first = await Engine(Prints(json)).CreateTestStart(null);
-        ProcessStartInfo none = await new CodexEngine(temp.Combine("not-installed"), temp.Combine("codex-state")).CreateTestStart(null);
+        PromptEngineStart first = await Engine(Prints(json)).CreateTest(null);
+        PromptEngineStart none = await new CodexEngine(temp.Combine("not-installed"), temp.Combine("codex-state")).CreateTest(null);
 
-        Assert.Equal("first", first.ArgumentList[first.ArgumentList.IndexOf("-m") + 1]);
-        Assert.DoesNotContain("-m", none.ArgumentList);
-        Assert.DoesNotContain(none.ArgumentList, argument => argument.StartsWith("model_reasoning_effort", StringComparison.Ordinal));
+        Assert.Equal("first", first.Model);
+        Assert.Null(none.Model);
+        Assert.Empty(none.Settings);
     }
 }

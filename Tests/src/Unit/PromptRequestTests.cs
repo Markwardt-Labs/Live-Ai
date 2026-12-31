@@ -186,7 +186,7 @@ public sealed class PromptRequestTests
     [Fact]
     public async Task Collect_ReturnsTheTextEveryEventAndTheUsageAddedUp()
     {
-        PromptEvent usageOne = new PromptUsageEvent { Usage = new PromptUsage { InputTokens = 10, CachedInputTokens = 1, OutputTokens = 2, CostUsd = 0.5m } };
+        PromptEvent usageOne = new PromptUsageEvent { Usage = new PromptUsage { InputTokens = 10, CachedInputTokens = 1, OutputTokens = 2 } };
         PromptEvent usageTwo = new PromptUsageEvent { Usage = new PromptUsage { InputTokens = 5, OutputTokens = 3 } };
         executor.Setup(mock => mock.Execute(It.IsAny<PromptRun>(), It.IsAny<CancellationToken>())).Returns(() => Events(Message("one"), usageOne, Message("two"), usageTwo));
 
@@ -194,7 +194,7 @@ public sealed class PromptRequestTests
 
         Assert.Equal("one\n\ntwo", result.Text);
         Assert.Equal(4, result.Events.Count);
-        Assert.Equal(new PromptUsage { InputTokens = 15, CachedInputTokens = 1, OutputTokens = 5, CostUsd = 0.5m }, result.Usage);
+        Assert.Equal(new PromptUsage { InputTokens = 15, CachedInputTokens = 1, OutputTokens = 5 }, result.Usage);
     }
 
     [Fact]
@@ -207,7 +207,6 @@ public sealed class PromptRequestTests
 
         Assert.Equal("""{"summary":"fine","score":3}""", result.Text);
         Assert.Equal(new PromptUsage(), result.Usage);
-        Assert.Null(result.Usage.CostUsd);
     }
 
 }

@@ -16,6 +16,10 @@ public sealed class PromptHistoryPointTests
     }
 
     [Fact]
+    public void Points_AreOrderedByPartOfTheSessionBeforeAnythingElse()
+        => Assert.True(new PromptHistoryPoint(100, 3).CompareTo(new PromptHistoryPoint(1, 0, 1)) < 0);
+
+    [Fact]
     public void AnEntry_HasThePointItWasGiven()
     {
         PromptHistoryEntry entry = new() { Event = new PromptInputEvent { Text = "x" }, Point = new PromptHistoryPoint(5, 1) };

@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The AI's answer to a prompt that asked for structured output could not be used: there was none, or it is not JSON of the requested type.
+/// The AI's answer to a prompt that asked for structured output could not be used: there was none, it does not follow the schema, or it is not JSON of the requested type.
 /// </summary>
 public sealed class PromptSessionOutputException : PromptSessionException
 {

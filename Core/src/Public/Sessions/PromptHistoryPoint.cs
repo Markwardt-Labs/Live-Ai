@@ -5,7 +5,8 @@ namespace Markwardt.LiveAi;
 /// </summary>
 /// <param name="Position">Where the record that holds the entry starts in the provider's stored conversation, in bytes.</param>
 /// <param name="Index">The place of the entry among the entries of its record (an assistant message with text and a tool call is one record), counted from zero.</param>
-public readonly record struct PromptHistoryPoint(long Position, int Index = 0) : IComparable<PromptHistoryPoint>
+/// <param name="Part">Which part of the session the entry is in, counted from zero: a session that was moved to another provider has one for each move.</param>
+public readonly record struct PromptHistoryPoint(long Position, int Index = 0, int Part = 0) : IComparable<PromptHistoryPoint>
 {
     /// <summary>
     /// Compares the place of this point in the conversation with another one.
@@ -13,5 +14,5 @@ public readonly record struct PromptHistoryPoint(long Position, int Index = 0) :
     /// <param name="other">The other point.</param>
     /// <returns>A negative number when this point is earlier, zero when they are the same and a positive number when it is later.</returns>
     public int CompareTo(PromptHistoryPoint other)
-        => (Position, Index).CompareTo((other.Position, other.Index));
+        => (Part, Position, Index).CompareTo((other.Part, other.Position, other.Index));
 }

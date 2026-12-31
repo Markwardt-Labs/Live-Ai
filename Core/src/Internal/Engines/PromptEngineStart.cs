@@ -97,4 +97,19 @@ internal sealed record PromptEngineStart
         builder.Append(", Files = ").Append(Files.Count);
         return true;
     }
+
+    /// <summary>
+    /// Gets a value indicating whether the conversation is not to be stored.
+    /// </summary>
+    public bool IsEphemeral { get; init; }
+
+    /// <summary>
+    /// Gets the version of the tool the process is started from, or <see langword="null" /> when it is not known. An engine leaves out what that version does not take.
+    /// </summary>
+    public Version? ToolVersion { get; init; }
+
+    /// <summary>
+    /// Gets what sees the messages of a process that holds a conversation, or <see langword="null" /> for nothing.
+    /// </summary>
+    public IPromptTrace? Trace { get; init; }
 }

@@ -18,7 +18,7 @@ public sealed class ClaudeEngineTests
 
         Assert.Equal("claude", start.FileName);
         Assert.Equal("/work", start.WorkingDirectory);
-        Assert.Equal(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", "sonnet", "--effort", "high", "--strict-mcp-config", "--setting-sources", "user", "--add-dir", new ClaudeMemory().Prepare("/work"), "--append-system-prompt", Guidance(null), "--permission-mode", "dontAsk", "--tools", ""], start.ArgumentList);
+        Assert.Equal(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--thinking-display", "summarized", "--model", "sonnet", "--effort", "high", "--strict-mcp-config", "--setting-sources", "user", "--add-dir", new ClaudeMemory().Prepare("/work"), "--append-system-prompt", Guidance(null), "--permission-mode", "dontAsk", "--tools", ""], start.ArgumentList);
     }
 
     [Fact]
@@ -73,6 +73,7 @@ public sealed class ClaudeEngineTests
 
         ProcessStartInfo start = engine.CreateStart(given);
 
+        Assert.Equal("summarized", start.ArgumentList[start.ArgumentList.IndexOf("--thinking-display") + 1]);
         Assert.Equal("WebSearch", start.ArgumentList[start.ArgumentList.IndexOf("--tools") + 1]);
         Assert.Equal("mcp__liveai__read_file,WebSearch", start.ArgumentList[start.ArgumentList.IndexOf("--allowedTools") + 1]);
         Assert.Equal("dontAsk", start.ArgumentList[start.ArgumentList.IndexOf("--permission-mode") + 1]);
@@ -312,15 +313,6 @@ public sealed class ClaudeEngineTests
         => Assert.Empty(engine.Parse(line));
 
     [Fact]
-    public void Parse_ReportsTheStartOfAThinkingBlockAsANoticeBecauseTheToolMayNotSayWhatItThinks()
-    {
-        PromptEngineEvent started = Assert.Single(engine.Parse("""{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}}"""));
-
-        PromptNoticeEvent notice = Assert.IsType<PromptNoticeEvent>(started.Event);
-        Assert.Contains("thinking", notice.Text);
-    }
-
-    [Fact]
     public void Parse_TurnsThinkingTextThatTheToolDoesReportIntoThinkingEventsAndSkipsEmptyOnes()
     {
         PromptEngineEvent thought = Assert.Single(engine.Parse("""{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"divide 156 by 52"}}}"""));
@@ -328,6 +320,85 @@ public sealed class ClaudeEngineTests
         Assert.Equal(new PromptThinkingEvent { Text = "divide 156 by 52" }, thought.Event);
         Assert.Empty(engine.Parse("""{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}}"""));
         Assert.Empty(engine.Parse("""{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}}"""));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ANoticeIsRaisedOnlyForAThinkingBlockThatEndsWithoutText(bool withText)
+    {
+        List<PromptEvent> events = Read(Message(), Begin("thinking"), Thought(withText ? "divide" : string.Empty), Stop(), Ended());
+
+        if (withText)
+        {
+            Assert.Equal([new PromptThinkingEvent { Text = "divide" }], events);
+        }
+        else
+        {
+            Assert.Contains("thinking", Assert.IsType<PromptNoticeEvent>(Assert.Single(events)).Text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void AThinkingBlockBetweenAnotherAndAToolCallIsANoteToTheUser()
+    {
+        Func<string, IReadOnlyList<PromptEngineEvent>> read = engine.CreateReader();
+        List<PromptEngineEvent> events = [.. new[] { Message(), Begin("thinking"), Thought("why"), Stop(), Begin("thinking"), Thought("I found "), Thought("it."), Stop(), Begin("tool_use"), Stop(), Ended() }.SelectMany(line => read(line))];
+
+        Assert.Equal([new PromptThinkingEvent { Text = "why" }, new PromptDeltaEvent { Text = "I found it." }], events.Where(output => output.Event is not null).Select(output => output.Event!));
+        Assert.Equal("I found it.", Assert.Single(events, output => output.Kind == PromptEngineEventKind.Reply).Text);
+    }
+
+    [Theory]
+    [InlineData("text")]
+    [InlineData("thinking")]
+    [InlineData(null)]
+    public void AThinkingBlockThatNoToolCallFollowsStaysThinking(string? next)
+    {
+        string[] lines = [Message(), Begin("thinking"), Thought("why"), Stop(), Begin("thinking"), Thought("more"), Stop(), .. next is null ? [] : (string[])[Begin(next), Stop()], Ended()];
+
+        List<PromptEvent> events = Read(lines);
+
+        Assert.Equal([new PromptThinkingEvent { Text = "why" }, new PromptThinkingEvent { Text = "more" }], events.OfType<PromptThinkingEvent>());
+        Assert.DoesNotContain(events, output => output is PromptDeltaEvent);
+    }
+
+    [Fact]
+    public void ANoteWithNoThinkingBeforeItStaysThinking()
+        => Assert.Equal([new PromptThinkingEvent { Text = "why" }], Read(Message(), Begin("thinking"), Thought("why"), Stop(), Begin("tool_use"), Stop(), Ended()));
+
+    [Fact]
+    public void AHeldBlockIsReportedWhenTheTurnEndsWithoutAnythingAfterIt()
+        => Assert.Equal([new PromptThinkingEvent { Text = "why" }, new PromptThinkingEvent { Text = "more" }], Read(Message(), Begin("thinking"), Thought("why"), Stop(), Begin("thinking"), Thought("more"), """{"type":"result","is_error":true}""").OfType<PromptThinkingEvent>());
+
+    private List<PromptEvent> Read(params string[] lines)
+    {
+        Func<string, IReadOnlyList<PromptEngineEvent>> read = engine.CreateReader();
+        return [.. lines.SelectMany(line => read(line)).Select(output => output.Event).OfType<PromptEvent>()];
+    }
+
+    private string Message()
+        => """{"type":"stream_event","event":{"type":"message_start","message":{}}}""";
+
+    private string Ended()
+        => """{"type":"stream_event","event":{"type":"message_stop"}}""";
+
+    private string Begin(string kind)
+        => $$$$$"""{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"{{{{{kind}}}}}"}}}""";
+
+    private string Thought(string text)
+        => $$$$$"""{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"{{{{{text}}}}}"}}}""";
+
+    private string Stop()
+        => """{"type":"stream_event","event":{"type":"content_block_stop"}}""";
+
+    [Fact]
+    public void ItsOwnSearchIsReportedAsTheSearchOfEveryProvider()
+    {
+        PromptEngineEvent call = Assert.Single(engine.Parse("""{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w","name":"WebSearch","input":{"query":"q","allowed_domains":["a"]}}]}}"""));
+
+        PromptToolCallEvent found = Assert.IsType<PromptToolCallEvent>(call.Event);
+        Assert.Equal(("liveai", "search_web", """{"query":"q"}"""), (found.Server, found.Name, found.Unified().Input));
     }
 
     [Fact]
@@ -398,6 +469,7 @@ public sealed class ClaudeEngineTests
         Assert.Equal("http", server.GetProperty("type").GetString());
         Assert.Equal("http://127.0.0.1:5555/mcp", server.GetProperty("url").GetString());
         Assert.Equal("Bearer ${LIVEAI_TOOLS_TOKEN}", server.GetProperty("headers").GetProperty("Authorization").GetString());
+        Assert.Equal(3_700_000, server.GetProperty("timeout").GetInt32());
         Assert.Equal("mcp__liveai__alpha,mcp__liveai__beta", start.ArgumentList[start.ArgumentList.IndexOf("--allowedTools") + 1]);
     }
 
@@ -522,7 +594,7 @@ public sealed class ClaudeEngineTests
     [Fact]
     public void Parse_ReadsTheWindowsFromARateLimitEvent()
     {
-        IReadOnlyList<PromptWindow> windows = Assert.IsType<PromptWindowsEvent>(Assert.Single(engine.Parse("""{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":1793058600},"seven_day":{"utilization":0.5,"resetsAt":1793430000}}}}""")).Event).Windows;
+        IReadOnlyList<PromptWindow> windows = Assert.IsType<PromptWindowsEvent>(engine.Parse("""{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":1793058600},"seven_day":{"utilization":0.5,"resetsAt":1793430000}}}}""")[0].Event).Windows;
 
         Assert.Equal(
             [
@@ -539,16 +611,16 @@ public sealed class ClaudeEngineTests
 
         PromptWindow session = Assert.Single(windows);
         Assert.Equal(("Session", 0.1), (session.Name, session.Used));
-        Assert.Empty(engine.Parse("""{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"""));
+        Assert.Null(Assert.Single(engine.Parse("""{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}""")).Failure);
     }
 
     [Fact]
     public void Parse_ReportsTheUsageOfAFinishedPrompt()
     {
-        IReadOnlyList<PromptEngineEvent> events = engine.Parse("""{"type":"result","session_id":"s","total_cost_usd":0.5,"usage":{"input_tokens":2,"cache_creation_input_tokens":8,"cache_read_input_tokens":30,"output_tokens":7}}""");
+        IReadOnlyList<PromptEngineEvent> events = engine.Parse("""{"type":"result","session_id":"s","usage":{"input_tokens":2,"cache_creation_input_tokens":8,"cache_read_input_tokens":30,"output_tokens":7}}""");
 
         PromptUsage usage = Assert.IsType<PromptUsageEvent>(events.Single(output => output.Kind == PromptEngineEventKind.Event).Event).Usage;
-        Assert.Equal(new PromptUsage { InputTokens = 10, CachedInputTokens = 30, OutputTokens = 7, CostUsd = 0.5m }, usage);
+        Assert.Equal(new PromptUsage { InputTokens = 10, CachedInputTokens = 30, OutputTokens = 7 }, usage);
         Assert.Equal(PromptEngineEventKind.Finished, events[^1].Kind);
     }
 

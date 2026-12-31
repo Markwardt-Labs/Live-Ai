@@ -34,9 +34,15 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
 
     private PromptContext? context;
 
+    private string? counted;
+
+    private readonly Dictionary<int, TaskCompletionSource<bool>> steers = [];
+
     private int requests;
 
     private int disposed;
+
+    private int retries;
 
     /// <inheritdoc />
     public bool IsRunning
@@ -76,9 +82,19 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
             {
                 ["threadId"] = thread,
                 ["input"] = Input(prompt),
-                ["model"] = prompt.Model,
                 ["summary"] = "auto"
             };
+
+            if (prompt.Model.Length > 0)
+            {
+                parameters["model"] = prompt.Model;
+            }
+
+            // Codex repeats the identifier with the message it records.
+            if (prompt.Id is not null)
+            {
+                parameters["clientUserMessageId"] = prompt.Id;
+            }
 
             if (prompt.Settings.TryGetValue("effort", out string? effort))
             {
@@ -113,17 +129,7 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
                 throw;
             }
 
-            bool interruptNow;
-
-            lock (starting)
-            {
-                turn = started.TryGetProperty("turn", out JsonElement begun) && begun.TryGetProperty("id", out JsonElement id) ? id.GetString() : null;
-                turnStarting = false;
-                interruptNow = interruptWhenStarted && turn is not null;
-                interruptWhenStarted = false;
-            }
-
-            if (interruptNow)
+            if (Started(started.TryGetProperty("turn", out JsonElement begun) && begun.TryGetProperty("id", out JsonElement id) ? id.GetString() : null))
             {
                 await Interrupt(cancellation);
             }
@@ -131,20 +137,38 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
             yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Session, Text = thread! };
 
             PromptUsage used = new();
+            retries = 0;
 
             while (!completed)
             {
-                JsonElement message = await Next(cancellation) ?? throw await Ended();
+                if (await Next(cancellation) is not { } message)
+                {
+                    completed = true;
+                    Stop();
+
+                    if (Used(used) is { } before)
+                    {
+                        yield return before;
+                    }
+
+                    yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = (await Ended()).Message };
+                    break;
+                }
 
                 if (!Notification(message, out string method, out JsonElement values))
                 {
                     continue;
                 }
 
-                if (method == "thread/tokenUsage/updated" && Matches(values, "turnId"))
+                if (method == "thread/tokenUsage/updated")
                 {
-                    used = used.Plus(Spent(values));
-                    context = Filled(values) ?? context;
+                    bool repeated = Repeated(values);
+
+                    if (Matches(values, "turnId"))
+                    {
+                        used = repeated ? used : used.Plus(Spent(values));
+                        context = Filled(values) ?? context;
+                    }
                 }
                 else if (method == "turn/completed" && values.TryGetProperty("turn", out JsonElement finished) && finished.TryGetProperty("id", out JsonElement finishedId) && finishedId.GetString() == turn)
                 {
@@ -153,7 +177,12 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
 
                     if (status == "failed")
                     {
-                        yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = engine.Failure(finished) };
+                        if (Used(used) is { } before)
+                        {
+                            yield return before;
+                        }
+
+                        yield return Failed(finished);
                     }
                     else
                     {
@@ -165,7 +194,7 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
                 {
                     foreach (PromptEngineEvent output in engine.Read(method, values, turn))
                     {
-                        yield return output;
+                        yield return Counted(output);
                     }
                 }
             }
@@ -173,6 +202,7 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
         finally
         {
             turn = null;
+            Refuse();
 
             if (!completed)
             {
@@ -191,6 +221,42 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
             return false;
         }
 
+        int id = Interlocked.Increment(ref requests);
+        TaskCompletionSource<bool> accepted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        lock (steers)
+        {
+            steers[id] = accepted;
+        }
+
+        JsonObject parameters = new() { ["threadId"] = thread, ["expectedTurnId"] = active, ["input"] = Input(input) };
+
+        if (input.Id is not null)
+        {
+            parameters["clientUserMessageId"] = input.Id;
+        }
+
+        try
+        {
+            await Write(new JsonObject { ["id"] = id, ["method"] = "turn/steer", ["params"] = parameters }.ToJsonString(), cancellation);
+
+            // The answer is read by the run of the turn. Without one in time the input counts as accepted, and as lost unless the tool reports it as recorded.
+            if (!await accepted.Task.WaitAsync(answer, cancellation))
+            {
+                return false;
+            }
+        }
+        catch (TimeoutException)
+        {
+        }
+        finally
+        {
+            lock (steers)
+            {
+                steers.Remove(id);
+            }
+        }
+
         foreach (string note in input.Notes)
         {
             await Write(new JsonObject
@@ -205,13 +271,6 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
             }.ToJsonString(), cancellation);
         }
 
-        await Write(new JsonObject
-        {
-            ["id"] = Interlocked.Increment(ref requests),
-            ["method"] = "turn/steer",
-            ["params"] = new JsonObject { ["threadId"] = thread, ["expectedTurnId"] = active, ["input"] = Input(input) }
-        }.ToJsonString(), cancellation);
-
         return true;
     }
 
@@ -223,19 +282,34 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
         try
         {
             await Open(cancellation);
+
+            lock (starting)
+            {
+                turnStarting = true;
+                interruptWhenStarted = false;
+            }
+
             await Request("thread/compact/start", new JsonObject { ["threadId"] = thread }, cancellation);
+            retries = 0;
 
             while (!completed)
             {
                 JsonElement message = await Next(cancellation) ?? throw await Ended();
 
-                if (Notification(message, out string method, out JsonElement values) && method == "turn/completed")
+                if (Notification(message, out string method, out JsonElement values) && method == "turn/started" && values.TryGetProperty("turn", out JsonElement begun) && begun.TryGetProperty("id", out JsonElement begunId))
+                {
+                    if (Started(begunId.GetString()))
+                    {
+                        await Interrupt(cancellation);
+                    }
+                }
+                else if (method == "turn/completed")
                 {
                     completed = true;
 
                     if (values.TryGetProperty("turn", out JsonElement finished) && finished.TryGetProperty("status", out JsonElement state) && state.GetString() == "failed")
                     {
-                        yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = engine.Failure(finished) };
+                        yield return Failed(finished);
                     }
                     else
                     {
@@ -247,10 +321,20 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
                 {
                     context = Filled(values) ?? context;
                 }
+                else
+                {
+                    foreach (PromptEngineEvent output in engine.Read(method, values, turn).Where(output => output.Event is PromptRetryEvent or PromptModelChangedEvent))
+                    {
+                        yield return Counted(output);
+                    }
+                }
             }
         }
         finally
         {
+            turn = null;
+            Started(null);
+
             if (!completed)
             {
                 Stop();
@@ -286,20 +370,24 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
     }
 
     /// <inheritdoc />
-    public Task Interrupt(CancellationToken cancellation = default)
+    public async Task<bool> Interrupt(CancellationToken cancellation = default)
     {
         lock (starting)
         {
             if (turn is null && turnStarting)
             {
                 interruptWhenStarted = true;
-                return Task.CompletedTask;
+                return true;
             }
         }
 
-        return turn is { } running && thread is { } id
-            ? Write(new JsonObject { ["id"] = Interlocked.Increment(ref requests), ["method"] = "turn/interrupt", ["params"] = new JsonObject { ["threadId"] = id, ["turnId"] = running } }.ToJsonString(), cancellation)
-            : Task.CompletedTask;
+        if (turn is not { } running || thread is not { } id)
+        {
+            return false;
+        }
+
+        await Write(new JsonObject { ["id"] = Interlocked.Increment(ref requests), ["method"] = "turn/interrupt", ["params"] = new JsonObject { ["threadId"] = id, ["turnId"] = running } }.ToJsonString(), cancellation);
+        return true;
     }
 
     /// <inheritdoc />
@@ -347,11 +435,32 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
         process.Dispose();
     }
 
+    private PromptEngineEvent Failed(JsonElement finished)
+    {
+        PromptFailure failure = engine.Failure(finished);
+        return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = failure.Message, Failure = failure };
+    }
+
+    private PromptEngineEvent Counted(PromptEngineEvent output)
+    {
+        if (output.Event is PromptRetryEvent retry)
+        {
+            return output with { Event = retry with { Attempt = ++retries } };
+        }
+
+        if (output.Kind == PromptEngineEventKind.Reply || output.Event is PromptDeltaEvent or PromptThinkingEvent or PromptToolCallEvent)
+        {
+            retries = 0;
+        }
+
+        return output;
+    }
+
     private async Task Open(CancellationToken cancellation = default)
     {
         if (!initialized)
         {
-            await Request("initialize", new JsonObject { ["clientInfo"] = new JsonObject { ["name"] = "Markwardt.LiveAi", ["version"] = "1" } }, cancellation);
+            await Request("initialize", new JsonObject { ["clientInfo"] = new JsonObject { ["name"] = "Markwardt.LiveAi", ["version"] = "1" }, ["capabilities"] = new JsonObject { ["experimentalApi"] = true } }, cancellation);
             await Write(new JsonObject { ["method"] = "initialized" }.ToJsonString(), cancellation);
             initialized = true;
         }
@@ -376,7 +485,10 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
 
         if (thread is null)
         {
-            parameters["ephemeral"] = false;
+            parameters["ephemeral"] = start.IsEphemeral;
+
+            // Codex's paginated format keeps a history the library cannot read, and a fork of it needs its original.
+            parameters["historyMode"] = "legacy";
         }
         else
         {
@@ -386,6 +498,19 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
         JsonElement result = await Request(thread is null ? "thread/start" : "thread/resume", parameters, cancellation);
         thread = result.TryGetProperty("thread", out JsonElement found) && found.TryGetProperty("id", out JsonElement id) && id.GetString() is { Length: > 0 } text ? text : throw new PromptSessionException("Codex did not report the thread of the conversation.");
         opened = true;
+    }
+
+    // Takes the turn that was started, and tells whether it was asked to stop before it was known.
+    private bool Started(string? started)
+    {
+        lock (starting)
+        {
+            turn = started;
+            turnStarting = false;
+            bool interrupt = interruptWhenStarted && started is not null;
+            interruptWhenStarted = false;
+            return interrupt;
+        }
     }
 
     private JsonArray Input(PromptInput prompt)
@@ -423,6 +548,50 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
         return method.Length > 0 && values.ValueKind == JsonValueKind.Object;
     }
 
+    private void Answered(JsonElement message)
+    {
+        if (!message.TryGetProperty("id", out JsonElement id) || id.ValueKind != JsonValueKind.Number || !id.TryGetInt32(out int number))
+        {
+            return;
+        }
+
+        lock (steers)
+        {
+            if (steers.TryGetValue(number, out TaskCompletionSource<bool>? waiting))
+            {
+                waiting.TrySetResult(!message.TryGetProperty("error", out _));
+            }
+        }
+    }
+
+    private void Refuse()
+    {
+        lock (steers)
+        {
+            foreach (TaskCompletionSource<bool> waiting in steers.Values)
+            {
+                waiting.TrySetResult(false);
+            }
+        }
+    }
+
+    // The app server sends the latest counts again, such as with new limits, and they are only counted when the thread's total moved.
+    private bool Repeated(JsonElement values)
+    {
+        if (!values.TryGetProperty("tokenUsage", out JsonElement usage) || !usage.TryGetProperty("total", out JsonElement total))
+        {
+            return false;
+        }
+
+        string now = total.GetRawText();
+        bool same = now == counted;
+        counted = now;
+        return same;
+    }
+
+    private PromptEngineEvent? Used(PromptUsage used)
+        => used is { InputTokens: 0, CachedInputTokens: 0, OutputTokens: 0 } ? null : new PromptEngineEvent { Kind = PromptEngineEventKind.Event, Event = new PromptUsageEvent { Usage = used } };
+
     private async Task<JsonElement?> Next(CancellationToken cancellation = default)
     {
         while (true)
@@ -444,6 +613,8 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
 
                 return found;
             }
+
+            Answered(found);
         }
     }
 
@@ -451,6 +622,8 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
     {
         while (await process.StandardOutput.ReadLineAsync(cancellation) is { } line)
         {
+            start.Trace?.Received(line);
+
             try
             {
                 using JsonDocument document = JsonDocument.Parse(line);
@@ -494,6 +667,8 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
                     continue;
                 }
 
+                Answered(message);
+
                 if (message.TryGetProperty("id", out JsonElement found) && found.ValueKind == JsonValueKind.Number && found.TryGetInt32(out int number) && number == id)
                 {
                     if (message.TryGetProperty("error", out JsonElement error))
@@ -526,6 +701,7 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
 
         try
         {
+            start.Trace?.Sent(line);
             await process.StandardInput.WriteLineAsync(line.AsMemory(), cancellation);
             await process.StandardInput.FlushAsync(cancellation);
         }

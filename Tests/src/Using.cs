@@ -1,3 +1,4 @@
+global using System.Collections.Concurrent;
 global using Markwardt.LiveAi;
 global using Markwardt.LiveAi.Testing;
 global using Microsoft.Extensions.Logging;
@@ -14,4 +15,7 @@ global using System.Text.Json;
 global using System.Text.Json.Nodes;
 global using System.Text.Json.Serialization;
 global using System.Text.RegularExpressions;
+global using System.Threading.Channels;
 global using Xunit;
+global using System.Runtime.InteropServices;
+global using System.IO.Pipes;

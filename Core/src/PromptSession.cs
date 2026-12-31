@@ -69,7 +69,7 @@ public interface IPromptSession : IObservable<PromptEvent>, IDisposable, IAsyncD
     Task<string> Request(object input, PromptRequestOptions? options = null, CancellationToken cancellation = default);
 
     /// <summary>
-    /// Gives the AI input without waiting for an answer, at any time except while the session is responding to a direct request. What the AI does with it shows in the events of the session. The input reaches the AI immediately and is taken into the work it is doing, when its tool can take input in the middle of work (Claude Code, Codex and OpenCode all can); otherwise it waits and the AI gets it when the work ends. To get an answer back for a particular input use <see cref="Request" />, in one of the modes of <see cref="PromptRequestMode" />.
+    /// Gives the AI input without waiting for an answer, at any time except while the session is responding to a direct request. What the AI does with it shows in the events of the session. The input reaches the AI immediately and is taken into the work it is doing, when its tool can take input in the middle of work (Claude Code, Codex and OpenCode all can); otherwise it waits and the AI gets it when the work ends, which also happens when the work is interrupted or fails before the AI took it. To get an answer back for a particular input use <see cref="Request" />, in one of the modes of <see cref="PromptRequestMode" />.
     /// </summary>
     /// <param name="input">The input: a string, or an object to write as JSON.</param>
     /// <param name="options">The files and the note that go with the input, or <see langword="null" /> for none. A <see cref="PromptRequestOptions" /> is accepted, but only the attachments and the note of it are used.</param>
@@ -81,10 +81,10 @@ public interface IPromptSession : IObservable<PromptEvent>, IDisposable, IAsyncD
     Task Send(object input, PromptSendOptions? options = null, CancellationToken cancellation = default);
 
     /// <summary>
-    /// Stops the prompt that is running without cancelling it: the AI stops where it is, the prompt ends normally with what was written until then and a <see cref="PromptInterruptedEvent" />, and the conversation goes on with the next prompt, so the AI can be corrected. The kept process is asked to stop and stays alive, and the next prompt goes on in the same conversation. To change course without stopping the AI, give it more input with <see cref="Send" />.
+    /// Stops the prompt that is running without cancelling it: the AI stops where it is, the prompt ends normally with what was written until then and a <see cref="PromptInterruptedEvent" />, and the conversation goes on with the next prompt, so the AI can be corrected. The kept process is asked to stop and stays alive, and the next prompt goes on in the same conversation. Running tool calls and background tasks are stopped, which the next prompt tells the AI, and input the AI had not taken yet runs as the next work. A compaction that is running (<see cref="Compact" />) is stopped the same way. When the tool has not stopped within 10 seconds, or cannot be asked yet because the conversation is still being opened, its process is ended, and the next prompt continues the conversation in a new one; what the AI had written of the turn may then be missing from the stored conversation. To change course without stopping the AI, give it more input with <see cref="Send" />.
     /// </summary>
     /// <param name="cancellation">Cancels the request to stop.</param>
-    /// <returns><see langword="true" /> if a prompt was running, and <see langword="false" /> if the session was idle.</returns>
+    /// <returns><see langword="true" /> if a prompt or a compaction was running, and <see langword="false" /> if the session was idle.</returns>
     /// <exception cref="ObjectDisposedException">The session was disposed.</exception>
     Task<bool> Interrupt(CancellationToken cancellation = default);
 
@@ -142,7 +142,18 @@ public interface IPromptSession : IObservable<PromptEvent>, IDisposable, IAsyncD
     Task Move(string? workspacePath, CancellationToken cancellation = default);
 
     /// <summary>
-    /// Makes the tool shorten the conversation to a summary, which frees room in the context window of a long one. It waits for the prompt that is running, and the process the session keeps is used. The compacted conversation is the one the session continues with.
+    /// Moves the session to another provider, keeping its identifier, workspace, tools and settings, such as when a usage limit is reached. The new provider starts a conversation of its own, and its first prompt carries the history within a budget, marked as history; the whole of it is in the session storage as <c>history.md</c>. Returning to a provider the session ran on resumes that conversation and hands over only what happened since. A model or effort level asked for by name becomes the general choice. Thinking, the prompt cache and earlier attachments are not carried over. A setup of the current provider only changes the key or address, and keeps the conversation. The workspace of the setup is ignored.
+    /// </summary>
+    /// <param name="setup">The provider to run on from now.</param>
+    /// <param name="cancellation">Cancels the move.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="setup" /> is <see langword="null" />.</exception>
+    /// <exception cref="ArgumentException">The setup cannot be run.</exception>
+    /// <exception cref="PromptSessionStateException">The session is not waiting, or a background task of it runs.</exception>
+    /// <exception cref="ObjectDisposedException">The session was disposed.</exception>
+    Task Switch(PromptSetup setup, CancellationToken cancellation = default);
+
+    /// <summary>
+    /// Makes the tool shorten the conversation to a summary, which frees room in the context window of a long one. It waits for the prompt that is running, and the process the session keeps is used. The compacted conversation is the one the session continues with. <see cref="Interrupt" /> stops it: the call then returns normally and a <see cref="PromptInterruptedEvent" /> is reported.
     /// </summary>
     /// <param name="cancellation">Cancels the compaction.</param>
     /// <returns>A task that completes once the conversation is compacted.</returns>
@@ -185,7 +196,7 @@ public static class PromptSessionExtensions
         /// <param name="options">How to run it, or <see langword="null" /> for the session's defaults.</param>
         /// <param name="cancellation">Ends the work in progress.</param>
         /// <returns>The answer.</returns>
-        /// <exception cref="PromptSessionOutputException">The AI wrote no answer, or one that is not a <typeparamref name="TOutput" />.</exception>
+        /// <exception cref="PromptSessionOutputException">The AI wrote no answer, or one that still did not follow the schema of the type after two corrections, or is not a <typeparamref name="TOutput" />.</exception>
         /// <exception cref="PromptSessionException">The tool could not be started or the AI failed.</exception>
         [RequiresUnreferencedCode("The type is read and written by reflection, which trimming can remove members of. Keep the members of the type, or use the plain overload with your own schema.")]
         [RequiresDynamicCode("The type is turned into a JSON schema and read by runtime code generation, which native AOT does not support.")]

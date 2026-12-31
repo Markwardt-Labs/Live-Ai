@@ -118,8 +118,16 @@ public sealed class FakePrompter : IPrompter
     /// <param name="error">The reason.</param>
     /// <returns>This prompter, for chaining.</returns>
     public FakePrompter FailTests(string error)
+        => FailTests(new PromptFailure { Kind = PromptFailureKind.Unknown, Message = error });
+
+    /// <summary>
+    /// Makes <see cref="Test" /> report that the tool is not available, with what an application acts on.
+    /// </summary>
+    /// <param name="failure">Why it is not.</param>
+    /// <returns>This prompter, for chaining.</returns>
+    public FakePrompter FailTests(PromptFailure failure)
     {
-        TestResult = new PromptTestResult { IsAvailable = false, Error = error };
+        TestResult = new PromptTestResult { IsAvailable = false, Failure = failure };
         return this;
     }
 
@@ -133,6 +141,7 @@ public sealed class FakePrompter : IPrompter
             ClaudeSetup claude => (PromptProvider.Claude, claude.ApiKey ?? Environment.ClaudeApiKey),
             CodexSetup codex => (PromptProvider.Codex, codex.ApiKey ?? Environment.CodexApiKey),
             LocalSetup => (PromptProvider.Local, (string?)null),
+            CopilotSetup copilot => (PromptProvider.Copilot, copilot.ApiKey ?? Environment.CopilotApiKey),
             _ => throw new ArgumentException($"{setup.GetType().Name} is not a kind of session setup the library knows.", nameof(setup))
         };
 

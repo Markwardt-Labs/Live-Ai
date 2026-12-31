@@ -5,7 +5,9 @@ namespace Markwardt.LiveAi;
 /// </summary>
 /// <param name="command">The command that starts Claude Code.</param>
 /// <param name="configFolder">The folder Claude Code keeps its state in, or <see langword="null" /> for its default.</param>
-internal sealed class ClaudeUsage(string command, string? configFolder)
+/// <param name="variables">The variables of the application that the tool is not given.</param>
+/// <param name="baseUrl">The address the API is at, or <see langword="null" /> for the usual one.</param>
+internal sealed class ClaudeUsage(string command, string? configFolder, IToolVariables variables, Uri? baseUrl = null)
 {
     private readonly ITurnRunner runner = new TurnRunner();
 
@@ -158,6 +160,12 @@ internal sealed class ClaudeUsage(string command, string? configFolder)
     private ProcessStartInfo ClaudeStart(IReadOnlyList<string> arguments)
     {
         ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
+        variables.Remove(start);
+
+        if (baseUrl is not null)
+        {
+            start.Environment["ANTHROPIC_BASE_URL"] = baseUrl.AbsoluteUri.TrimEnd('/');
+        }
 
         foreach (string argument in (IEnumerable<string>)[.. arguments, "--strict-mcp-config", "--no-session-persistence"])
         {

@@ -25,9 +25,17 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
     private bool isImageGenerationAllowed;
 
+    private bool isTaskFollowUpAllowed;
+
     private PromptStorageSettings storage;
 
+    private PromptDelegation delegation;
+
+    private IReadOnlyList<PromptHelper> helpers;
+
     private PromptAsker? asker;
+
+    private IPromptSearch? search;
 
     private string? instructions;
 
@@ -47,8 +55,11 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         isSystemAccessAllowed = record.IsSystemAccessAllowed;
         isWebAllowed = record.IsWebAllowed;
         isImageGenerationAllowed = record.IsImageGenerationAllowed;
+        isTaskFollowUpAllowed = record.IsTaskFollowUpAllowed;
         instructions = record.Instructions;
         storage = record.Storage;
+        delegation = record.Delegation;
+        helpers = record.Helpers;
         Tools = new GuardedList<PromptTool>(gate, CheckTool, Begin, Notify);
         McpServers = new GuardedDictionary<PromptMcpServer>(gate, CheckServer, Begin, Notify, record.McpServers);
     }
@@ -151,6 +162,20 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     }
 
     /// <inheritdoc />
+    public bool IsTaskFollowUpAllowed
+    {
+        get
+        {
+            lock (gate)
+            {
+                return isTaskFollowUpAllowed;
+            }
+        }
+
+        set => Set(() => isTaskFollowUpAllowed = value);
+    }
+
+    /// <inheritdoc />
     public PromptStorageSettings Storage
     {
         get
@@ -184,6 +209,20 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     }
 
     /// <inheritdoc />
+    public IPromptSearch? Search
+    {
+        get
+        {
+            lock (gate)
+            {
+                return search;
+            }
+        }
+
+        set => Set(() => search = value);
+    }
+
+    /// <inheritdoc />
     public string? Instructions
     {
         get
@@ -195,6 +234,49 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         }
 
         set => Set(() => instructions = string.IsNullOrWhiteSpace(value) ? null : value);
+    }
+
+    /// <inheritdoc />
+    public PromptDelegation Delegation
+    {
+        get
+        {
+            lock (gate)
+            {
+                return delegation;
+            }
+        }
+
+        set
+        {
+            if (!Enum.IsDefined(value))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "The delegation is not a defined value.");
+            }
+
+            Set(() => delegation = value);
+        }
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<PromptHelper> Helpers
+    {
+        get
+        {
+            lock (gate)
+            {
+                return helpers;
+            }
+        }
+
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            PromptHelper[] given = [.. value];
+            CheckHelpers(given);
+            PromptHelperList copy = new(given);
+            Set(() => helpers = copy);
+        }
     }
 
     /// <summary>
@@ -227,9 +309,13 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
                 IsSystemAccessAllowed = isSystemAccessAllowed,
                 IsWebAllowed = isWebAllowed,
                 IsImageGenerationAllowed = isImageGenerationAllowed,
+                IsTaskFollowUpAllowed = isTaskFollowUpAllowed,
                 Asker = asker,
+                Search = search,
                 Instructions = instructions,
                 Storage = storage,
+                Delegation = delegation,
+                Helpers = helpers,
                 McpServers = McpServers.Copy(),
                 Tools = Tools.Copy()
             };
@@ -274,6 +360,19 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         if (!toolName.IsMatch(tool.Name) || reservedToolNames.Contains(tool.Name, StringComparer.OrdinalIgnoreCase) || others.Any(other => string.Equals(other.Name, tool.Name, StringComparison.OrdinalIgnoreCase)))
         {
             throw new ArgumentException("Tool names must be 1 to 64 letters, digits, underscores and hyphens, unique, and not the name of a library tool.", nameof(tool));
+        }
+    }
+
+    private void CheckHelpers(IReadOnlyList<PromptHelper> given)
+    {
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (PromptHelper helper in given)
+        {
+            if (helper is null || helper.Name is null || !toolName.IsMatch(helper.Name) || !names.Add(helper.Name) || string.IsNullOrWhiteSpace(helper.Description) || helper.Setup is null || helper.Model is null || helper.Effort is null)
+            {
+                throw new ArgumentException("A helper needs a unique name of 1 to 64 letters, digits, underscores and hyphens, a description, a setup, a model and an effort.", nameof(given));
+            }
         }
     }
 

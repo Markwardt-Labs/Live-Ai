@@ -6,7 +6,7 @@ namespace Markwardt.LiveAi;
 public sealed record PromptRequestOptions : PromptSendOptions
 {
     /// <summary>
-    /// Gets the JSON Schema the AI must answer under, whose root must be an object, or <see langword="null" /> for an answer in plain text. The last message is then the answer, as JSON text. The typed extension methods of <see cref="IPromptSession" /> set it from a type.
+    /// Gets the JSON Schema the AI must answer under, whose root must be an object, or <see langword="null" /> for an answer in plain text. The last message is then the answer, as JSON text, checked against the schema: a wrong one is sent back to the AI to be corrected, at most twice, before a <see cref="PromptSessionOutputException" /> is thrown. The typed extension methods of <see cref="IPromptSession" /> set it from a type.
     /// </summary>
     public JsonElement? Schema { get; init; }
 

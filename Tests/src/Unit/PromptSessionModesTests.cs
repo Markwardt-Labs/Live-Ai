@@ -32,8 +32,8 @@ public sealed class PromptSessionModesTests
         toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(() => Server().Object);
     }
 
-    private PromptSession Session(string? aiSessionId = null, ILogger? logger = null)
-        => new(new PromptSessionRecordBuilder { AiSessionId = aiSessionId }.Build(engine.Object), null, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, logger);
+    private PromptSession Session(string? aiSessionId = null, ILogger? logger = null, TimeProvider? time = null)
+        => new(new PromptSessionRecordBuilder { AiSessionId = aiSessionId }.Build(engine.Object), null, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, logger, time);
 
     private Mock<IPromptToolServer> Server()
     {
@@ -67,10 +67,16 @@ public sealed class PromptSessionModesTests
         process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns(work);
     }
 
-    private async IAsyncEnumerable<PromptEngineEvent> Working(Task release, Action started)
+    private async IAsyncEnumerable<PromptEngineEvent> Working(Task release, Action started, IReadOnlyList<string>? read = null)
     {
         started();
         await release;
+
+        foreach (string id in read ?? [])
+        {
+            yield return Event(PromptEngineEventKind.Read, id);
+        }
+
         yield return Event(PromptEngineEventKind.Reply, "done");
         yield return Event(PromptEngineEventKind.Finished);
     }
@@ -152,8 +158,9 @@ public sealed class PromptSessionModesTests
         PromptSession session = Session();
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int started = 0;
-        Conversing(() => Working(release.Task, () => Interlocked.Increment(ref started)));
-        process.Setup(mock => mock.Steer(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        List<string> read = [];
+        Conversing(() => Working(release.Task, () => Interlocked.Increment(ref started), read));
+        process.Setup(mock => mock.Steer(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Callback<PromptInput, CancellationToken>((input, _) => read.Add(input.Id!)).ReturnsAsync(true);
         await session.Send("one");
         await Eventually(() => Volatile.Read(ref started) == 1);
 
@@ -183,6 +190,166 @@ public sealed class PromptSessionModesTests
 
         process.Verify(mock => mock.Run(It.Is<PromptInput>(input => input.Text == "one"), It.IsAny<CancellationToken>()), Times.Once);
         process.Verify(mock => mock.Run(It.Is<PromptInput>(input => input.Text == "two"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Send_WhenTheProcessTookInputThatItNeverRecorded_GivesItAgainAsTheNextWork(bool fails)
+    {
+        PromptSession session = Session();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
+        List<PromptInput> runs = [];
+
+        async IAsyncEnumerable<PromptEngineEvent> Ending()
+        {
+            Interlocked.Increment(ref started);
+            await release.Task;
+            yield return Event(fails && started == 1 ? PromptEngineEventKind.Failed : PromptEngineEventKind.Finished, "boom");
+        }
+
+        Conversing(Ending);
+        process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Callback<PromptInput, CancellationToken>((input, _) => runs.Add(input)).Returns(Ending);
+        process.Setup(mock => mock.Steer(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        await session.Send("one");
+        await Eventually(() => Volatile.Read(ref started) == 1);
+        await session.Send("two", new PromptSendOptions { Notes = ["keep"] });
+
+        release.SetResult();
+        await Eventually(() => session.State == PromptSessionState.Waiting && Volatile.Read(ref started) == 2);
+
+        Assert.Equal(["one", "two"], runs.Select(input => input.Text));
+        Assert.Equal(["keep"], runs[1].Notes);
+    }
+
+    [Fact]
+    public async Task Interrupt_CancelsTheToolCallsAfterTellingTheProcessAndTheEndOfTheWorkWaitsForThem()
+    {
+        List<string> order = [];
+        Mock<IPromptToolServer> server = Server();
+        server.Setup(mock => mock.Interrupt()).Callback(() => order.Add("calls"));
+        server.Setup(mock => mock.Finish()).Callback(() => order.Add("finish")).Returns(Task.CompletedTask);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(server.Object);
+        PromptSession session = Session();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
+        Conversing(() => Working(release.Task, () => Interlocked.Increment(ref started)));
+        process.Setup(mock => mock.Interrupt(It.IsAny<CancellationToken>())).Callback(() => order.Add("process")).ReturnsAsync(true);
+        await session.Send("one");
+        await Eventually(() => Volatile.Read(ref started) == 1);
+
+        Assert.True(await session.Interrupt());
+        release.SetResult();
+        await Eventually(() => session.State == PromptSessionState.Waiting);
+
+        Assert.Equal(["process", "calls", "finish"], order);
+    }
+
+    private async IAsyncEnumerable<PromptEngineEvent> Hanging(Task stopped, Action started, [EnumeratorCancellation] CancellationToken cancellation)
+    {
+        started();
+        await stopped.WaitAsync(cancellation);
+        yield return Event(PromptEngineEventKind.Failed, "the process ended");
+    }
+
+    private (TaskCompletionSource Stopped, Func<bool> IsStarted, Func<bool> IsCancelled) Stubborn(bool endsWhenStopped, bool isAsked = true)
+    {
+        TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool started = false;
+        CancellationToken token = default;
+        Conversing(() => Replying("unused"));
+        process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns((PromptInput _, CancellationToken cancellation) => Hanging(stopped.Task, () => (started, token) = (true, cancellation), cancellation));
+        process.Setup(mock => mock.Compact(It.IsAny<CancellationToken>())).Returns((CancellationToken cancellation) => Hanging(stopped.Task, () => (started, token) = (true, cancellation), cancellation));
+        process.Setup(mock => mock.Interrupt(It.IsAny<CancellationToken>())).ReturnsAsync(isAsked);
+
+        if (endsWhenStopped)
+        {
+            process.Setup(mock => mock.Stop()).Callback(() => stopped.TrySetResult());
+        }
+
+        return (stopped, () => Volatile.Read(ref started), () => token.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Interrupt_WhenTheToolDoesNotStop_EndsItsProcessAfterTheDeadline(bool compacting)
+    {
+        ManualTime time = new();
+        (_, Func<bool> isStarted, Func<bool> isCancelled) = Stubborn(true);
+        PromptSession session = Session(time: time);
+        Recorder<PromptEvent> recorder = new();
+        session.Subscribe(recorder);
+        Task work = compacting ? session.Compact() : session.Request("one");
+        await Eventually(isStarted);
+
+        Assert.True(await session.Interrupt());
+        time.Advance(TimeSpan.FromSeconds(9.9));
+        process.Verify(mock => mock.Stop(), Times.Never);
+        time.Advance(TimeSpan.FromSeconds(0.1));
+
+        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        await recorder.Until(values => values.Any(output => output is PromptInterruptedEvent));
+        Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
+        Assert.False(isCancelled());
+        process.Verify(mock => mock.Stop(), Times.AtLeastOnce);
+        process.Verify(mock => mock.DisposeAsync(), Times.Once);
+        Assert.Equal(PromptSessionState.Waiting, session.State);
+    }
+
+    [Fact]
+    public async Task Interrupt_WhenEndingTheProcessDoesNotEndTheWork_CancelsIt()
+    {
+        ManualTime time = new();
+        (_, Func<bool> isStarted, Func<bool> isCancelled) = Stubborn(false);
+        PromptSession session = Session(time: time);
+        Task<string> work = session.Request("one");
+        await Eventually(isStarted);
+
+        Assert.True(await session.Interrupt());
+        int timers = time.CreatedTimers;
+        time.Advance(TimeSpan.FromSeconds(10));
+        await Eventually(() => time.CreatedTimers > timers);
+        Assert.False(isCancelled());
+        time.Advance(TimeSpan.FromSeconds(2));
+
+        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(isCancelled());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Interrupt_WhenTheToolCannotBeAskedYet_CancelsTheWorkAtOnce(bool compacting)
+    {
+        (_, Func<bool> isStarted, Func<bool> isCancelled) = Stubborn(false, false);
+        PromptSession session = Session(time: new ManualTime());
+        Task work = compacting ? session.Compact() : session.Request("one");
+        await Eventually(isStarted);
+
+        Assert.True(await session.Interrupt());
+
+        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(isCancelled());
+    }
+
+    [Fact]
+    public async Task Interrupt_WhenTheToolStopsInTime_KeepsItsProcess()
+    {
+        ManualTime time = new();
+        (TaskCompletionSource stopped, Func<bool> isStarted, _) = Stubborn(true);
+        process.Setup(mock => mock.Interrupt(It.IsAny<CancellationToken>())).Callback(() => stopped.TrySetResult()).ReturnsAsync(true);
+        PromptSession session = Session(time: time);
+        Task<string> work = session.Request("one");
+        await Eventually(isStarted);
+
+        Assert.True(await session.Interrupt());
+        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        time.Advance(TimeSpan.FromSeconds(30));
+
+        process.Verify(mock => mock.Stop(), Times.Never);
+        process.Verify(mock => mock.DisposeAsync(), Times.Never);
     }
 
     [Fact]

@@ -29,12 +29,17 @@ public sealed class FakeCodex(TempFolder temp)
             echo $$ >> "$PWD/pids.txt"
             printf '%s\n' "$@" > "$PWD/codex-args.txt"
             if [ -n "$CODEX_API_KEY" ]; then printf '%s' "$CODEX_API_KEY" > "$PWD/codex-key.txt"; fi
+            recorded() {
+              client=$(printf '%s' "$line" | sed -n 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/p')
+              echo "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"$tid\",\"turnId\":\"$1\",\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"clientId\":\"$client\",\"content\":[]}}}"
+            }
             while IFS= read -r line; do
               printf '%s\n' "$line" >> "$PWD/codex-requests.txt"
               id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
               tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
               case "$line" in
               *'"method":"initialize"'*) echo "{\"id\":$id,\"result\":{}}";;
+              *'"method":"account/rateLimits/read"'*) echo "{\"id\":2,\"result\":{}}";;
               *'"method":"thread/start"'*)
                 : > "$CODEX_HOME/sessions/2026/01/01/rollout-2026-01-01T00-00-00-codex-thread.jsonl"
                 echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"codex-thread\"}}}";;
@@ -51,9 +56,11 @@ public sealed class FakeCodex(TempFolder temp)
                 echo "{\"id\":$id,\"result\":{}}"
                 echo "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$tid\",\"turnId\":\"compaction\",\"tokenUsage\":{\"total\":{\"totalTokens\":50},\"last\":{\"totalTokens\":40,\"inputTokens\":30,\"cachedInputTokens\":0,\"outputTokens\":10},\"modelContextWindow\":1000}}}"
                 echo "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$tid\",\"turn\":{\"id\":\"compaction\",\"status\":\"completed\"}}}";;
+              *'"method":"turn/steer"'*'refuse-me'*) echo "{\"id\":$id,\"error\":{\"message\":\"no active turn to steer\"}}"; : > "$PWD/refused";;
               *'"method":"turn/steer"'*)
                 turn="turn-$(cat "$PWD/turn-count")"
                 echo "{\"id\":$id,\"result\":{\"turnId\":\"$turn\"}}"
+                if [ ! -f "$PWD/drop-steers" ]; then recorded "$turn"; fi
                 @STEER@;;
               *'"method":"turn/interrupt"'*) : > "$PWD/interrupted"; echo "{\"id\":$id,\"result\":{}}";;
               *'"method":"turn/start"'*)
@@ -63,6 +70,7 @@ public sealed class FakeCodex(TempFolder temp)
                 if [ -f "$PWD/slow-start" ]; then sleep 0.6; fi
                 echo "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"$turn\"}}}"
                 : > "$PWD/turn-started"
+                recorded "$turn"
                 @BEFORE@
                 @TURN@;;
               esac
@@ -76,11 +84,11 @@ public sealed class FakeCodex(TempFolder temp)
         [
             JsonSerializer.Serialize(new { method = "item/agentMessage/delta", @params = new { threadId = "@TID@", turnId = "@TURN@", itemId = "m", delta = reply } }),
             JsonSerializer.Serialize(new { method = "item/completed", @params = new { threadId = "@TID@", turnId = "@TURN@", item = new { type = "agentMessage", id = "m", text = reply } } }),
-            """{"method":"thread/tokenUsage/updated","params":{"threadId":"@TID@","turnId":"@TURN@","tokenUsage":{"total":{"totalTokens":30},"last":{"totalTokens":15,"inputTokens":10,"cachedInputTokens":4,"outputTokens":5},"modelContextWindow":1000}}}""",
+            """{"method":"thread/tokenUsage/updated","params":{"threadId":"@TID@","turnId":"@TURN@","tokenUsage":{"total":{"totalTokens":@TOTAL@},"last":{"totalTokens":15,"inputTokens":10,"cachedInputTokens":4,"outputTokens":5},"modelContextWindow":1000}}}""",
             """{"method":"turn/completed","params":{"threadId":"@TID@","turn":{"id":"@TURN@","status":"completed"}}}"""
         ];
 
-        return string.Join('\n', lines.Select(line => $"printf '%s\\n' '{line.Replace("'", "'\\''")}' | sed \"s/@TID@/$tid/g; s/@TURN@/$turn/g\""));
+        return string.Join('\n', lines.Select(line => $"printf '%s\\n' '{line.Replace("'", "'\\''")}' | sed \"s/@TID@/$tid/g; s/@TURN@/$turn/g; s/@TOTAL@/$count/g\""));
     }
 
     /// <summary>

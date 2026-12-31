@@ -174,6 +174,8 @@ public sealed class FakePrompterTests
 
         Assert.Equal(("not signed in", false), (failed.Error, failed.IsAvailable));
         Assert.Equal([options, options], prompter.Tests);
+        PromptFailure missing = new() { Kind = PromptFailureKind.ToolMissing, Message = "not installed" };
+        Assert.Same(missing, (await prompter.FailTests(missing).Test(options)).Failure);
     }
 
     [Fact]

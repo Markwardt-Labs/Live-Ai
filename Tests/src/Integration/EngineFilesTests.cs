@@ -64,6 +64,51 @@ public sealed class EngineFilesTests : IDisposable
     }
 
     [Fact]
+    public async Task Codex_ReadsASearchOfItsOwnAsTheSearchOfEveryProvider()
+    {
+        Write("sessions/2026/01/02/rollout-2026-01-02T03-04-05-abc.jsonl",
+            """{"type":"event_msg","payload":{"type":"web_search_end","call_id":"ws_1","query":"dotnet release","action":{"type":"search","query":"dotnet release"}}}""",
+            """{"type":"response_item","payload":{"type":"web_search_call","id":"ws_1","status":"completed"}}""");
+
+        List<PromptHistoryEntry> entries = await new CodexEngine("codex", temp.Path).ReadHistory("abc").ToListAsync();
+
+        Assert.Equal<PromptEvent>(
+        [
+            new PromptToolResultEvent { Id = "ws_1", Output = "dotnet release", IsError = false },
+            new PromptToolCallEvent { Id = "ws_1", Server = "liveai", Name = "search_web", Input = """{"query":"dotnet release"}""" }
+        ], entries.Select(entry => entry.Event));
+    }
+
+    [Fact]
+    public async Task Claude_ReadsANoteToTheUserAsAMessageAndLeavesOtherThinkingOut()
+    {
+        string Line(string id, string block)
+            => $$$"""{"type":"assistant","message":{"id":"{{{id}}}","role":"assistant","content":[{{{block}}}]}}""";
+        string Thinking(string text)
+            => $$$"""{"type":"thinking","thinking":"{{{text}}}","signature":"s"}""";
+        string call = """{"type":"tool_use","id":"t","name":"mcp__liveai__read_file","input":{}}""";
+        Write("projects/-p/abc.jsonl",
+            Line("m1", Thinking("reasoning")),
+            """{"type":"attachment","attachment":{"type":"other"}}""",
+            Line("m1", Thinking("I will look.")),
+            Line("m1", call),
+            Line("m2", Thinking("alone")),
+            Line("m2", call),
+            Line("m3", Thinking("first")),
+            Line("m3", Thinking("before text")),
+            Line("m3", """{"type":"text","text":"done"}"""),
+            Line("m4", Thinking("another message")),
+            Line("m5", Thinking("no thinking before me")),
+            Line("m5", call));
+
+        List<PromptHistoryEntry> entries = await new ClaudeEngine("claude", temp.Path).ReadHistory("abc").ToListAsync();
+
+        Assert.Equal(["I will look.", "done"], entries.AsEnumerable().Reverse().Select(entry => entry.Event).OfType<PromptMessageEvent>().Select(message => message.Text));
+        Assert.Equal([typeof(PromptMessageEvent), typeof(PromptToolCallEvent), typeof(PromptToolCallEvent), typeof(PromptMessageEvent), typeof(PromptToolCallEvent)], entries.AsEnumerable().Reverse().Select(entry => entry.Event.GetType()));
+        Assert.Equal(entries.Count, entries.Select(entry => entry.Point).Distinct().Count());
+    }
+
+    [Fact]
     public async Task Claude_History_IsReadNewestFirstWithThePositionOfEachRecord()
     {
         string first = """{"type":"user","message":{"role":"user","content":"one"}}""";

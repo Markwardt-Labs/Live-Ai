@@ -9,6 +9,8 @@ internal static class PromptModelCatalog
 
     private static readonly Regex codexId = new(@"^gpt-(?<version>\d+(?:\.\d+)*)-(?<family>[a-z]+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    private static readonly Regex copilotVersion = new(@"-(?<number>\d+(?:\.\d+)*)(?=-|$)", RegexOptions.CultureInvariant);
+
     extension(IReadOnlyList<PromptModel> models)
     {
         /// <summary>
@@ -23,6 +25,7 @@ internal static class PromptModelCatalog
             {
                 PromptProvider.Claude => Claude(usable),
                 PromptProvider.Codex => Codex(usable),
+                PromptProvider.Copilot => Copilot(usable),
                 _ => usable.Select(Single)
             };
 
@@ -157,6 +160,25 @@ internal static class PromptModelCatalog
         {
             IReadOnlyList<PromptModelVersion> versions = Newest([.. family.Select(entry => Version(entry.Model, entry.Match.Groups["version"].Value))]);
             yield return new PromptModelChoice { Id = family.Key, Name = PromptDescriptors.Capitalized(family.Key), Latest = versions[0], Versions = versions };
+        }
+
+        foreach ((PromptModel model, _) in matched.Where(entry => !entry.Match.Success))
+        {
+            yield return Single(model);
+        }
+    }
+
+    // A kind of model is what its name says without the version: claude-sonnet-5.5 and claude-sonnet-5.6 are versions of claude-sonnet.
+    private static IEnumerable<PromptModelChoice> Copilot(IReadOnlyList<PromptModel> models)
+    {
+        (PromptModel Model, Match Match)[] matched = [.. models.Select(model => (Model: model, Match: copilotVersion.Match(model.Id)))];
+
+        foreach (IGrouping<string, (PromptModel Model, Match Match)> family in matched.Where(entry => entry.Match.Success).GroupBy(entry => entry.Model.Id.Remove(entry.Match.Index, entry.Match.Length).ToLowerInvariant()))
+        {
+            IReadOnlyList<PromptModelVersion> versions = Newest([.. family.Select(entry => Version(entry.Model, entry.Match.Groups["number"].Value))]);
+            (PromptModel newest, Match match) = family.First(entry => entry.Model.Id == versions[0].ModelId);
+            string name = newest.Name is { } given ? given.Replace($" {match.Groups["number"].Value}", string.Empty, StringComparison.Ordinal).Replace($"-{match.Groups["number"].Value}", string.Empty, StringComparison.Ordinal) : family.Key;
+            yield return new PromptModelChoice { Id = family.Key, Name = name, Latest = versions[0], Versions = versions };
         }
 
         foreach ((PromptModel model, _) in matched.Where(entry => !entry.Match.Success))

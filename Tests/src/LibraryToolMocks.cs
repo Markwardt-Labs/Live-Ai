@@ -23,10 +23,10 @@ internal static class LibraryToolMocks
             tools.SetupGet(mock => mock.DelegateName).Returns("delegate");
             tools.SetupGet(mock => mock.TaskNames).Returns(["task_wait", "task_output", "task_stop"]);
             tools.Setup(mock => mock.CreateDownload(It.IsAny<IStore>(), It.IsAny<Func<long>>())).Returns(() => Named("download_url"));
-            tools.Setup(mock => mock.CreateSearch()).Returns(() => Named("search_web"));
+            tools.Setup(mock => mock.CreateSearch(It.IsAny<IPromptSearch?>())).Returns(() => Named("search_web"));
             tools.Setup(mock => mock.CreateTime()).Returns(() => Named("current_time"));
             tools.Setup(mock => mock.CreateToolSearch(It.IsAny<Func<IReadOnlyList<PromptTool>>>())).Returns(() => Named("tool_search"));
-            tools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>())).Returns(() => Named("delegate"));
+            tools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>())).Returns(() => Named("delegate"));
         }
     }
 

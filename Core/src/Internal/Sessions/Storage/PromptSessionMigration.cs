@@ -33,6 +33,7 @@ internal sealed class PromptSessionMigration : IPromptSessionMigration
         steps.Add(UpgradeToThree);
         steps.Add(UpgradeToFour);
         steps.Add(UpgradeToFive);
+        steps.Add(UpgradeToSix);
     }
 
     /// <inheritdoc />
@@ -76,6 +77,10 @@ internal sealed class PromptSessionMigration : IPromptSessionMigration
 
     private string? Text(JsonNode? node)
         => node is JsonValue value && value.TryGetValue(out string? text) ? text : null;
+
+    // Six adds the chain of conversations of a session that was moved; a session stored before has one conversation, which the missing fields say.
+    private bool UpgradeToSix(JsonObject link)
+        => true;
 
     private bool UpgradeToFive(JsonObject link)
     {

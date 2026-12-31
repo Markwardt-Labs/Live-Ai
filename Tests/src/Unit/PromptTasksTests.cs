@@ -42,6 +42,74 @@ public sealed class PromptTasksTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Ended_TellsOfEachTaskOnceBeforeAWaitForItReturns()
+    {
+        List<PromptTaskEvent> ended = [];
+        List<string> started = [];
+        tasks.Started += (id, description) => started.Add($"{id} {description}");
+        tasks.Ended += ended.Add;
+        tasks.StartHelper("answer", _ => Task.FromResult("done"));
+        tasks.StartHelper("break", _ => Task.FromException<string>(new InvalidOperationException("broke")));
+
+        await tasks.Wait(["task-1"], 3600, CancellationToken.None);
+        await tasks.Wait(["task-2"], 3600, CancellationToken.None);
+
+        Assert.Equal(["task-1 answer", "task-2 break"], started);
+        Assert.Equal(
+            [new PromptTaskEvent { Id = "task-1", Description = "answer", IsHelper = true, Outcome = PromptTaskOutcome.Finished }, new PromptTaskEvent { Id = "task-2", Description = "break", IsHelper = true, Outcome = PromptTaskOutcome.Failed }],
+            ended.OrderBy(task => task.Id, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task TakeUnreported_GivesWhatEndedByItselfAndWasNotReported()
+    {
+        TaskCompletionSource<PromptTaskEvent> first = new();
+        tasks.Ended += task => first.TrySetResult(task);
+        tasks.StartHelper("answer", _ => Task.FromResult("done"));
+        await first.Task;
+        Forever();
+
+        Assert.Equal("task-1 (answer) finished after 1 s.\ndone", Assert.Single(tasks.TakeUnreported()));
+        Assert.Empty(tasks.TakeUnreported());
+        Assert.DoesNotContain("done", await tasks.Wait(["task-1"], 0, CancellationToken.None), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StopAll_NamesWhatRanAndSuchTasksAreNotTakenAsUnreported()
+    {
+        TaskCompletionSource<PromptTaskEvent> ended = new();
+        tasks.Ended += task => ended.TrySetResult(task);
+        Forever();
+
+        Assert.Equal([("task-1", "endless")], tasks.StopAll());
+        Assert.Equal(PromptTaskOutcome.Stopped, (await ended.Task).Outcome);
+        Assert.Empty(tasks.TakeUnreported());
+        Assert.Empty(tasks.StopAll());
+    }
+
+    [Fact]
+    public async Task Mute_LeavesWhatHasEndedToTheTaskTools()
+    {
+        TaskCompletionSource<PromptTaskEvent> ended = new();
+        tasks.Ended += task => ended.TrySetResult(task);
+        tasks.StartHelper("answer", _ => Task.FromResult("done"));
+        await ended.Task;
+
+        tasks.Mute();
+
+        Assert.Empty(tasks.TakeUnreported());
+        Assert.Contains("done", await tasks.Wait(null, 0, CancellationToken.None), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task IdentifiersGoOnFromThoseGivenOutBefore()
+    {
+        await using PromptTasks later = new(time, issued: 4);
+
+        Assert.StartsWith("Started task-5 ", later.StartHelper("answer", _ => Task.FromResult("done")), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Wait_EndsWhenItsTimeIsUpOnTheClockOfTheTasksAndNotBefore()
     {
         Forever();

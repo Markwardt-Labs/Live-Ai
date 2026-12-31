@@ -5,7 +5,10 @@ namespace Markwardt.LiveAi;
 /// </summary>
 /// <param name="command">The command that starts Codex.</param>
 /// <param name="configFolder">The folder Codex keeps its state in, or <see langword="null" /> for its default.</param>
-internal sealed class CodexLimits(string command, string? configFolder)
+/// <param name="kept">Keeps the limits read, which later updates are merged into.</param>
+/// <param name="variables">The variables of the application that Codex is not given.</param>
+/// <param name="settings">The arguments that follow the command.</param>
+internal sealed class CodexLimits(string command, string? configFolder, ICodexWindows kept, IToolVariables variables, IReadOnlyList<string> settings)
 {
     private readonly ITurnRunner runner = new TurnRunner();
 
@@ -51,7 +54,13 @@ internal sealed class CodexLimits(string command, string? configFolder)
     private ProcessStartInfo CodexStart()
     {
         ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
+        variables.Remove(start);
         start.ArgumentList.Add("app-server");
+
+        foreach (string setting in settings)
+        {
+            start.ArgumentList.Add(setting);
+        }
 
         if (configFolder is not null)
         {
@@ -78,15 +87,7 @@ internal sealed class CodexLimits(string command, string? configFolder)
                 throw new PromptSessionException(error.TryGetProperty("message", out JsonElement message) && message.GetString() is { Length: > 0 } text ? text : "Codex could not report its usage.");
             }
 
-            DateTimeOffset readAt = DateTimeOffset.UtcNow;
-            List<PromptWindow> windows = [];
-
-            if (root.TryGetProperty("result", out JsonElement result) && result.TryGetProperty("rateLimits", out JsonElement limits) && limits.ValueKind == JsonValueKind.Object)
-            {
-
-                windows.AddRange(Windows(limits, readAt, null));
-                windows.AddRange(Scoped(result, limits, readAt));
-            }
+            IReadOnlyList<PromptWindow> windows = root.TryGetProperty("result", out JsonElement result) && result.ValueKind == JsonValueKind.Object ? kept.Replace(result) : [];
 
             return windows.Count == 0 ? throw new PromptSessionException("Codex reported no subscription limits. It needs a ChatGPT login: an API key has none.") : windows;
         }
@@ -95,38 +96,4 @@ internal sealed class CodexLimits(string command, string? configFolder)
             return null;
         }
     }
-
-    // The list by identifier holds every limit; the one the answer also gives by itself is that on all use.
-    private IEnumerable<PromptWindow> Scoped(JsonElement result, JsonElement main, DateTimeOffset readAt)
-    {
-        if (Text(main, "limitId") is not { } all || !result.TryGetProperty("rateLimitsByLimitId", out JsonElement listed) || listed.ValueKind != JsonValueKind.Object)
-        {
-            return [];
-        }
-
-        return listed.EnumerateObject()
-            .Where(entry => entry.Value.ValueKind == JsonValueKind.Object && entry.Name != all && Text(entry.Value, "limitId") != all)
-            .SelectMany(entry => Windows(entry.Value, readAt, Text(entry.Value, "limitName") ?? Text(entry.Value, "limitId") ?? entry.Name));
-    }
-
-    private IEnumerable<PromptWindow> Windows(JsonElement limits, DateTimeOffset readAt, string? scope)
-        => ((string[])["primary", "secondary"]).Select(name => Window(limits, name, readAt)).OfType<PromptWindow>()
-            .Select(window => scope is null ? window : window with { Name = $"{window.Name} ({scope})", Scope = scope });
-
-    private string? Text(JsonElement element, string name)
-        => element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-
-    private PromptWindow? Window(JsonElement limits, string name, DateTimeOffset readAt)
-    {
-        if (!limits.TryGetProperty(name, out JsonElement window) || window.ValueKind != JsonValueKind.Object || !window.TryGetProperty("usedPercent", out JsonElement used) || !window.TryGetProperty("windowDurationMins", out JsonElement minutes) || !window.TryGetProperty("resetsAt", out JsonElement at) || used.ValueKind != JsonValueKind.Number || minutes.ValueKind != JsonValueKind.Number || at.ValueKind != JsonValueKind.Number)
-        {
-            return null;
-        }
-
-        TimeSpan length = TimeSpan.FromMinutes(minutes.GetDouble());
-        return new PromptWindow { Name = Describe(length), Used = used.GetDouble() / 100, Length = length, ReadAt = readAt, ResetsAt = DateTimeOffset.FromUnixTimeSeconds(at.GetInt64()) };
-    }
-
-    private string Describe(TimeSpan length)
-        => length.TotalDays == 7 ? "Week" : length.TotalDays == 30 ? "Month" : length.TotalDays == 1 ? "Day" : length.TotalDays % 1 == 0 ? $"{length.TotalDays} days" : length.TotalHours == 1 ? "Hour" : length.TotalHours % 1 == 0 ? $"{length.TotalHours} hours" : $"{length.TotalMinutes} minutes";
 }

@@ -96,11 +96,11 @@ public sealed class PromptEverydayToolTests
     public async Task Delegate_GivesTheTaskAndTheChoiceOfSharingTheConversationToTheSessionAndReturnsItsAnswer()
     {
         List<(string Task, bool Share)> asked = [];
-        PromptTool tool = new PromptLibraryTools().CreateDelegate((task, share, _) =>
+        PromptTool tool = new PromptLibraryTools().CreateDelegate((task, share, _, _) =>
         {
             asked.Add((task, share));
             return Task.FromResult("found it");
-        }, new PromptTasks());
+        }, new PromptTasks(), [], false);
 
         string plain = await Run(tool, """{"task":"  look into x  "}""");
         string shared = await Run(tool, """{"task":"look into y","share_context":true}""");
@@ -111,9 +111,43 @@ public sealed class PromptEverydayToolTests
     }
 
     [Fact]
+    public async Task Delegate_WithChoices_ShowsTheAiTheirNamesAndDescriptionsAndNothingOfTheirSetups()
+    {
+        PromptHelper[] helpers = [new() { Name = "searcher", Description = "Finds things", Setup = new CodexSetup { ApiKey = "secret-key" } }];
+        string? chosen = null;
+        PromptTool tool = new PromptLibraryTools().CreateDelegate((_, _, helper, _) => Task.FromResult(chosen = helper ?? "none"), new PromptTasks(), helpers, false);
+
+        await Run(tool, """{"task":"look","helper":" searcher "}""");
+
+        Assert.Equal("searcher", chosen);
+        Assert.Contains("- searcher: Finds things", tool.Description, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-key", tool.Description + tool.InputSchema.GetRawText(), StringComparison.Ordinal);
+        Assert.Equal("""["searcher"]""", tool.InputSchema.GetProperty("properties").GetProperty("helper").GetProperty("enum").GetRawText());
+        Assert.DoesNotContain("helper", tool.InputSchema.GetProperty("required").EnumerateArray().Select(name => name.GetString()));
+    }
+
+    [Fact]
+    public void Delegate_WhenAChoiceIsRequired_RequiresTheHelperInTheSchema()
+    {
+        PromptHelper[] helpers = [new() { Name = "searcher", Description = "Finds things", Setup = new CodexSetup() }];
+
+        PromptTool tool = new PromptLibraryTools().CreateDelegate((_, _, _, _) => Task.FromResult("never"), new PromptTasks(), helpers, true);
+
+        Assert.Contains("helper", tool.InputSchema.GetProperty("required").EnumerateArray().Select(name => name.GetString()));
+    }
+
+    [Fact]
+    public void Delegate_WithoutChoices_HasNoHelperToName()
+    {
+        PromptTool tool = new PromptLibraryTools().CreateDelegate((_, _, _, _) => Task.FromResult("never"), new PromptTasks(), [], false);
+
+        Assert.False(tool.InputSchema.GetProperty("properties").TryGetProperty("helper", out _));
+    }
+
+    [Fact]
     public async Task Delegate_RefusesAnEmptyTask()
     {
-        PromptTool tool = new PromptLibraryTools().CreateDelegate((_, _, _) => Task.FromResult("never"), new PromptTasks());
+        PromptTool tool = new PromptLibraryTools().CreateDelegate((_, _, _, _) => Task.FromResult("never"), new PromptTasks(), [], false);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => Run(tool, """{"task":" "}"""));
     }

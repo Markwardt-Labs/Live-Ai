@@ -33,11 +33,11 @@ public sealed class PersistentSessionTests : IDisposable
         echo '{"type":"result","is_error":false,"session_id":"persistent-session","structured_output":{{{json}}}}'
         """;
 
-    private async Task<IPromptSession> Session(string body, string? prefix = null, string? controls = null)
+    private async Task<IPromptSession> Session(string body, string? prefix = null, string? controls = null, TimeProvider? time = null)
     {
         IPromptEngine engine = new ClaudeEngine(temp.Script("claude", $"printf '%s\\n' \"$@\" > \"$PWD/args.txt\"\necho $$ >> \"$PWD/pids.txt\"\n{prefix}\nn=0\nwhile IFS= read -r line; do\nn=$((n+1))\nprintf '%s\\n' \"$line\" >> \"$PWD/frames.txt\"\n{controls ?? Controls}\n{body}\ndone"), temp.Combine("claude-state"));
 
-        IPromptSession session = temp.Track(await Service(engine).Create(TestModels.Options));
+        IPromptSession session = temp.Track(await TestServices.Make(engine, temp.Combine("data"), time: time).Create(TestModels.Options));
         return session;
     }
 
@@ -88,6 +88,110 @@ public sealed class PersistentSessionTests : IDisposable
         Assert.False(Alive(pid));
     }
 
+    private string Echo
+        => """uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'); echo "{\"type\":\"user\",\"isReplay\":true,\"uuid\":\"$uuid\",\"message\":{}}" """;
+
+    private async Task<string[]> Frames()
+        => File.Exists(temp.Combine("frames.txt")) ? await File.ReadAllLinesAsync(temp.Combine("frames.txt")) : [];
+
+    private async Task WaitForFrames(int count)
+    {
+        for (int attempt = 0; attempt < 400 && (await Frames()).Length < count; attempt++)
+        {
+            await Task.Delay(25);
+        }
+    }
+
+    [Fact]
+    public async Task Send_WhenAnInterruptOvertakesTheInput_WithdrawsItAndRunsItAsTheNextWork()
+    {
+        IPromptSession session = await Session($$"""
+        if [ "$n" = 1 ] && [ ! -f "$PWD/first" ]; then
+        : > "$PWD/first"
+        read -r second
+        read -r cancel; printf '%s\n' "$cancel" >> "$PWD/frames.txt"
+        read -r interrupt; printf '%s\n' "$interrupt" >> "$PWD/frames.txt"
+        {{Echo}}
+        echo '{"type":"result","is_error":true,"subtype":"error_during_execution","session_id":"persistent-session"}'
+        else
+        {{Echo}}
+        echo '{"type":"result","is_error":false,"session_id":"persistent-session"}'
+        fi
+        """);
+        Recorder<PromptEvent> recorder = new();
+        session.Subscribe(recorder);
+        await session.Send("first");
+        await WaitFor(() => File.Exists(temp.Combine("first")));
+        await session.Send("second");
+
+        Assert.True(await session.Interrupt());
+        await WaitFor(() => session.State == PromptSessionState.Waiting);
+
+        string[] frames = await Frames();
+        Assert.Contains("cancel_async_message", frames[1]);
+        Assert.Contains("\"interrupt\"", frames[2]);
+        Assert.Contains("second", frames[^1]);
+        Assert.Equal(2, (await Pids()).Length);
+        Assert.Single(recorder.Values.OfType<PromptInterruptedEvent>());
+        Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
+    }
+
+    [Fact]
+    public async Task Send_WhenAFailureOvertakesTheInput_RunsItAsTheNextWork()
+    {
+        IPromptSession session = await Session($$"""
+        if [ ! -f "$PWD/first" ]; then
+        : > "$PWD/first"
+        read -r second
+        {{Echo}}
+        echo '{"type":"result","is_error":true,"session_id":"persistent-session","result":"boom"}'
+        else
+        {{Echo}}
+        echo '{"type":"result","is_error":false,"session_id":"persistent-session"}'
+        fi
+        """);
+        await session.Send("first");
+        await WaitFor(() => File.Exists(temp.Combine("first")));
+
+        await session.Send("second", new PromptSendOptions { Notes = ["a note"] });
+        await WaitFor(() => session.State == PromptSessionState.Waiting);
+
+        string[] frames = await Frames();
+        Assert.Equal(2, frames.Length);
+        Assert.Contains("second", frames[1]);
+        Assert.Contains("a note", frames[1]);
+    }
+
+    [Theory]
+    [InlineData("exit 3")]
+    [InlineData("""echo '{"type":"result","is_error":true,"session_id":"persistent-session","result":"boom","usage":{"input_tokens":0,"output_tokens":0}}'""")]
+    public async Task WhatAFailedPromptUsed_IsCountedFromTheStreamWhenTheResultDoesNotSay(string end)
+    {
+        IPromptSession session = await Session($$$$$"""
+        echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":7,"cache_read_input_tokens":2,"output_tokens":1}}}}'
+        echo '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":4}}}'
+        echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}}'
+        {{{{{end}}}}}
+        """);
+
+        await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+
+        Assert.Equal(new PromptUsage { InputTokens = 12, CachedInputTokens = 2, OutputTokens = 5 }, session.Usage);
+    }
+
+    [Fact]
+    public async Task WhatAFailedResultAndTheStreamSayWasUsed_IsCountedOnce()
+    {
+        IPromptSession session = await Session("""
+        echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}}'
+        echo '{"type":"result","is_error":true,"session_id":"persistent-session","result":"boom","usage":{"input_tokens":30,"output_tokens":9}}'
+        """);
+
+        await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+
+        Assert.Equal(new PromptUsage { InputTokens = 30, OutputTokens = 9 }, session.Usage);
+    }
+
     private async Task<int[]> Pids()
         => (await File.ReadAllLinesAsync(temp.Combine("pids.txt"))).Select(int.Parse).ToArray();
 
@@ -109,21 +213,6 @@ public sealed class PersistentSessionTests : IDisposable
         {
             await Task.Delay(50);
         }
-    }
-
-    [Fact]
-    public async Task Events_ReportTheCostOfEachPromptAndNotTheRunningTotalOfTheProcess()
-    {
-        await using IPromptSession session = await Session("echo '{\"type\":\"result\",\"is_error\":false,\"session_id\":\"persistent-session\",\"total_cost_usd\":'$((n*n)).5',\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}'");
-
-        List<decimal?> costs = [];
-
-        for (int prompt = 0; prompt < 3; prompt++)
-        {
-            costs.AddRange((await session.Result("go")).Events.OfType<PromptUsageEvent>().Select(usage => usage.Usage.CostUsd));
-        }
-
-        Assert.Equal([1.5m, 3.0m, 5.0m], costs);
     }
 
     [Fact]
@@ -420,5 +509,64 @@ public sealed class PersistentSessionTests : IDisposable
         Assert.Equal(2, (await Pids()).Length);
         await WaitFor(() => !Alive(first));
         Assert.False(Alive(first));
+    }
+
+    private string Retry(int status)
+        => $$"""echo '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1000,"error_status":{{status}},"error":"some"}'""";
+
+    private string Interruptible
+        => """
+        case "$line" in
+        *'"subtype":"interrupt"'*)
+        rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+        echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$rid\",\"response\":{}}}"
+        echo '{"type":"result","is_error":true,"subtype":"error_during_execution","session_id":"persistent-session"}'
+        continue
+        ;;
+        esac
+
+        """ + Controls;
+
+    [Fact]
+    public async Task ARetryThatGoesOnForTenMinutesFailsTheRequest()
+    {
+        ManualTime time = new();
+        IPromptSession session = await Session(Retry(529), controls: Interruptible, time: time);
+        Recorder<PromptEvent> recorder = new();
+        session.Subscribe(recorder);
+
+        Task request = session.Request("go");
+        await WaitFor(() => recorder.Values.OfType<PromptRetryEvent>().Any());
+        time.Advance(TimeSpan.FromMinutes(10));
+
+        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => request);
+        Assert.Equal(PromptFailureKind.Overloaded, exception.Failure.Kind);
+        Assert.StartsWith("Retried for 10 minutes without success.", exception.Message);
+    }
+
+    [Fact]
+    public async Task ARetryAfterAReachedUsageLimitFailsTheRequestAtOnce()
+    {
+        string rejected = """echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1795542194}}'""";
+        IPromptSession session = await Session(rejected + "\n" + Retry(429), controls: Interruptible);
+
+        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+
+        Assert.Equal((PromptFailureKind.UsageLimit, DateTimeOffset.FromUnixTimeSeconds(1795542194)), (exception.Failure.Kind, exception.Failure.ResetsAt));
+    }
+
+    [Fact]
+    public async Task AfterARefusalFallbackTheChosenModelIsSetAgainWithTheNextPrompt()
+    {
+        IPromptSession session = await Session("""
+        if [ "$n" = 1 ]; then echo '{"type":"system","subtype":"model_refusal_fallback","original_model":"a","fallback_model":"b","scope":"session"}'; fi
+        echo '{"type":"result","is_error":false,"session_id":"persistent-session"}'
+        """);
+
+        List<PromptEvent> events = await session.EventList("one");
+        await session.Request("two");
+
+        Assert.Equal("b", Assert.Single(events.OfType<PromptModelChangedEvent>()).To);
+        Assert.Single(await Frames(), frame => frame.Contains("set_model"));
     }
 }

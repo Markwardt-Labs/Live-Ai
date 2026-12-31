@@ -28,7 +28,7 @@ public interface IPromptSessionConfiguration
     bool IsSystemAccessAllowed { get; set; }
 
     /// <summary>
-    /// Gets or sets a value indicating whether the AI can use the web: read a web page or other text from an http or https address with a tool (<c>fetch_url</c>), as this machine and with its network access (addresses on the local network and on this machine included), and search the web. When the AI's tool has a web search of its own (Claude Code and Codex do) the AI is allowed to use it, and the library does not see or filter what it searches or reads there; otherwise the AI is given a tool, <c>search_web</c>, that asks DuckDuckGo's plain HTML page, which needs no key and no other software but is best effort: the page is read, not an API, so it can change or turn the library away, and the library spaces its requests at least two seconds apart and stops for a minute when it is turned away. Nothing restricts what the AI reads or searches. It is <see langword="false" /> by default and stored with the session, and changing it ends a kept process of a tool that takes its web search when it starts.
+    /// Gets or sets a value indicating whether the AI can use the web: read a web page or other text from an http or https address with a tool (<c>fetch_url</c>), as this machine and with its network access (addresses on the local network and on this machine included), and search the web. With <see cref="IPromptSessionTransientConfiguration.Search" /> set, the AI searches through that. Otherwise, when the AI's tool has a web search of its own (Claude Code and Codex do) the AI is allowed to use it, and the library does not filter what it searches or reads there; and when it has none the AI is given a tool, <c>search_web</c>, that asks DuckDuckGo's plain HTML page, which needs no key and no other software but is best effort: the page is read, not an API, so it can change or turn the library away, and the library spaces its requests at least two seconds apart and stops for a minute when it is turned away. Nothing restricts what the AI reads or searches. It is <see langword="false" /> by default and stored with the session, and changing it ends a kept process of a tool that takes its web search when it starts.
     /// </summary>
     bool IsWebAllowed { get; set; }
 
@@ -47,4 +47,22 @@ public interface IPromptSessionConfiguration
     /// </summary>
     /// <exception cref="ArgumentException">Assigning a value: a limit is not allowed.</exception>
     PromptStorageSettings Storage { get; set; }
+
+    /// <summary>
+    /// Gets or sets what the AI may hand to helpers with its <c>delegate</c> tool, <see cref="PromptDelegation.Open" /> by default. It is stored with the session and taken when the next prompt starts.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Assigning a value that is not defined.</exception>
+    PromptDelegation Delegation { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a background task that ends without the AI hearing of it, while the session is waiting or during work whose reply did not take it up, starts a new turn with its result, which uses tokens without a prompt. It is <see langword="false" /> by default and stored with the session. A task that the AI or an interrupt stopped never starts one, and neither does one that had ended when an interrupt came. The turn is reported like any other work.
+    /// </summary>
+    bool IsTaskFollowUpAllowed { get; set; }
+
+    /// <summary>
+    /// Gets or sets the helpers the AI can choose by name, none by default. Assign the whole list; show the user what is in it and leave out what is switched off, since the list is the only limit. It is stored with the session, with the API keys in its setups in plain text like the session's own, and branches keep it. A change applies from the next prompt, ending a kept process if needed.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">Assigning <see langword="null" />.</exception>
+    /// <exception cref="ArgumentException">A helper is <see langword="null" />, has a name that is not allowed or is used twice, a blank description, or no setup, model or effort.</exception>
+    IReadOnlyList<PromptHelper> Helpers { get; set; }
 }

@@ -5,10 +5,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <IsPackable>false</IsPackable>
+    <!-- The tests have an entry point of their own, which runs the host process that a test kills. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
     <RootNamespace>Markwardt.LiveAi.Tests</RootNamespace>
     <AssemblyName>Markwardt.LiveAi.Tests</AssemblyName>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="Transcripts\**\*.jsonl" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Core\Core.csproj" />

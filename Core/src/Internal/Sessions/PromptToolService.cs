@@ -6,6 +6,20 @@ namespace Markwardt.LiveAi;
 internal interface IPromptToolService
 {
     /// <summary>
+    /// Gets the engine that drives the service's tool.
+    /// </summary>
+    IPromptEngine Engine { get; }
+
+    /// <summary>
+    /// Finds what runs a helper on the provider of a setup, which may be another than this service's.
+    /// </summary>
+    /// <param name="setup">The setup of the helper.</param>
+    /// <returns>The route.</returns>
+    /// <exception cref="ArgumentException">The setup cannot be run.</exception>
+    /// <exception cref="PromptSessionException">The service was made without access to other providers.</exception>
+    PromptHelperRoute Route(PromptSetup setup);
+
+    /// <summary>
     /// Creates a session and stores it under a new identifier. The tool's own session starts with the first prompt.
     /// </summary>
     /// <param name="options">The API key and the workspace, or <see langword="null" /> for the configured sign in and a workspace folder the library makes.</param>
@@ -93,6 +107,7 @@ internal sealed class PromptToolService : IPromptToolService
 
     private readonly TimeProvider time;
 
+    private readonly Func<PromptSetup, PromptHelperRoute>? routes;
 
     private readonly Dictionary<string, (DateTimeOffset Listed, IReadOnlyList<PromptModel> Models)> listed = [];
 
@@ -106,8 +121,10 @@ internal sealed class PromptToolService : IPromptToolService
     /// <param name="opener">Makes the session objects.</param>
     /// <param name="runner">Runs the engine's processes.</param>
     /// <param name="time">The clock that dates the sessions and ages the list of models, or <see langword="null" /> for the system's.</param>
-    public PromptToolService(IPromptEngine engine, IPromptSessionStore store, IPromptSessionOpener opener, ITurnRunner runner, TimeProvider? time = null)
+    /// <param name="routes">Finds what runs a helper of a setup, or <see langword="null" /> for a service that stands alone.</param>
+    public PromptToolService(IPromptEngine engine, IPromptSessionStore store, IPromptSessionOpener opener, ITurnRunner runner, TimeProvider? time = null, Func<PromptSetup, PromptHelperRoute>? routes = null)
     {
+        this.routes = routes;
         this.time = time ?? TimeProvider.System;
         this.engine = engine;
         this.store = store;
@@ -119,6 +136,13 @@ internal sealed class PromptToolService : IPromptToolService
     /// Gets or sets how long a list of models is kept.
     /// </summary>
     internal TimeSpan ModelsLifetime { get; init; } = TimeSpan.FromMinutes(1);
+
+    /// <inheritdoc />
+    public IPromptEngine Engine => engine;
+
+    /// <inheritdoc />
+    public PromptHelperRoute Route(PromptSetup setup)
+        => routes?.Invoke(setup) ?? throw new PromptSessionException("This session cannot start helpers with a setup of their own.");
 
     /// <inheritdoc />
     public async Task<IPromptSession> Create(PromptToolServiceOptions? options = null, CancellationToken cancellation = default)
@@ -214,10 +238,7 @@ internal sealed class PromptToolService : IPromptToolService
 
         try
         {
-            if (record.AiSessionId is not null)
-            {
-                await engine.DeleteSession(record.AiSessionId, cancellation);
-            }
+            await DeleteConversations(record, cancellation);
 
             if (record.WorkspacePath is null && record.WorkingFolder == store.GetWorkspaceFolder(guid) && Directory.Exists(record.WorkingFolder))
             {
@@ -245,9 +266,15 @@ internal sealed class PromptToolService : IPromptToolService
             throw new DirectoryNotFoundException($"The workspace folder '{workspacePath}' does not exist.");
         }
 
-        if ((record.AiSessionId ?? record.ForkedFrom) is { } origin)
+        foreach (PromptSegment segment in record.Segments.Where(segment => segment.Conversation is not null).DistinctBy(segment => (segment.Provider, segment.Conversation)))
         {
-            await engine.MoveSession(origin, workspace, cancellation);
+            IPromptEngine held = EngineOf(segment);
+
+            // An earlier conversation that the tool has lost must not keep the session from being moved.
+            if (segment == record.Current || held.HasSession(segment.Conversation!))
+            {
+                await held.MoveSession(segment.Conversation!, workspace, cancellation);
+            }
         }
 
         await store.Save(record with { WorkingFolder = workspace, WorkspacePath = workspace }, cancellation);
@@ -267,14 +294,35 @@ internal sealed class PromptToolService : IPromptToolService
     /// <inheritdoc />
     public async Task<PromptTestResult> Test(string? apiKey = null, CancellationToken cancellation = default)
     {
+        Version? version = await engine.ReadVersion(true, cancellation);
+        PromptToolSupport? support = engine.Support;
+        PromptTestResult result = version is not null && support?.Refusal(engine.Identifier, version) is { } refusal ? Unavailable(new PromptFailure { Kind = PromptFailureKind.ToolMissing, Message = refusal, Code = "unsupported_version", IsRetryable = false }) : await Answers(apiKey, cancellation);
+        return result with { Version = version, LowestVersion = support?.Lowest, TestedVersion = support?.Tested };
+    }
+
+    private async Task<PromptTestResult> Answers(string? apiKey, CancellationToken cancellation)
+    {
+        IPromptLimit limit = new PromptLimit();
+
         try
         {
-            await foreach (PromptEngineEvent output in runner.Run(engine, await engine.CreateTestStart(apiKey, cancellation), "Reply with the digit 1.", cancellation))
+            await foreach (PromptEngineEvent reported in Trial("Reply with the digit 1.", apiKey, cancellation))
             {
+                if (limit.Apply(reported) is not { } output)
+                {
+                    continue;
+                }
+
+                // The tool would go on retrying something no retry helps with.
+                if (output.Event is PromptRetryEvent retry && retry.Failure.Kind.EndsRetrying)
+                {
+                    return Unavailable(retry.Failure);
+                }
+
                 switch (output.Kind)
                 {
                     case PromptEngineEventKind.Failed:
-                        return Unavailable(output.Text);
+                        return Unavailable(output.Cause);
                     case PromptEngineEventKind.Finished:
                         return new PromptTestResult { IsAvailable = true, Windows = await Windows(cancellation) };
                 }
@@ -282,10 +330,31 @@ internal sealed class PromptToolService : IPromptToolService
         }
         catch (PromptSessionException exception)
         {
-            return Unavailable(exception.Message);
+            return Unavailable(exception.Failure);
         }
 
-        return Unavailable($"{engine.Identifier} ended without answering.");
+        return Unavailable(new PromptFailure { Kind = PromptFailureKind.Unknown, Message = $"{engine.Identifier} ended without answering." });
+    }
+
+    private async IAsyncEnumerable<PromptEngineEvent> Trial(string prompt, string? apiKey, [EnumeratorCancellation] CancellationToken cancellation = default)
+    {
+        if (!engine.TestsThroughProcess)
+        {
+            await foreach (PromptEngineEvent output in runner.Run(engine, await engine.CreateTestStart(apiKey, cancellation), prompt, cancellation))
+            {
+                yield return output;
+            }
+
+            yield break;
+        }
+
+        PromptEngineStart given = await engine.CreateTest(apiKey, cancellation);
+        await using IPromptProcess process = runner.Open(engine, engine.CreatePersistentStart(given), given);
+
+        await foreach (PromptEngineEvent output in process.Run(new PromptInput { Text = prompt, Model = given.Model ?? string.Empty, Settings = given.Settings }, cancellation))
+        {
+            yield return output;
+        }
     }
 
     /// <inheritdoc />
@@ -368,7 +437,7 @@ internal sealed class PromptToolService : IPromptToolService
 
         if (preferred is null || engine.Provider == PromptProvider.Local)
         {
-            return models.ChooseFor(capability, preferred);
+            return engine.Provider == PromptProvider.Local ? models.ChooseFor(capability, preferred) : Choosable(models).ChooseFor(capability, preferred);
         }
 
         if (models.ToChoices(engine.Provider).Named(preferred) is { } found && Find(models, (found.Version ?? found.Choice.Latest).ModelId, found.Choice.Latest.ModelId) is { } named)
@@ -376,10 +445,13 @@ internal sealed class PromptToolService : IPromptToolService
             return named;
         }
 
-        PromptModel chosen = models.ChooseFor(capability);
+        PromptModel chosen = Choosable(models).ChooseFor(capability);
         notes.Add($"The model '{preferred}' set for {capability} capability is not offered{(listedByTool ? string.Empty : " right now")}, so {(string.IsNullOrWhiteSpace(chosen.Name) ? chosen.Id : chosen.Name)} is used.");
         return chosen;
     }
+
+    private IReadOnlyList<PromptModel> Choosable(IReadOnlyList<PromptModel> models)
+        => models.Where(model => !engine.IsPassedOver(model)).ToList() is { Count: > 0 } left ? left : models;
 
     // A version that another model stands for (the one an alias resolves to) is not listed by itself, so it takes what the alias offers.
     private PromptModel? Find(IReadOnlyList<PromptModel> models, string id, string latest)
@@ -430,8 +502,30 @@ internal sealed class PromptToolService : IPromptToolService
         }
     }
 
-    private PromptTestResult Unavailable(string error)
-        => new() { IsAvailable = false, Error = error };
+    private PromptTestResult Unavailable(PromptFailure failure)
+        => new() { IsAvailable = false, Failure = failure };
+
+    private IPromptEngine EngineOf(PromptSegment segment)
+        => segment.Provider == engine.Provider ? engine : Route(segment.Setup ?? throw new PromptSessionException("The session was stored without the setup of one of the providers it ran on.")).Service.Engine;
+
+    // Every conversation the session had goes with it, except those that another session, such as a fork, still refers to.
+    private async Task DeleteConversations(PromptSessionLink record, CancellationToken cancellation)
+    {
+        List<PromptSegment> found = [.. record.Segments.Concat(record.Retired).Where(segment => segment.AiSessionId is not null).DistinctBy(segment => (segment.Provider, segment.AiSessionId))];
+
+        if (found.Count == 0)
+        {
+            return;
+        }
+
+        // A branch a tool has yet to make only refers to the conversation it is made from, which is deleted with its session as ever.
+        HashSet<string> kept = [.. (await store.List(cancellation) ?? []).Where(other => other.Id != record.Id).SelectMany(other => other.Segments.Concat(other.Retired).Select(segment => segment.AiSessionId).Concat(other.Earlier.Select(segment => segment.ForkedFrom))).OfType<string>()];
+
+        foreach (PromptSegment segment in found.Where(segment => !kept.Contains(segment.AiSessionId!)))
+        {
+            await EngineOf(segment).DeleteSession(segment.AiSessionId!, cancellation);
+        }
+    }
 
     private void Check(PromptSessionLink record, string id)
     {

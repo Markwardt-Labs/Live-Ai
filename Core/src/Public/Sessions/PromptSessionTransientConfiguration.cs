@@ -16,7 +16,12 @@ public interface IPromptSessionTransientConfiguration
     IDictionary<string, PromptMcpServer> McpServers { get; }
 
     /// <summary>
-    /// Gets or sets the function that answers the questions of the AI (a <see cref="PromptAsker" />), <see langword="null" /> by default. While it is set, the AI is offered a tool, <c>ask_user</c>, to put a question to the user and get the reply, and the tool calls this function with the question and returns the text it gives back as the user's reply; the AI waits for it, so the function can take as long as a person does. Without a function the tool is not offered. It is read when a prompt starts to decide whether to offer the tool, and again when the tool is called; a question that arrives when it has been cleared is answered with an error that says no one is there to ask. An exception from the function is returned to the AI as the error of the tool. The name <c>ask_user</c> is taken.
+    /// Gets or sets the function that answers the questions of the AI (a <see cref="PromptAsker" />), <see langword="null" /> by default. While it is set, the AI is offered a tool, <c>ask_user</c>, to put a question to the user and get the reply, and the tool calls this function with the question, which may offer options to choose from, checks the answer it gives back against the question and returns it to the AI as the user's reply; the AI waits for it, so the function can take as long as a person does. Without a function the tool is not offered. It is read when a prompt starts to decide whether to offer the tool, and again when the tool is called; a question that arrives when it has been cleared is answered with an error that says no one is there to ask. An exception from the function is returned to the AI as the error of the tool. The name <c>ask_user</c> is taken.
     /// </summary>
     PromptAsker? Asker { get; set; }
+
+    /// <summary>
+    /// Gets or sets the application's own web search, <see langword="null" /> by default. While it is set, every provider searches through it and the tool's own search is switched off: the AI is given <c>search_web</c>, backed by it, and an exception from it reaches the AI as the tool's error. Without it each provider uses the best search it has. <see cref="IPromptSessionConfiguration.IsWebAllowed" /> still decides whether the AI can search at all. Helpers use the same search, and a change applies from the next prompt, ending a kept process.
+    /// </summary>
+    IPromptSearch? Search { get; set; }
 }

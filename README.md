@@ -5,7 +5,7 @@
 [![Build](https://github.com/Markwardt-Labs/Live-Ai/actions/workflows/build.yml/badge.svg)](https://github.com/Markwardt-Labs/Live-Ai/actions/workflows/build.yml)
 ![Coverage](.github/badges/badge_linecoverage.svg)
 
-Live AI drives the Claude Code (`claude`), OpenAI Codex (`codex`) and OpenCode (`opencode`, for local models) command line tools from .NET, so the agent loop and sign in stay theirs, also with an API key. A session is a resumable conversation, stored with its configuration, with a workspace folder and a temporary cache, and everything the AI does arrives as one stream of events.
+Live AI drives the Claude Code (`claude`), OpenAI Codex (`codex`), GitHub Copilot (`copilot`) and OpenCode (`opencode`, for local models) command line tools from .NET, so the agent loop and sign in stay theirs, also with an API key. A session is a resumable conversation, stored with its configuration, with a workspace folder and a temporary cache, and everything the AI does arrives as one stream of events.
 
 - **Requests:** ask directly, mixed into running work, or in a fork, and branch a conversation while it works. Send files and images, typed input, and get typed output under a JSON schema.
 - **Tools:** give the AI your own functions, MCP servers, a way to ask the user questions, web search and page reading, images (looking at them and making them with OpenAI or a local Stable Diffusion), helper delegation, the time and file diffs.
@@ -21,14 +21,14 @@ Built on .NET 10 with one dependency, `Microsoft.Extensions.Logging.Abstractions
 dotnet add package Markwardt.LiveAi
 ```
 
-The command of each tool you use must be installed: `claude` and `codex` signed in (or given an API key), `opencode` (2.x) with a model server such as Ollama running for local models.
+The command of each tool you use must be installed: `claude`, `codex` and `copilot` signed in (or given an API key or token), `opencode` (2.x) with a model server such as Ollama running for local models.
 
 ## Getting started
 
 ```csharp
 IPrompter prompter = new Prompter();
 
-// ClaudeSetup, CodexSetup or LocalSetup (models on this machine or the network) name the tool
+// ClaudeSetup, CodexSetup, CopilotSetup or LocalSetup (models on this machine or the network) name the tool
 IPromptSession session = await prompter.Create(new ClaudeSetup { WorkspacePath = "/path/to/project" });
 session.Configuration.Model = PromptCapability.Strong;        // how capable the model should be
 session.Configuration.Effort = PromptEffort.High;             // how hard it should work

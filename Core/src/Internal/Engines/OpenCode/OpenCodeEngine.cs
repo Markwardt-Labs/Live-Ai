@@ -10,6 +10,10 @@ namespace Markwardt.LiveAi;
 /// <param name="contexts">The size of the context window to run the model of each capability with, or <see langword="null" /> for the size the server runs them with.</param>
 internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<string>? localServers = null, IEnumerable<OpenCodeModelProvider>? providers = null, PromptCapabilityModels? preferredModels = null, PromptCapabilityContexts? contexts = null) : IPromptEngine
 {
+    private readonly ResultLimit results = new();
+
+    private IPromptToolVersion? version;
+
     private readonly ITurnRunner turns = new TurnRunner();
 
     private readonly List<ILocalServer> servers = [.. (localServers ?? ["http://localhost:11434/v1"]).Select(url => (ILocalServer)new LocalServer(url))];
@@ -38,6 +42,11 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     /// Gets how often a start asks the server for the state of its MCP servers.
     /// </summary>
     internal TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(200);
+
+    /// <summary>
+    /// Gets how long a start waits after the MCP servers connected, for OpenCode to offer their tools to the model. It registers them a tenth of a second after the fact and says nowhere that it has, so a prompt sent at once can reach the model without them.
+    /// </summary>
+    internal TimeSpan RegisterWait { get; init; } = TimeSpan.FromMilliseconds(500);
 
     /// <inheritdoc />
     public string Identifier => "OpenCode";
@@ -68,6 +77,25 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         => contexts?.For(capability) is { } size ? new Dictionary<string, string> { ["context"] = size.ToString(CultureInfo.InvariantCulture) } : null;
 
     /// <inheritdoc />
+    public PromptToolSupport? Support { get; } = new() { Lowest = new(2, 2, 5), Tested = new(2, 2, 5) };
+
+    /// <summary>
+    /// Gets the variables of the application that OpenCode is not given.
+    /// </summary>
+    internal IToolVariables Variables { get; init; } = new OpenCodeVariables();
+
+    /// <inheritdoc />
+    public Task<Version?> ReadVersion(bool fresh = false, CancellationToken cancellation = default)
+        => (version ??= new PromptToolVersion(Identifier, () =>
+        {
+            ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
+            start.ArgumentList.Add("--version");
+            Variables.Remove(start);
+            start.Environment["OPENCODE_DISABLE_AUTOUPDATE"] = "1";
+            return start;
+        })).Read(fresh, cancellation);
+
+    /// <inheritdoc />
     public bool Accepts(string mediaType)
         => mediaType.IsImage();
 
@@ -83,7 +111,10 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     public ProcessStartInfo CreatePersistentStart(PromptEngineStart given)
     {
         ProcessStartInfo start = WithEnvironment(new ProcessStartInfo(command) { WorkingDirectory = given.WorkingFolder }, given, true);
-        start.Environment["OPENCODE_SERVER_PASSWORD"] = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
+        string password = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
+        // Both names, as OpenCode lets the first override the second.
+        start.Environment["OPENCODE_PASSWORD"] = password;
+        start.Environment["OPENCODE_SERVER_PASSWORD"] = password;
 
         foreach (string argument in (string[])["serve", "--stdio", "--port", "0", "--hostname", "127.0.0.1"])
         {
@@ -175,7 +206,8 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
                 case "step_finish" when part.ValueKind == JsonValueKind.Object && part.TryGetProperty("reason", out JsonElement reason) && reason.GetString() == "stop":
                     return [new PromptEngineEvent { Kind = PromptEngineEventKind.Event, Event = new PromptUsageEvent { Usage = Spent(part) } }, new PromptEngineEvent { Kind = PromptEngineEventKind.Finished }];
                 case "error":
-                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = ErrorText(root) }];
+                    PromptFailure cause = Failure(root);
+                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = cause.Message, Failure = cause }];
                 default:
                     return [];
             }
@@ -334,6 +366,57 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     }
 
     /// <summary>
+    /// Reads what went wrong from an error the tool reported, by the error's type and then its status.
+    /// </summary>
+    /// <param name="root">The event or the object that holds the error.</param>
+    /// <returns>The failure.</returns>
+    internal PromptFailure Failure(JsonElement root)
+    {
+        JsonElement error = root.TryGetProperty("error", out JsonElement found) ? found : root;
+        string? type = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("type", out JsonElement named) && named.ValueKind == JsonValueKind.String ? named.GetString() : null;
+        int? status = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("status", out JsonElement given) && given.ValueKind == JsonValueKind.Number && given.TryGetInt32(out int number) ? number : null;
+        PromptFailureKind kind = type switch
+        {
+            // Without a balance nothing ever resets.
+            "provider.quota" => status == 402 ? PromptFailureKind.Unknown : PromptFailureKind.UsageLimit,
+            "provider.rate-limit" => PromptFailureKind.RateLimit,
+            "provider.auth" => PromptFailureKind.Authentication,
+            "provider.invalid-request" => PromptFailureKind.InvalidRequest,
+            "provider.content-filter" => PromptFailureKind.Refused,
+            "provider.transport" or "provider.timeout" => PromptFailureKind.Connection,
+            // Limits of plans whose meaning is not known.
+            "provider.budget-limit" or "provider.model-budget-limit" or "provider.chatgpt-limit" or "provider.free-limit" or "provider.go-limit" => PromptFailureKind.Unknown,
+            _ => status switch
+            {
+                401 => PromptFailureKind.Authentication,
+                429 => PromptFailureKind.RateLimit,
+                503 or 529 => PromptFailureKind.Overloaded,
+                _ => PromptFailureKind.Unknown
+            }
+        };
+
+        return new PromptFailure { Kind = kind, Message = ErrorText(root), Code = type, IsRetryable = kind.IsRetryable, ResetsAt = kind == PromptFailureKind.UsageLimit ? ResetTime(error) : null };
+    }
+
+    private DateTimeOffset? ResetTime(JsonElement error)
+    {
+        if (!error.TryGetProperty("response", out JsonElement response) || response.ValueKind != JsonValueKind.Object || !response.TryGetProperty("body", out JsonElement body) || body.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(body.GetString()!);
+            return document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("error", out JsonElement inner) && inner.ValueKind == JsonValueKind.Object && inner.TryGetProperty("resets_at", out JsonElement at) && at.ValueKind == JsonValueKind.Number && at.TryGetInt64(out long seconds) ? DateTimeOffset.FromUnixTimeSeconds(seconds) : null;
+        }
+        catch (Exception exception) when (exception is JsonException or ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Makes the prefix OpenCode puts in front of the tools of an MCP server: the name with every character that is not a letter, a digit, <c>_</c> or <c>-</c> replaced by <c>_</c>.
     /// </summary>
     /// <param name="server">The name of the server.</param>
@@ -387,9 +470,17 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
         StringBuilder text = new();
 
-        await foreach (string line in turns.Exchange(Identifier, start, [], true, cancellation))
+        try
         {
-            text.AppendLine(line);
+            await foreach (string line in turns.Exchange(Identifier, start, [], true, cancellation))
+            {
+                text.AppendLine(line);
+            }
+        }
+        catch (PromptSessionException exception) when (exception.Message.Contains("Session not found", StringComparison.Ordinal))
+        {
+            // A conversation that is gone has nothing to show, as with the other tools.
+            return [];
         }
 
         try
@@ -436,6 +527,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
     private ProcessStartInfo WithEnvironment(ProcessStartInfo start, PromptEngineStart given, bool withServers)
     {
+        Variables.Remove(start);
         start.Environment["OPENCODE_CONFIG_CONTENT"] = Config(given, withServers).ToJsonString();
         start.Environment["OPENCODE_DISABLE_AUTOUPDATE"] = "1";
         start.Environment["OPENCODE_DISABLE_CLAUDE_CODE"] = "1";
@@ -464,7 +556,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
     private JsonObject Config(PromptEngineStart given, bool withServers)
     {
-        JsonObject config = new() { ["update"] = "disable", ["share"] = "disabled", ["snapshots"] = false, ["websearch"] = false, ["agent"] = new JsonObject { ["title"] = new JsonObject { ["disable"] = true } } };
+        JsonObject config = new() { ["update"] = "disable", ["share"] = "disabled", ["snapshots"] = false, ["websearch"] = false, ["tool_output"] = new JsonObject { ["max_lines"] = results.ToolUnits, ["max_bytes"] = results.ToolUnits }, ["agent"] = new JsonObject { ["title"] = new JsonObject { ["disable"] = true } } };
 
         if (given.Model is { } model)
         {
@@ -508,6 +600,9 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         }
 
         config["permissions"] = permissions;
+
+        // The tool that loads skills is offered whatever the permissions say, and only goes with the plugin that brings it.
+        config["plugins"] = new JsonArray("-opencode.tool.skill");
 
         JsonArray instructed = [];
 

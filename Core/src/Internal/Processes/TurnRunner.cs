@@ -55,10 +55,11 @@ internal sealed class TurnRunner : ITurnRunner
             bool failed = false;
 
             await Write(process, prompt, cancellation);
+            Func<string, IReadOnlyList<PromptEngineEvent>> read = engine.CreateReader() ?? engine.Parse;
 
             while (await process.StandardOutput.ReadLineAsync(cancellation) is { } line)
             {
-                foreach (PromptEngineEvent output in engine.Parse(line))
+                foreach (PromptEngineEvent output in read(line))
                 {
                     failed |= output.Kind == PromptEngineEventKind.Failed;
                     yield return output;
@@ -143,11 +144,12 @@ internal sealed class TurnRunner : ITurnRunner
     private Process Launch(string name, ProcessStartInfo start)
     {
         string program = start.FileName;
-        Process process = new() { StartInfo = start.Apart() };
+        Process process = new() { StartInfo = start.Apart(true) };
 
         try
         {
             process.Start();
+            ProcessJob.Shared.Add(process);
             return process;
         }
         catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)

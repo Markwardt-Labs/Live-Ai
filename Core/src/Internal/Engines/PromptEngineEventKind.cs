@@ -28,5 +28,20 @@ internal enum PromptEngineEventKind
     /// <summary>
     /// The AI reported a failure.
     /// </summary>
-    Failed
+    Failed,
+
+    /// <summary>
+    /// The tool recorded input that carried an identifier (<see cref="PromptInput.Id" />), so the AI has it.
+    /// </summary>
+    Read,
+
+    /// <summary>
+    /// The tool said whether the subscription's limit is reached: <see cref="PromptEngineEvent.Failure" /> is set when it is. It is not reported further.
+    /// </summary>
+    Limited,
+
+    /// <summary>
+    /// The tool said that a compaction failed while it reports the work as done. It is not reported further.
+    /// </summary>
+    Uncompacted
 }

@@ -23,7 +23,7 @@ internal static class PromptModelSettings
         /// </summary>
         /// <returns>The capability, or <see langword="null" /> when the name says none.</returns>
         public PromptCapability? CapabilityOf()
-            => tierHints.Select((hints, tier) => hints.Any(hint => modelId.Contains(hint, StringComparison.OrdinalIgnoreCase)) ? tier : -1).FirstOrDefault(tier => tier >= 0, -1) is >= 0 and int found ? (PromptCapability)found : null;
+            => tierHints.Select((hints, tier) => hints.Any(hint => modelId.Replace("gemini", string.Empty, StringComparison.OrdinalIgnoreCase).Contains(hint, StringComparison.OrdinalIgnoreCase)) ? tier : -1).FirstOrDefault(tier => tier >= 0, -1) is >= 0 and int found ? (PromptCapability)found : null;
     }
 
     extension(IReadOnlyList<PromptModel> models)

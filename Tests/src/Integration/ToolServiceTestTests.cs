@@ -11,8 +11,11 @@ public sealed class ToolServiceTestTests : IDisposable
     private IPromptToolService Claude(string? script = null)
         => TestServices.Make(new ClaudeEngine(script is null ? temp.Combine("missing-claude") : temp.Script("claude", "case \" $* \" in *\" /usage \"*) exit 0 ;; esac\n" + script), temp.Combine("claude-state")), temp.Combine("data"));
 
-    private IPromptToolService Codex(string? script = null)
-        => TestServices.Make(new CodexEngine(script is null ? temp.Combine("missing-codex") : temp.Script("codex", "if [ \"$1\" = \"app-server\" ]; then exit 0; fi\n" + script), temp.Combine("codex-state")), temp.Combine("data"));
+    private IPromptToolService Server(string? turn = null, string? models = null)
+        => TestServices.Make(new CodexEngine(new FakeCodex(temp).Script(reply: "1", turn: turn, models: models), temp.Combine("codex-state")), temp.Combine("data"));
+
+    private string Failed(string message, string info)
+        => "echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"codex-thread\",\"turn\":{\"id\":\"turn-1\",\"status\":\"failed\",\"error\":{\"message\":\"" + message + "\",\"codexErrorInfo\":" + info + "}}}}'";
 
     private string Record(string name)
         => $"printf '%s\\n' \"$@\" > \"$PWD/{name}-args.txt\"\nprintf '%s' \"$ANTHROPIC_API_KEY|$CODEX_API_KEY\" > \"$PWD/{name}-key.txt\"\ncat > \"$PWD/{name}-stdin.txt\"\n";
@@ -40,31 +43,29 @@ public sealed class ToolServiceTestTests : IDisposable
     [Fact]
     public async Task Codex_IsAvailableWhenItAnswersOnTheModelItDescribesAsFastAndStoresNothing()
     {
-        string catalog = "if [ \"$1\" = \"debug\" ]; then echo '{\"models\":[{\"slug\":\"gpt-big\",\"visibility\":\"list\",\"description\":\"Frontier model.\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]},{\"slug\":\"gpt-quick\",\"visibility\":\"list\",\"description\":\"Older fast and efficient model.\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"medium\"}]}]}'; exit 0; fi\n";
-        IPromptToolService codex = Codex(catalog + Record("codex") + "echo '{\"type\":\"thread.started\",\"thread_id\":\"t\"}'\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"1\"}}'\necho '{\"type\":\"turn.completed\"}'");
+        IPromptToolService codex = Server(models: """{"models":[{"slug":"gpt-big","visibility":"list","description":"Frontier model.","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-quick","visibility":"list","description":"Older fast and efficient model.","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]}]}""");
 
         PromptTestResult result = await codex.Test();
 
         Assert.True(result.IsAvailable);
-        string[] arguments = await File.ReadAllLinesAsync(temp.Combine("codex-args.txt"));
-        Assert.Equal("gpt-quick", arguments[Array.IndexOf(arguments, "-m") + 1]);
-        Assert.Contains("--ephemeral", arguments);
-        Assert.Contains("model_reasoning_effort=\"low\"", arguments);
-        Assert.Equal("-", arguments[^1]);
-        Assert.Equal("Reply with the digit 1.", await File.ReadAllTextAsync(temp.Combine("codex-stdin.txt")));
+        FakeCodex sent = new(temp);
+        Assert.True(Assert.Single(await sent.Parameters("thread/start")).GetProperty("ephemeral").GetBoolean());
+        JsonElement turn = Assert.Single(await sent.Parameters("turn/start"));
+        Assert.Equal(("gpt-quick", "low"), (turn.GetProperty("model").GetString(), turn.GetProperty("effort").GetString()));
+        Assert.Equal("Reply with the digit 1.", turn.GetProperty("input")[0].GetProperty("text").GetString());
     }
 
     [Fact]
     public async Task TheApiKeyIsGivenToTheToolThroughItsEnvironment()
     {
         IPromptToolService claude = Claude(Record("claude") + "echo '{\"type\":\"result\",\"is_error\":false}'");
-        IPromptToolService codex = Codex(Record("codex") + "echo '{\"type\":\"turn.completed\"}'");
+        IPromptToolService codex = Server();
 
         await claude.Test("claude-key");
         await codex.Test("codex-key");
 
         Assert.Equal("claude-key|", await File.ReadAllTextAsync(temp.Combine("claude-key.txt")));
-        Assert.Equal("|codex-key", await File.ReadAllTextAsync(temp.Combine("codex-key.txt")));
+        Assert.Equal("codex-key", await File.ReadAllTextAsync(temp.Combine("codex-key.txt")));
         Assert.DoesNotContain("claude-key", string.Join(' ', await File.ReadAllLinesAsync(temp.Combine("claude-args.txt"))));
     }
 
@@ -72,7 +73,7 @@ public sealed class ToolServiceTestTests : IDisposable
     public async Task AFailureOfTheAi_IsAnUnavailableResultWithItsReason()
     {
         IPromptToolService claude = Claude("cat > /dev/null\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"Invalid API key\"}'");
-        IPromptToolService codex = Codex("cat > /dev/null\necho '{\"type\":\"turn.failed\",\"error\":{\"message\":\"not signed in\"}}'");
+        IPromptToolService codex = Server(Failed("not signed in", "\"unauthorized\""));
 
         PromptTestResult claudeResult = await claude.Test("bad");
         PromptTestResult codexResult = await codex.Test();
@@ -81,6 +82,7 @@ public sealed class ToolServiceTestTests : IDisposable
         Assert.Equal("Invalid API key", claudeResult.Error);
         Assert.False(codexResult.IsAvailable);
         Assert.Equal("not signed in", codexResult.Error);
+        Assert.Equal(PromptFailureKind.Authentication, codexResult.Failure!.Kind);
     }
 
     [Fact]
@@ -90,20 +92,21 @@ public sealed class ToolServiceTestTests : IDisposable
 
         Assert.False(result.IsAvailable);
         Assert.Contains("could not be started", result.Error);
+        Assert.Equal(PromptFailureKind.ToolMissing, result.Failure!.Kind);
     }
 
     [Fact]
     public async Task AToolThatCrashesOrEndsWithoutAnswering_IsUnavailable()
     {
         IPromptToolService claude = Claude("cat > /dev/null\necho oops >&2\nexit 3");
-        IPromptToolService codex = Codex("cat > /dev/null\nexit 0");
+        IPromptToolService codex = Server("exit 0");
 
         PromptTestResult crashed = await claude.Test();
         PromptTestResult silent = await codex.Test();
 
         Assert.Equal("oops", crashed.Error);
         Assert.False(silent.IsAvailable);
-        Assert.Contains("ended without answering", silent.Error);
+        Assert.Equal("Codex stopped.", silent.Error);
     }
 
     [Fact]
@@ -124,6 +127,21 @@ public sealed class ToolServiceTestTests : IDisposable
         }
 
         Assert.False(Directory.Exists($"/proc/{pid}"));
+    }
+
+    [Theory]
+    [InlineData(401, "authentication_failed", PromptFailureKind.Authentication)]
+    [InlineData(429, "rate_limit", PromptFailureKind.UsageLimit)]
+    public async Task AToolThatRetriesWhatNoRetryHelpsWith_IsUnavailableAtOnce(int status, string error, PromptFailureKind kind)
+    {
+        string limit = kind == PromptFailureKind.UsageLimit ? "echo '{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":1798761600}}'\n" : string.Empty;
+        IPromptToolService claude = Claude($"cat > /dev/null\n{limit}echo '{{\"type\":\"system\",\"subtype\":\"api_retry\",\"attempt\":1,\"max_retries\":10,\"retry_delay_ms\":500,\"error_status\":{status},\"error\":\"{error}\"}}'\nsleep 120");
+
+        PromptTestResult result = await claude.Test().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.False(result.IsAvailable);
+        Assert.Equal(kind, result.Failure!.Kind);
+        Assert.Equal(kind == PromptFailureKind.UsageLimit ? DateTimeOffset.FromUnixTimeSeconds(1798761600) : null, result.Failure.ResetsAt);
     }
 
     [Fact]

@@ -21,6 +21,11 @@ public sealed record PromptEnvironment
     public string? ClaudeApiKey { get; init; }
 
     /// <summary>
+    /// Gets the address of the API, such as that of a proxy or router, that new Claude Code sessions and tests use unless their setup names one (<see cref="ClaudeSetup.BaseUrl" />), or <see langword="null" /> for the usual one. A session stores the address it was created with, next to its key.
+    /// </summary>
+    public Uri? ClaudeBaseUrl { get; init; }
+
+    /// <summary>
     /// Gets the command that starts Codex: <c>codex</c> found on the <c>PATH</c>, or the path of another one.
     /// </summary>
     public string CodexCommand { get; init; } = "codex";
@@ -34,6 +39,26 @@ public sealed record PromptEnvironment
     /// Gets the API key that new Codex sessions and tests use unless their setup has a key of its own (<see cref="CodexSetup.ApiKey" />), or <see langword="null" /> for the sign in already configured in <c>codex</c>. A session stores the key it was created with, in plain text like any other.
     /// </summary>
     public string? CodexApiKey { get; init; }
+
+    /// <summary>
+    /// Gets the address of the API, such as that of a proxy or router, that new Codex sessions and tests use unless their setup names one (<see cref="CodexSetup.BaseUrl" />), or <see langword="null" /> for the usual one. A session stores the address it was created with, next to its key.
+    /// </summary>
+    public Uri? CodexBaseUrl { get; init; }
+
+    /// <summary>
+    /// Gets the command that starts GitHub Copilot.
+    /// </summary>
+    public string CopilotCommand { get; init; } = "copilot";
+
+    /// <summary>
+    /// Gets the folder GitHub Copilot keeps its state in, or <see langword="null" /> for <c>COPILOT_HOME</c> or <c>.copilot</c> in the user's home folder. The library runs Copilot with a folder of its own inside it (<c>liveai</c>), which knows the accounts of the sign in and none of the user's settings, and holds the conversations.
+    /// </summary>
+    public string? CopilotConfigFolder { get; init; }
+
+    /// <summary>
+    /// Gets the GitHub token a Copilot session without one of its own uses, or <see langword="null" /> for Copilot's sign in.
+    /// </summary>
+    public string? CopilotApiKey { get; init; }
 
     /// <summary>
     /// Gets the command that starts OpenCode, the tool that runs the local models: <c>opencode</c> found on the <c>PATH</c>, or the path of another one.
@@ -105,9 +130,14 @@ public sealed record PromptEnvironment
         builder.Append("ClaudeCommand = ").Append(ClaudeCommand);
         builder.Append(", ClaudeConfigFolder = ").Append(ClaudeConfigFolder);
         builder.Append(", ClaudeApiKey = ").Append(ClaudeApiKey is null ? string.Empty : "***");
+        builder.Append(", ClaudeBaseUrl = ").Append(ClaudeBaseUrl);
         builder.Append(", CodexCommand = ").Append(CodexCommand);
         builder.Append(", CodexConfigFolder = ").Append(CodexConfigFolder);
         builder.Append(", CodexApiKey = ").Append(CodexApiKey is null ? string.Empty : "***");
+        builder.Append(", CodexBaseUrl = ").Append(CodexBaseUrl);
+        builder.Append(", CopilotCommand = ").Append(CopilotCommand);
+        builder.Append(", CopilotConfigFolder = ").Append(CopilotConfigFolder);
+        builder.Append(", CopilotApiKey = ").Append(CopilotApiKey is null ? string.Empty : "***");
         builder.Append(", LocalCommand = ").Append(LocalCommand);
         builder.Append(", LocalSettings = ").Append(LocalSettings);
         builder.Append(", ImageGeneration = ").Append(ImageGeneration);

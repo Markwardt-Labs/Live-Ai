@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The tool reported the state of the subscription's limits while it worked (Claude Code does so with every prompt).
+/// The tool reported the state of the subscription's limits while it worked (Claude Code does so with every prompt, Codex when they change).
 /// </summary>
 public sealed record PromptWindowsEvent : PromptEvent
 {

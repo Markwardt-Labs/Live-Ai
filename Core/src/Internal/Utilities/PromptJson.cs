@@ -46,6 +46,9 @@ internal static class PromptJson
             return (JsonSerializer.SerializeToElement(root), false);
         }
 
+        // What the schema of the type refers to within itself is now one level down.
+        Moved(root, $"#/properties/{wrapperProperty}");
+
         JsonObject wrapper = new()
         {
             ["type"] = "object",
@@ -55,6 +58,31 @@ internal static class PromptJson
         };
 
         return (JsonSerializer.SerializeToElement(wrapper), true);
+    }
+
+    private static void Moved(JsonNode? schema, string under)
+    {
+        if (schema is JsonObject map)
+        {
+            foreach ((string name, JsonNode? member) in map.ToArray())
+            {
+                if (name == "$ref" && member is JsonValue value && value.TryGetValue(out string? target) && target.StartsWith('#'))
+                {
+                    map[name] = under + target[1..];
+                }
+                else
+                {
+                    Moved(member, under);
+                }
+            }
+        }
+        else if (schema is JsonArray list)
+        {
+            foreach (JsonNode? member in list)
+            {
+                Moved(member, under);
+            }
+        }
     }
 
     private static JsonNode Root(Type type)

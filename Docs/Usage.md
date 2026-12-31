@@ -7,7 +7,7 @@ Runnable examples of `IPrompter` and `IPromptSession` in different situations.
 ```csharp
 IPrompter prompter = new Prompter();
 
-IPromptSession session = await prompter.Create(new ClaudeSetup { WorkspacePath = "/path/to/project" });   // or CodexSetup
+IPromptSession session = await prompter.Create(new ClaudeSetup { WorkspacePath = "/path/to/project" });   // or CodexSetup, CopilotSetup
 
 Console.WriteLine(await session.Request("Summarize what is in this folder."));
 ```
@@ -38,6 +38,14 @@ void Show(PromptEvent output)
     }
 }
 ```
+
+## GitHub Copilot
+
+```csharp
+IPromptSession session = await prompter.Create(new CopilotSetup { WorkspacePath = "/path/to/project" });
+```
+
+It runs on the sign in of the `copilot` command, or on a GitHub token given as `ApiKey`. Which models there are depends on the plan; a plan that only lets Copilot choose offers `auto` alone. A capability is matched among the Claude and GPT models where the account has any, and another vendor's model is named to be used. Copilot reports no usage for a model call that was interrupted.
 
 ## Choosing capability and effort, and letting the AI change files
 
@@ -82,6 +90,8 @@ Console.WriteLine(await session.Request("Say hello."));
 
 The key is stored with the session, in plain text in its file in the data folder (readable by the current user only on Linux and macOS), so a session that is loaded later runs on the same key. To give every new Claude Code or Codex session the same key, set it once on the environment (`prompter.Environment = prompter.Environment with { ClaudeApiKey = key }`, `CodexApiKey` for Codex): a setup without a key of its own gets it, and the session stores the key it was created with.
 
+Keys and addresses are not picked up from the application's environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_BASE_URL` and the like never reach a tool): pass them as above, and a proxy or router as `BaseUrl` on a setup, or `ClaudeBaseUrl` and `CodexBaseUrl` on the environment.
+
 ## Resuming later
 
 ```csharp
@@ -118,7 +128,7 @@ Review review = await session.Request<Review>(new ReviewRequest("Review the text
 Console.WriteLine($"{review.Score}: {review.Summary}");
 ```
 
-An object as the input writes the prompt as JSON, and that is the whole prompt, so it carries its own instruction in `Task`. The AI is held to the schema of `Review`, and the answer arrives as a `Review`. With a text prompt, `session.Request<Review>("Review this: ...")` does the same, and a string with the data written into it puts an object after an instruction. Both throw `PromptSessionOutputException` (with the raw text) if the AI does not produce a `Review`. An output type that is not an object works too (`bool allowed = await session.Request<bool>("Is this allowed? Answer true or false.");`): it is asked for in an object with one property, `value`, and unwrapped again.
+An object as the input writes the prompt as JSON, and that is the whole prompt, so it carries its own instruction in `Task`. The AI is held to the schema of `Review`, and the answer arrives as a `Review`. With a text prompt, `session.Request<Review>("Review this: ...")` does the same, and a string with the data written into it puts an object after an instruction. Both throw `PromptSessionOutputException` (with the raw text) if the AI does not produce a `Review`. An answer that does not follow the schema is sent back to the AI to be corrected, at most twice, before the request throws. An output type that is not an object works too (`bool allowed = await session.Request<bool>("Is this allowed? Answer true or false.");`): it is asked for in an object with one property, `value`, and unwrapped again.
 
 ## Working on files
 
@@ -132,7 +142,7 @@ await using IPromptSession open = await prompter.Create(new ClaudeSetup { Worksp
 open.Configuration.IsSystemAccessAllowed = true;
 ```
 
-The workspace path is the folder the tool runs in, so Claude Code, Codex and OpenCode find the instruction files of the project (`CLAUDE.md`, `AGENTS.md`) there, as they do when you start them in that folder, and the file tools take relative paths relative to it. It is stored with the session, so `Load` brings it back; `session.WorkspacePath` reads it and `Move` changes it. The AI cannot build, test or run commands; add a tool of your own for the commands you allow. Such a sandbox reads the project's instruction files but none of its tool settings (hooks, plugins, MCP servers), and cannot change anything inside `.git`.
+The workspace path is the folder the tool runs in, so Claude Code, Codex, Copilot and OpenCode find the instruction files of the project (`CLAUDE.md`, `AGENTS.md`) there, as they do when you start them in that folder, and the file tools take relative paths relative to it. It is stored with the session, so `Load` brings it back; `session.WorkspacePath` reads it and `Move` changes it. The AI cannot build, test or run commands; add a tool of your own for the commands you allow. Such a sandbox reads the project's instruction files but none of its tool settings (hooks, plugins, MCP servers), and cannot change anything inside `.git`.
 
 ## A working directory that can reach the machine
 
@@ -190,14 +200,21 @@ The AI calls `find_customer` itself when it needs it, and the call runs in your 
 await using IPromptSession session = await prompter.Create(new ClaudeSetup());
 session.Transient.Asker = async (question, cancellation) =>
 {
-    Console.WriteLine($"The AI asks: {question}");
-    return await Task.Run(Console.ReadLine, cancellation) ?? string.Empty;
+    Console.WriteLine($"The AI asks: {question.Text}");
+
+    foreach (PromptQuestionOption option in question.Options)
+    {
+        Console.WriteLine($"- {option.Label}: {option.Description}");
+    }
+
+    string reply = await Task.Run(Console.ReadLine, cancellation) ?? string.Empty;
+    return question.Options.Any(option => option.Label == reply) ? PromptAnswer.Choose(reply) : PromptAnswer.Write(reply);
 };
 
 Console.WriteLine(await session.Request("Rename the project folder to whatever I prefer."));
 ```
 
-`Asker` is a `PromptAsker`, a function from the question to the reply. While it is set the AI has an `ask_user` tool, and it calls it when it needs something only you can say; the reply you return is the tool's result. Leave it null and the AI is never offered the tool, so it must decide on its own. The request waits for your reply.
+`Asker` is a `PromptAsker`, a function from a `PromptQuestion` to a `PromptAnswer`. While it is set the AI has an `ask_user` tool, and it calls it when it needs something only you can say; the answer you return is the tool's result. A question can have a `Header` and `Options` (each a label and a description), of which the user chooses exactly one, or any number with `AllowsMultiple`; with `AllowsOther`, which a question without options always has, they can answer in their own words. An answer that does not fit the question (a label that is not offered, two where one is asked for, own words where they are not allowed) reaches the AI as an error. Leave it null and the AI is never offered the tool, so it must decide on its own. The request waits for your reply.
 
 ## Letting the AI run commands
 
@@ -228,11 +245,35 @@ session.Configuration.IsWebAllowed = true;
 await session.Request("Find out what changed in the latest stable .NET release and compare notes.md with notes-old.md.");
 ```
 
-`IsWebAllowed` gives the AI the web with no restriction, as this machine with its network access, so addresses on the local network and on this machine are reachable too, except for an AI kept to its workspace, one with neither the shell nor system access or whose workspace the starter of `ToolProcesses` confines (`Confines`): there `fetch_url` and `download_url` reach the public internet only, also after a redirect, and refuse this computer, private and reserved addresses and the networks the computer is attached to, and use no proxy. It has two parts, with no key and no other software. A `fetch_url` tool reads text from an http or https address (HTML reduced to readable text unless it asks for `raw`, binary content refused, cut at 40000 characters unless the AI asks for up to 200000; a refusal or a cut names `download_url`). A `download_url` tool saves a file of any kind from an address into a store without it passing through the conversation, by default in `.liveai-cache/downloads` under the name in the address with a number added before it would replace anything, and never replaces a file; a file larger than `Storage.FileLimit` is refused and nothing is kept. For searching, when the tool has a web search of its own (Claude Code and Codex do) the AI is simply allowed to use it, and the library does not see what it searches; otherwise (OpenCode) the AI is given a `search_web` tool that reads DuckDuckGo's plain HTML page. That page is not an API, so the tool is best effort: it can change or turn the library away. The library spaces its requests at least two seconds apart, and when DuckDuckGo turns a search away it pauses searching for a minute and tells the AI so. The web is off by default, and changing the switch ends a kept process of an engine that is told about it when it starts.
+`IsWebAllowed` gives the AI the web with no restriction, as this machine with its network access, so addresses on the local network and on this machine are reachable too, except for an AI kept to its workspace, one with neither the shell nor system access or whose workspace the starter of `ToolProcesses` confines (`Confines`): there `fetch_url` and `download_url` reach the public internet only, also after a redirect, and refuse this computer, private and reserved addresses and the networks the computer is attached to, and use no proxy. It has two parts, with no key and no other software. A `fetch_url` tool reads text from an http or https address (HTML reduced to readable text unless it asks for `raw`, binary content refused, cut at 40000 characters unless the AI asks for up to 200000; a refusal or a cut names `download_url`). A `download_url` tool saves a file of any kind from an address into a store without it passing through the conversation, by default in `.liveai-cache/downloads` under the name in the address with a number added before it would replace anything, and never replaces a file; a file larger than `Storage.FileLimit` is refused and nothing is kept. For searching, when the tool has a web search of its own (Claude Code and Codex do) the AI is simply allowed to use it; otherwise (OpenCode) the AI is given a `search_web` tool that reads DuckDuckGo's plain HTML page. That page is not an API, so the tool is best effort: it can change or turn the library away. The library spaces its requests at least two seconds apart, and when DuckDuckGo turns a search away it pauses searching for a minute and tells the AI so. The web is off by default, and changing the switch ends a kept process of an engine that is told about it when it starts.
 
-Four more tools are offered to every session, with no switch: `current_time` (the date and time in UTC and the local zone, or any zone the AI names, since a model cannot know it), `tool_search` (finds a tool by words and gives its description and input schema, over the library's own tools and yours, not those of external MCP servers), `diff_files` (a unified diff of two text files of the workspace, the session storage or the cache) and `delegate`. `delegate` hands a self-contained task to a helper AI of the same model with the same tools, workspace, cache and settings, and returns its answer, so that the details stay out of the AI's own conversation; with `share_context` the helper continues a fork of the conversation as it stood after the last finished request, and is told the request being worked on now (a tool's session id only becomes known when a request ends, so the fork cannot hold the request in flight), instead of knowing nothing. A helper cannot delegate in turn, at most three run at once, its usage is added to the session's, and it is removed when it is done. Their names are taken, so your own tools cannot use them.
+Every search is reported the same way, in events and in the history: a `search_web` call of the server `liveai` with the input `{"query": ...}`. Do not rely on its result: a vendor's search reports what it reports, and Codex gives back only the query. To search through a service of your own, on every provider and in place of their searches, implement `IPromptSearch`:
+
+```csharp
+session.Configuration.IsWebAllowed = true;
+session.Transient.Search = new MySearch(apiKey);
+```
+
+`Search` returns a title, an address and a snippet for each result, and an exception from it reaches the AI as the error of the search. Like the asker it is not stored, so set it again after `Load`; a change applies from the next prompt, and helpers use it too. `IsWebAllowed` still decides whether the AI can search at all.
+
+Four more tools are offered to every session, with no switch: `current_time` (the date and time in UTC and the local zone, or any zone the AI names, since a model cannot know it), `tool_search` (finds a tool by words and gives its description and input schema, over the library's own tools and yours, not those of external MCP servers), `diff_files` (a unified diff of two text files of the workspace, the session storage or the cache) and `delegate`. `delegate` hands a self-contained task to a helper AI, by default of the same model, with the same tools, workspace, cache and settings, and returns its answer, so that the details stay out of the AI's own conversation; with `share_context` the helper continues a fork of the conversation as it stood after the last finished request, and is told the request being worked on now (a tool's session id only becomes known when a request ends, so the fork cannot hold the request in flight), instead of knowing nothing. A helper cannot delegate in turn, at most three run at once, its usage is added to the session's, and it is removed when it is done. Their names are taken, so your own tools cannot use them.
+
+Give the AI other kinds of helper by listing them; it picks one by name from the descriptions:
+
+```csharp
+session.Configuration.Helpers =
+[
+    new() { Name = "searcher", Description = "Finding things in files", Setup = new CodexSetup(), Model = PromptCapability.Fast, Effort = PromptEffort.Low },
+    new() { Name = "reviewer", Description = "Checking finished work", Setup = new ClaudeSetup(), Model = PromptModelTarget.Named("opus") }
+];
+session.Configuration.Delegation = PromptDelegation.ChoicesOnly;
+```
+
+The list is the only limit (a choice may be stronger than the session's model), so show it to the user and leave out what is switched off. `Delegation` is `Open` by default, where the AI may also name none and get its own provider and model; with `ChoicesOnly` and an empty list, or with `Off`, there is no `delegate`. Both are stored with the session, API keys of the setups included, and apply from the next prompt. A setup's workspace path is ignored and a missing key is taken from the environment. A helper of another provider **sends the task, and whatever it reads of the project, to that provider's company**; with `share_context` it is handed the history of the session, within the same budget as a move.
 
 Both `shell` and `delegate` take `background`: the call then returns a task identifier at once and the command or helper keeps running, so the AI can do other things and write status updates meanwhile. Three tools follow such tasks and are offered whenever the shell or the delegation is: `task_wait` (waits until a task ends or a timeout, default 60 seconds, passes, and reports ended tasks with their results and running ones with their latest output), `task_output` and `task_stop`. Tasks are stopped when the session ends or its work is interrupted, and at most 16 run at once.
+
+Each end of a task is a `PromptTaskEvent` (identifier, what it ran, how it ended). The AI is told to wait for its tasks before it replies, but if it does not, and `session.Configuration.IsTaskFollowUpAllowed` is on, the result of a task that ends unseen starts a turn of its own, which uses tokens without a prompt (it is off by default). After an interrupt or a load, the AI is told which tasks it lost.
 
 ## Making images
 
@@ -274,7 +315,7 @@ await session.Request("Read the project and remember its layout.");
 await session.Request("Which folder holds the tests?");
 ```
 
-A session keeps the tool's process alive between prompts, so the second prompt reuses the process of the first, which saves a start per prompt. The capability and effort can be changed between prompts without ending it (OpenCode starts a new process for a changed model or context size). Disposing the session ends the process and stores the configuration if it changed: `await using` (or `DisposeAsync`) lets a running prompt finish first, and `Dispose` cancels it and ends the process at once.
+A session keeps the tool's process alive between prompts, so the second prompt reuses the process of the first, which saves a start per prompt. The capability and effort can be changed between prompts without ending it (OpenCode starts a new process for a changed model or context size). Disposing the session ends the process and stores the configuration if it changed: `await using` (or `DisposeAsync`) lets a running prompt finish first, and `Dispose` cancels it and ends the process at once. If your program crashes or is killed, the tool's processes end too (on Linux and macOS this needs Perl); commands the AI started with `shell` may go on.
 
 ## Watching everything the AI does
 
@@ -296,7 +337,7 @@ public void OnNext(PromptEvent output)
             Console.WriteLine($"<- {(result.IsError ? "failed" : "ok")}");
             break;
         case PromptUsageEvent usage:
-            Console.WriteLine($"{usage.Usage.OutputTokens} tokens written, cost {usage.Usage.CostUsd}");
+            Console.WriteLine($"{usage.Usage.OutputTokens} tokens written");
             break;
     }
 }
@@ -304,7 +345,7 @@ public void OnNext(PromptEvent output)
 await session.Request("Fix the failing test in project/.");
 ```
 
-`Request` returns the answer text only. Everything else the AI does while it works reaches the event stream as it happens, for a request in the main conversation (the default mode; a fork's events stay in the fork). The cost is only reported by Claude Code, and `session.Usage` adds it up.
+`Request` returns the answer text only. Everything else the AI does while it works reaches the event stream as it happens, for a request in the main conversation (the default mode; a fork's events stay in the fork). `session.Usage` adds up the tokens; no cost in money is reported.
 
 ## Setting up a session before a prompt
 
@@ -340,7 +381,13 @@ PromptTestResult other = await prompter.Test(new ClaudeSetup());   // another ac
 
 ```csharp
 PromptTestResult result = await prompter.Test(new CodexSetup { ApiKey = Environment.GetEnvironmentVariable("CODEX_API_KEY") });
-Console.WriteLine(result.IsAvailable ? "Codex works." : $"Codex is not available: {result.Error}");
+Console.WriteLine(result.Failure?.Kind switch
+{
+    null => "Codex works.",
+    PromptFailureKind.ToolMissing => "Install Codex.",
+    PromptFailureKind.Authentication => "Sign in to Codex.",
+    _ => $"Codex is not available: {result.Error}"
+});
 ```
 
 The tool is run with a tiny prompt, so a missing command, a missing login and a wrong key all show up as a reason instead of as a failure in the middle of real work. The test ends as soon as the tool has answered and has no time limit of its own, so a model that is slow to load or to think is waited for; pass a `CancellationToken` to give up sooner.
@@ -387,6 +434,20 @@ await session.Move(null);                       // back to a folder the library 
 ```
 
 The conversation goes along: Claude Code finds a conversation by the folder it ran in, so the library copies it to the new folder, and the other tools need nothing. The session keeps its `Id` and settings, ends a kept process, and leaves the old folder alone. The folder becomes the `WorkspacePath` of the session (with the system access switch it had) and comes back with every `Load`. It fails with `DirectoryNotFoundException` for a folder that does not exist.
+
+## Moving a session to another provider
+
+```csharp
+try
+{
+    await session.Request("Finish the refactoring.");
+}
+catch (PromptSessionException exception) when (exception.Failure.Kind == PromptFailureKind.UsageLimit)
+{
+    await session.Switch(new CodexSetup());   // the same session, now on Codex
+    await session.Request("Finish the refactoring.");
+}
+```
 
 ## Telling the AI something with an input
 
@@ -456,6 +517,19 @@ await session.Send("Mind that Parser.cs is generated.");   // while it works: gi
 
 `Send` returns once the input was written to the running AI or queued for it (not when the AI has acted on it) and throws a `PromptSessionStateException` only while the session is `Responding` to a direct request. Work that fails shows up as a `PromptFailureEvent` and the session goes on.
 
+A failure says what kind it is:
+
+```csharp
+try
+{
+    await session.Request("Review project/src/Parser.cs.");
+}
+catch (PromptSessionException exception) when (exception.Failure.Kind == PromptFailureKind.UsageLimit)
+{
+    Console.WriteLine($"Out of allowance until {exception.Failure.ResetsAt}.");
+}
+```
+
 ## Asking while the AI is busy
 
 ```csharp
@@ -478,7 +552,7 @@ string partial = await task;   // what the AI had written when it was interrupte
 string reply = await session.Request("Stop. Only change project/src/Parser.cs.");
 ```
 
-`Interrupt()` stops the running prompt (it ends normally, with a `PromptInterruptedEvent` in the event stream), and the next request runs in the same conversation once the session is waiting again. To change course without stopping the AI, give it more input with `Send`, which it takes into the work it is doing.
+`Interrupt()` stops the running prompt (it ends normally, with a `PromptInterruptedEvent` in the event stream), and the next request runs in the same conversation once the session is waiting again. Running tool calls are cancelled (the handler of a tool of yours should honor its token), and input sent with `Send` that the AI had not taken yet runs next. A tool that has not stopped after 10 seconds has its process ended, and the next request continues in a new one (the cut off turn may be missing from the history). To change course without stopping the AI, give it more input with `Send`, which it takes into the work it is doing.
 
 ## Deleting sessions
 
@@ -549,7 +623,7 @@ session.Configuration.Model = PromptCapability.Strong;   // Fast, Balanced, Stro
 session.Configuration.Effort = PromptEffort.High;             // Low, Medium, High or Max
 ```
 
-The tools differ in what they offer, so a capability and an effort are all a caller has to say (naming a model is under "Naming the model"). For Claude Code the capabilities are `haiku`, `sonnet`, `opus` and `fable`, for Codex the models its catalog describes by size, and for a local server the models its setup maps to them. A `ClaudeSetup` or `CodexSetup` can map them too (`Models = new PromptCapabilityModels { ... }`), for instance when a new model has a name the library cannot place; a mapped model the tool does not offer is passed over with a notice. When a tier does not exist the nearest one is used, the higher on a tie. The effort becomes the reasoning level of the chosen model: the one of the same name, the highest for `Max`, otherwise the levels are spread in order, and a model without one runs as it is. The choice is made when a prompt starts, from the models the tool lists at that moment (kept for a minute), with models the library knows as a fallback when the tool cannot be asked; changing either setting between prompts changes the model for the next prompt. Both are stored with the session.
+The tools differ in what they offer, so a capability and an effort are all a caller has to say (naming a model is under "Naming the model"). For Claude Code the capabilities are `haiku`, `sonnet`, `opus` and `fable`, for Codex the models its catalog describes by size, for Copilot the Claude and GPT models the account lists, and for a local server the models its setup maps to them. A `ClaudeSetup`, `CodexSetup` or `CopilotSetup` can map them too (`Models = new PromptCapabilityModels { ... }`), for instance when a new model has a name the library cannot place; a mapped model the tool does not offer is passed over with a notice. When a tier does not exist the nearest one is used, the higher on a tie. The effort becomes the reasoning level of the chosen model: the one of the same name, the highest for `Max`, otherwise the levels are spread in order, and a model without one runs as it is. The choice is made when a prompt starts, from the models the tool lists at that moment (kept for a minute), with models the library knows as a fallback when the tool cannot be asked; changing either setting between prompts changes the model for the next prompt. Both are stored with the session.
 
 ## Handling failures and cancelling
 
@@ -584,4 +658,4 @@ IPromptSession session = await prompter.Create(new ClaudeSetup());
 IPromptSession resumed = await prompter.Load(session.Id);
 ```
 
-The environment is the prompter's and is not stored with the sessions, so a prompter that loads a session finds the tool where its own environment says (`CodexCommand`, `CodexConfigFolder` and `LocalCommand` are the others).
+The environment is the prompter's and is not stored with the sessions, so a prompter that loads a session finds the tool where its own environment says (`CodexCommand`, `CodexConfigFolder`, `CopilotCommand`, `CopilotConfigFolder` and `LocalCommand` are the others).

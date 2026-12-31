@@ -11,14 +11,22 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
     private readonly PromptNotices notices = new();
 
+    private IPromptToolVersion? version;
+
     private readonly TimeSpan branchTimeout = TimeSpan.FromSeconds(60);
 
     // Codex is left with nothing of its own to work with, so that it does everything through the library's tools, as Claude Code does.
     private readonly string[] withheld = ["shell_tool", "unified_exec", "shell_snapshot", "multi_agent", "multi_agent_v2", "view_image", "image_generation", "apps", "plugins", "remote_plugin", "plugin_sharing", "hooks", "goals", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "skill_search", "skill_mcp_dependency_install", "tool_suggest", "workspace_dependencies"];
 
-    private readonly string[] access = ["-c", "tools.view_image=false", "-c", "tools.update_plan.enabled=false", "-c", "tools.experimental_request_user_input.enabled=false", "-c", "agents.enabled=false", "-c", "skills.include_instructions=false", "-c", "sandbox_mode=\"read-only\"", "-c", "approval_policy=\"never\""];
+    private readonly ResultLimit results = new();
+
+    private readonly IStrictSchema strict = new StrictSchema();
+
+    private readonly string[] access = ["-c", "tools.update_plan.enabled=false", "-c", "tools.experimental_request_user_input.enabled=false", "-c", "agents.enabled=false", "-c", "skills.include_instructions=false", "-c", "sandbox_mode=\"read-only\"", "-c", "approval_policy=\"never\""];
 
     private readonly ICodexHome homes = new CodexHome();
+
+    private readonly ICodexWindows windowsKept = new CodexWindows();
 
     private readonly IConfinement confinement = new Confinement();
 
@@ -37,6 +45,16 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     /// Gets how long a listing of the models waits for the tool before it gives none.
     /// </summary>
     internal TimeSpan ModelsTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Gets the variables of the application that Codex is not given.
+    /// </summary>
+    internal IToolVariables Variables { get; init; } = new CodexVariables();
+
+    /// <summary>
+    /// Gets the address the API is at, or <see langword="null" /> for the usual one.
+    /// </summary>
+    internal Uri? BaseUrl { get; init; }
 
     /// <inheritdoc />
     public string Identifier => "Codex";
@@ -60,16 +78,25 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     public bool NativeSearch => true;
 
     /// <inheritdoc />
+    public PromptToolSupport? Support { get; } = new() { Lowest = new(0, 147, 0), Tested = new(0, 180, 0) };
+
+    /// <inheritdoc />
+    public Task<Version?> ReadVersion(bool fresh = false, CancellationToken cancellation = default)
+        => (version ??= new PromptToolVersion(Identifier, () =>
+        {
+            ProcessStartInfo start = NewStart(Path.GetTempPath());
+            start.ArgumentList.Add("--version");
+            Configure(start, null);
+            return start;
+        })).Read(fresh, cancellation);
+
+    /// <inheritdoc />
     public bool HasSession(string aiSessionId)
         => Directory.Exists(Sessions) && Directory.EnumerateFiles(Sessions, $"rollout-*-{aiSessionId}.jsonl", SearchOption.AllDirectories).Any();
 
     /// <inheritdoc />
-    public string FormatSchema(JsonElement schema)
-    {
-        JsonNode node = JsonNode.Parse(schema.GetRawText())!;
-        Strict(node.AsObject());
-        return node.ToJsonString();
-    }
+    public string? FormatSchema(JsonElement schema)
+        => strict.Format(schema);
 
     /// <inheritdoc />
     public ProcessStartInfo CreateStart(PromptEngineStart start)
@@ -98,9 +125,9 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     /// <inheritdoc />
     public ProcessStartInfo CreatePersistentStart(PromptEngineStart given)
     {
-        ProcessStartInfo start = new(command) { WorkingDirectory = given.WorkingFolder };
+        ProcessStartInfo start = NewStart(given.WorkingFolder);
 
-        foreach (string argument in (string[])["app-server", .. Isolated(), "-c", $"web_search=\"{(given.Search ? "live" : "disabled")}\"", .. given.IsUntrusted || given.IsSandboxed ? Untrusted(given.WorkingFolder) : [], .. given.Servers.SelectMany(Server)])
+        foreach (string argument in (string[])["app-server", .. Isolated(), "-c", $"tool_output_token_limit={results.ToolUnits}", "-c", $"web_search=\"{(given.Search ? "live" : "disabled")}\"", .. given.IsUntrusted || given.IsSandboxed ? Untrusted(given.WorkingFolder) : [], .. given.Servers.SelectMany(Server), .. Addressed()])
         {
             start.ArgumentList.Add(argument);
         }
@@ -152,7 +179,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
         string[] requests =
         [
-            """{"id":1,"method":"initialize","params":{"clientInfo":{"name":"Markwardt.LiveAi","version":"1"}}}""",
+            """{"id":1,"method":"initialize","params":{"clientInfo":{"name":"Markwardt.LiveAi","version":"1"},"capabilities":{"experimentalApi":true}}}""",
             """{"method":"initialized"}""",
             new JsonObject { ["id"] = 2, ["method"] = "thread/fork", ["params"] = parameters }.ToJsonString()
         ];
@@ -224,42 +251,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
     /// <inheritdoc />
     public IReadOnlyList<PromptEngineEvent> Parse(string line)
-    {
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(line);
-            JsonElement root = document.RootElement;
-
-            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out JsonElement type))
-            {
-                return [];
-            }
-
-            switch (type.GetString())
-            {
-                case "thread.started" when root.TryGetProperty("thread_id", out JsonElement thread) && thread.GetString() is { Length: > 0 } id:
-                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Session, Text = id }];
-                case "item.completed" when root.GetProperty("item") is { } item && item.TryGetProperty("type", out JsonElement kind) && kind.GetString() == "agent_message" && item.TryGetProperty("text", out JsonElement reply) && !string.IsNullOrWhiteSpace(reply.GetString()):
-                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Reply, Text = reply.GetString()! }];
-                case "item.started" when root.GetProperty("item") is { } started && ItemKind(started) == "mcp_tool_call":
-                    return [Event(Call(started))];
-                case "item.completed" when root.GetProperty("item") is { } finished && ItemKind(finished) == "mcp_tool_call":
-                    return [Event(Result(finished))];
-                case "turn.completed":
-                    return root.TryGetProperty("usage", out JsonElement usage) && usage.ValueKind == JsonValueKind.Object
-                        ? [Event(new PromptUsageEvent { Usage = Usage(usage) }), new PromptEngineEvent { Kind = PromptEngineEventKind.Finished }]
-                        : [new PromptEngineEvent { Kind = PromptEngineEventKind.Finished }];
-                case "turn.failed":
-                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = Failure(root) }];
-                default:
-                    return [];
-            }
-        }
-        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
-        {
-            return [];
-        }
-    }
+        => throw new NotSupportedException($"{Identifier} is driven through its app server.");
 
     /// <summary>
     /// Reads how much of the subscription is used, from the app server and without sending a prompt.
@@ -268,7 +260,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     /// <returns>The limit windows, one or two depending on the plan.</returns>
     /// <exception cref="PromptSessionException">The tool reported no limits (an API key has none), did not answer in time or could not be started.</exception>
     public Task<IReadOnlyList<PromptWindow>> GetWindows(CancellationToken cancellation = default)
-        => new CodexLimits(command, configFolder).Read(cancellation);
+        => new CodexLimits(command, configFolder, windowsKept, Variables, Addressed()).Read(cancellation);
 
     /// <summary>
     /// Lists the models Codex offers to the account it is signed in with, from <c>codex debug models</c>, with the reasoning efforts each one accepts. The models Codex hides, which are for its own use, are left out.
@@ -283,10 +275,11 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
         try
         {
-            ProcessStartInfo start = new(command);
+            ProcessStartInfo start = NewStart(string.Empty);
             start.ArgumentList.Add("debug");
             start.ArgumentList.Add("models");
             Configure(start, apiKey);
+            Address(start);
             List<string> lines = [];
 
             await foreach (string line in turns.Exchange(Identifier, start, [], true, limit.Token))
@@ -307,26 +300,20 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         }
     }
 
+    /// <inheritdoc />
+    public bool TestsThroughProcess => true;
+
     /// <summary>
-    /// Describes the smallest process that proves the tool works: the cheapest model Codex lists (the one it describes as fast, else the first) at its lowest effort, with no tools and nothing stored. The prompt is written to its standard input.
+    /// Describes the smallest work that proves the tool works: the cheapest model Codex lists (the one it describes as fast, else the first) at its lowest effort, in a thread of the app server that is not stored.
     /// </summary>
     /// <param name="apiKey">The API key to run with, or <see langword="null" /> to use the configured sign in.</param>
     /// <param name="cancellation">Cancels the choice of the model.</param>
-    /// <returns>The process to start, without its streams redirected.</returns>
-    public async Task<ProcessStartInfo> CreateTestStart(string? apiKey, CancellationToken cancellation = default)
+    /// <returns>What the process of the test is started for.</returns>
+    public async Task<PromptEngineStart> CreateTest(string? apiKey, CancellationToken cancellation = default)
     {
         IReadOnlyList<PromptModel> models = await GetModels(apiKey, cancellation);
         PromptModel? cheapest = models.FirstOrDefault(model => model.Description?.Contains("fast", StringComparison.OrdinalIgnoreCase) == true) ?? models.FirstOrDefault();
-        ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
-
-        foreach (string argument in (string[])["exec", "--json", "--skip-git-repo-check", "--ephemeral", .. cheapest is null ? [] : (string[])["-m", cheapest.Id], .. cheapest?.Lowest().GetValueOrDefault("effort") is { } effort ? (string[])["-c", $"model_reasoning_effort=\"{effort}\""] : [], .. Isolated(), "-c", "web_search=\"disabled\"", "-"])
-        {
-            start.ArgumentList.Add(argument);
-        }
-
-        Configure(start, apiKey);
-        start.Environment["CODEX_HOME"] = homes.Prepare(home);
-        return start;
+        return new PromptEngineStart { Model = cheapest?.Id, Settings = cheapest?.Lowest() ?? [], WorkingFolder = Path.GetTempPath(), ApiKey = apiKey, Instructions = string.Empty, IsEphemeral = true };
     }
 
     /// <inheritdoc />
@@ -346,6 +333,25 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         if (apiKey is not null)
         {
             start.Environment["CODEX_API_KEY"] = apiKey;
+        }
+    }
+
+    private ProcessStartInfo NewStart(string workingDirectory)
+    {
+        ProcessStartInfo start = new(command) { WorkingDirectory = workingDirectory };
+        Variables.Remove(start);
+        return start;
+    }
+
+    // Given after the command, as Codex before 0.180 ignores a setting that comes ahead of it.
+    private IReadOnlyList<string> Addressed()
+        => BaseUrl is null ? [] : ["-c", $"openai_base_url={Toml(BaseUrl.AbsoluteUri.TrimEnd('/'))}"];
+
+    private void Address(ProcessStartInfo start)
+    {
+        foreach (string argument in Addressed())
+        {
+            start.ArgumentList.Add(argument);
         }
     }
 
@@ -385,6 +391,15 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
             switch (method)
             {
+                case "error" when values.TryGetProperty("willRetry", out JsonElement retrying) && retrying.ValueKind == JsonValueKind.True:
+                    return [Event(Retry(values))];
+                case "model/rerouted" when values.TryGetProperty("toModel", out JsonElement toModel) && toModel.GetString() is { Length: > 0 } rerouted:
+                    return [Event(new PromptModelChangedEvent { From = values.TryGetProperty("fromModel", out JsonElement fromModel) ? fromModel.GetString() : null, To = rerouted, Reason = values.TryGetProperty("reason", out JsonElement why) ? why.GetString() : null })];
+                case "account/rateLimits/updated" when values.TryGetProperty("rateLimits", out JsonElement limits) && limits.ValueKind == JsonValueKind.Object:
+                    IReadOnlyList<PromptWindow> windows = windowsKept.Update(limits);
+                    return windows.Count == 0 ? [] : [Event(new PromptWindowsEvent { Windows = windows })];
+                case "item/started" or "item/completed" when values.TryGetProperty("item", out JsonElement recorded) && ItemKind(recorded) == "userMessage" && recorded.TryGetProperty("clientId", out JsonElement client) && client.ValueKind == JsonValueKind.String:
+                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Read, Text = client.GetString()! }];
                 case "item/agentMessage/delta" when values.TryGetProperty("delta", out JsonElement delta) && delta.GetString() is { Length: > 0 } text:
                     return [Event(new PromptDeltaEvent { Text = text })];
                 case "item/reasoning/summaryTextDelta" or "item/reasoning/textDelta" when values.TryGetProperty("delta", out JsonElement thought) && thought.GetString() is { Length: > 0 } reasoning:
@@ -395,10 +410,11 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
                     return [Event(new PromptNoticeEvent { Text = notices.Compacting })];
                 case "item/completed" when values.TryGetProperty("item", out JsonElement finished) && ItemKind(finished) == "agentMessage" && finished.TryGetProperty("text", out JsonElement reply) && !string.IsNullOrWhiteSpace(reply.GetString()):
                     return [new PromptEngineEvent { Kind = PromptEngineEventKind.Reply, Text = reply.GetString()! }];
-                case "item/started" when values.TryGetProperty("item", out JsonElement searching) && ItemKind(searching) == "webSearch":
-                    return [Event(Searched(searching))];
+                // What a search is for is only known when it ends.
                 case "item/completed" when values.TryGetProperty("item", out JsonElement searched) && ItemKind(searched) == "webSearch":
-                    return [Event(new PromptToolResultEvent { Id = searched.GetProperty("id").GetString() ?? string.Empty, Output = searched.TryGetProperty("query", out JsonElement asked) ? asked.GetString() ?? string.Empty : string.Empty, IsError = false })];
+                    string id = searched.GetProperty("id").GetString() ?? string.Empty;
+                    string query = Query(searched);
+                    return [Event(Searched(id, query)), Event(new PromptToolResultEvent { Id = id, Output = query, IsError = false })];
                 case "item/started" when values.TryGetProperty("item", out JsonElement started) && ItemKind(started) == "mcpToolCall":
                     return [Event(Call(started))];
                 case "item/completed" when values.TryGetProperty("item", out JsonElement done) && ItemKind(done) == "mcpToolCall":
@@ -428,14 +444,18 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
             Input = item.TryGetProperty("arguments", out JsonElement arguments) && arguments.ValueKind != JsonValueKind.Null ? arguments.GetRawText() : "{}"
         };
 
-    private PromptToolCallEvent Searched(JsonElement item)
-        => new()
-        {
-            Id = item.GetProperty("id").GetString() ?? string.Empty,
-            Server = null,
-            Name = "web_search",
-            Input = new JsonObject { ["query"] = item.TryGetProperty("query", out JsonElement query) ? query.GetString() : string.Empty }.ToJsonString()
-        };
+    private PromptToolCallEvent Searched(string id, string query)
+        => new() { Id = id, Server = "liveai", Name = "search_web", Input = new JsonObject { ["query"] = query }.ToJsonString() };
+
+    // Opening or looking through a page is reported by Codex as a search too, with the address in place of what was searched for.
+    private string Query(JsonElement item)
+    {
+        JsonElement action = item.TryGetProperty("action", out JsonElement found) && found.ValueKind == JsonValueKind.Object ? found : default;
+        return Text(item, "query") ?? Text(action, "query") ?? Text(action, "url") ?? string.Empty;
+    }
+
+    private string? Text(JsonElement element, string name)
+        => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } text ? text : null;
 
     private PromptToolResultEvent Result(JsonElement item)
     {
@@ -443,17 +463,6 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         string output = failed && error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out JsonElement message) ? message.GetString() ?? string.Empty : item.TryGetProperty("result", out JsonElement result) && result.ValueKind == JsonValueKind.Object && result.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.Array ? string.Join("\n", content.EnumerateArray().Where(part => part.TryGetProperty("text", out _)).Select(part => part.GetProperty("text").GetString())) : string.Empty;
         return new PromptToolResultEvent { Id = item.GetProperty("id").GetString() ?? string.Empty, Output = output, IsError = failed };
     }
-
-    private PromptUsage Usage(JsonElement usage)
-        => new()
-        {
-            InputTokens = Count(usage, "input_tokens") - Count(usage, "cached_input_tokens"),
-            CachedInputTokens = Count(usage, "cached_input_tokens"),
-            OutputTokens = Count(usage, "output_tokens")
-        };
-
-    private long Count(JsonElement usage, string name)
-        => usage.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number ? value.GetInt64() : 0;
 
     private IEnumerable<PromptHistoryEntry> Entries(string line)
     {
@@ -475,6 +484,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
                 ("event_msg", "user_message") when message is not null => [new PromptHistoryEntry { Event = new PromptInputEvent { Text = message }, Time = time }],
                 ("event_msg", "agent_message") when message is not null => [new PromptHistoryEntry { Event = new PromptMessageEvent { Text = message }, Time = time }],
                 ("event_msg", "mcp_tool_call_end") => Call(payload, time),
+                ("event_msg", "web_search_end") => Search(payload, time),
                 _ => []
             };
         }
@@ -482,6 +492,13 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         {
             return [];
         }
+    }
+
+    private IEnumerable<PromptHistoryEntry> Search(JsonElement payload, DateTimeOffset? time)
+    {
+        string id = Text(payload, "call_id") ?? string.Empty;
+        string query = Query(payload);
+        return [new PromptHistoryEntry { Event = Searched(id, query), Time = time }, new PromptHistoryEntry { Event = new PromptToolResultEvent { Id = id, Output = query, IsError = false }, Time = time }];
     }
 
     private IEnumerable<PromptHistoryEntry> Call(JsonElement payload, DateTimeOffset? time)
@@ -521,10 +538,10 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     [
         .. withheld.SelectMany(feature => (string[])["-c", $"features.{feature}=false"]),
         .. access,
-        .. homes.WriteCatalog(home, command) is { } catalog ? (string[])["-c", $"model_catalog_json={Toml(catalog)}"] : []
+        .. homes.WriteCatalog(home, command, Variables) is { } catalog ? (string[])["-c", $"model_catalog_json={Toml(catalog)}"] : []
     ];
 
-    private string[] Untrusted(string folder) => ["-c", $"projects.{Toml(folder)}.trust_level=\"untrusted\"", .. LeadsOut(folder) ? (string[])["-c", "project_doc_max_bytes=0"] : []];
+    private string[] Untrusted(string folder) => ["-c", $"projects={{{Toml(folder)}={{trust_level=\"untrusted\"}}}}", .. LeadsOut(folder) ? (string[])["-c", "project_doc_max_bytes=0"] : []];
 
     // Codex follows a link when it reads a project's instructions, and a link can name any file of this computer.
     private bool LeadsOut(string folder)
@@ -632,9 +649,10 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
     private ProcessStartInfo AppServer(string? apiKey)
     {
-        ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
+        ProcessStartInfo start = NewStart(Path.GetTempPath());
 
         start.ArgumentList.Add("app-server");
+        Address(start);
 
         if (configFolder is not null)
         {
@@ -675,47 +693,62 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         return builder.Append('"').ToString();
     }
 
-    private void Strict(JsonObject schema)
+    /// <summary>
+    /// Reads what went wrong from a failed turn or an error notification.
+    /// </summary>
+    /// <param name="turn">The turn or the parameters, whose error is read.</param>
+    /// <returns>The failure.</returns>
+    internal PromptFailure Failure(JsonElement turn)
     {
-        foreach ((string key, JsonNode? value) in schema.ToList())
+        JsonElement error = turn.TryGetProperty("error", out JsonElement given) && given.ValueKind == JsonValueKind.Object ? given : default;
+        (string? code, int? status) = ErrorInfo(error);
+        PromptFailureKind kind = code switch
         {
-            switch (value)
+            "usageLimitExceeded" => PromptFailureKind.UsageLimit,
+            "rateLimitExceeded" => PromptFailureKind.RateLimit,
+            "serverOverloaded" => PromptFailureKind.Overloaded,
+            "contextWindowExceeded" => PromptFailureKind.ContextFull,
+            "unauthorized" => PromptFailureKind.Authentication,
+            "badRequest" => PromptFailureKind.InvalidRequest,
+            "cyberPolicy" or "bioPolicy" or "misalignmentPolicyViolation" => PromptFailureKind.Refused,
+            "httpConnectionFailed" or "responseStreamConnectionFailed" or "responseStreamDisconnected" or "responseTooManyFailedAttempts" => status switch
             {
-                case JsonObject map when key is "properties" or "$defs" or "definitions" or "patternProperties":
-                    foreach (JsonObject child in map.Select(entry => entry.Value).OfType<JsonObject>())
-                    {
-                        Strict(child);
-                    }
+                401 => PromptFailureKind.Authentication,
+                429 => PromptFailureKind.RateLimit,
+                503 or 529 => PromptFailureKind.Overloaded,
+                null when code != "responseTooManyFailedAttempts" => PromptFailureKind.Connection,
+                _ => PromptFailureKind.Unknown
+            },
+            _ => PromptFailureKind.Unknown
+        };
 
-                    break;
-                case JsonObject child:
-                    Strict(child);
-                    break;
-                case JsonArray children:
-                    foreach (JsonObject child in children.OfType<JsonObject>())
-                    {
-                        Strict(child);
-                    }
-
-                    break;
-            }
-        }
-
-        if (schema["properties"] is JsonObject properties)
-        {
-            schema["additionalProperties"] = false;
-            schema["required"] = new JsonArray(properties.Select(entry => (JsonNode?)JsonValue.Create(entry.Key)).ToArray());
-        }
+        return new PromptFailure { Kind = kind, Message = Message(error), Code = code, IsRetryable = kind.IsRetryable, ResetsAt = kind == PromptFailureKind.UsageLimit ? windowsKept.ResetsAt() : null };
     }
 
-    /// <summary>
-    /// Finds the message of a failed turn.
-    /// </summary>
-    /// <param name="turn">The turn, whose error is read.</param>
-    /// <returns>The message.</returns>
-    internal string Failure(JsonElement turn)
+    // The name of an error, which is a string, or an object with the name as its only key.
+    private (string? Code, int? Status) ErrorInfo(JsonElement error)
     {
-        string message = turn.TryGetProperty("error", out JsonElement error) && error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out JsonElement text) && text.ValueKind == JsonValueKind.String && text.GetString() is { Length: > 0 } found ? found : "Codex failed.";
+        if (error.ValueKind != JsonValueKind.Object || !error.TryGetProperty("codexErrorInfo", out JsonElement info))
+        {
+            return (null, null);
+        }
+
+        if (info.ValueKind == JsonValueKind.String)
+        {
+            return (info.GetString(), null);
+        }
+
+        if (info.ValueKind != JsonValueKind.Object || info.EnumerateObject().FirstOrDefault() is not { Name.Length: > 0 } only)
+        {
+            return (null, null);
+        }
+
+        return (only.Name, only.Value.ValueKind == JsonValueKind.Object && only.Value.TryGetProperty("httpStatusCode", out JsonElement status) && status.ValueKind == JsonValueKind.Number && status.TryGetInt32(out int number) ? number : null);
+    }
+
+    private string Message(JsonElement error)
+    {
+        string message = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out JsonElement text) && text.ValueKind == JsonValueKind.String && text.GetString() is { Length: > 0 } found ? found : "Codex failed.";
 
         try
         {
@@ -726,5 +759,19 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         {
             return message;
         }
+    }
+
+    private PromptRetryEvent Retry(JsonElement values)
+    {
+        PromptFailure failure = Failure(values);
+
+        // While it retries, the message only counts the attempts and the cause is beside it.
+        if (values.GetProperty("error").TryGetProperty("additionalDetails", out JsonElement details) && details.ValueKind == JsonValueKind.String && details.GetString() is { Length: > 0 } cause)
+        {
+            failure = failure with { Message = cause };
+        }
+
+        // Codex gives no number; its process counts.
+        return new PromptRetryEvent { Attempt = 1, Failure = failure };
     }
 }

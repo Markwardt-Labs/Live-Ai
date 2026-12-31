@@ -42,6 +42,7 @@ public sealed class CodexEngineTests
             Assert.Equal(Path.Combine(root, "auth.json"), new FileInfo(Path.Combine(home, "auth.json")).LinkTarget);
             Assert.Equal(Path.Combine(root, "sessions"), new FileInfo(Path.Combine(home, "sessions")).LinkTarget);
             Assert.All(["features.shell_tool=false", "features.view_image=false", "tools.update_plan.enabled=false", "agents.enabled=false", "web_search=\"disabled\"", "sandbox_mode=\"read-only\"", $"model_catalog_json=\"{catalog}\""], argument => Assert.Contains(argument, start.ArgumentList));
+            Assert.DoesNotContain("tools.view_image=false", start.ArgumentList);
             Assert.Equal("""{"models":[{"slug":"gpt","shell_type":"disabled","supports_search_tool":false,"experimental_supported_tools":[]}]}""", File.ReadAllText(catalog));
             Assert.DoesNotContain(start.ArgumentList, argument => argument.Contains("trust_level"));
             Assert.Equal("#!/bin/sh\nexit 128\n", File.ReadAllText(Path.Combine(start.Environment["PATH"]!.Split(Path.PathSeparator)[0], "git")));
@@ -61,7 +62,7 @@ public sealed class CodexEngineTests
         {
             ProcessStartInfo start = new CodexEngine("not-installed", root).CreatePersistentStart(Record().ToStart(null, null, null) with { IsUntrusted = true });
 
-            Assert.Contains("projects.\"/work\".trust_level=\"untrusted\"", start.ArgumentList);
+            Assert.Contains("projects={\"/work\"={trust_level=\"untrusted\"}}", start.ArgumentList);
             string git = Path.Combine(start.Environment["PATH"]!.Split(Path.PathSeparator)[0], "git");
             Assert.Equal("#!/bin/sh\nexit 128\n", File.ReadAllText(git));
         }
@@ -90,7 +91,7 @@ public sealed class CodexEngineTests
         IList<string> refused = chosen.CreatePersistentStart(given).ArgumentList;
 
         Assert.True(given.IsSandboxed);
-        Assert.Contains($"projects.\"{workspace.Path}\".trust_level=\"untrusted\"", kept);
+        Assert.Contains($"projects={{\"{workspace.Path}\"={{trust_level=\"untrusted\"}}}}", kept);
         Assert.DoesNotContain("project_doc_max_bytes=0", kept);
         Assert.Contains("project_doc_max_bytes=0", refused);
     }
@@ -171,7 +172,7 @@ public sealed class CodexEngineTests
             }
             """).RootElement;
 
-        JsonElement formatted = JsonDocument.Parse(engine.FormatSchema(schema)).RootElement;
+        JsonElement formatted = JsonDocument.Parse(engine.FormatSchema(schema)!).RootElement;
 
         Assert.False(formatted.GetProperty("additionalProperties").GetBoolean());
         Assert.Equal(["name", "tags", "extra", "either"], formatted.GetProperty("required").EnumerateArray().Select(name => name.GetString()));
@@ -190,7 +191,7 @@ public sealed class CodexEngineTests
     {
         JsonElement schema = JsonDocument.Parse("""{ "type": "object", "properties": { "properties": { "type": "object", "properties": { "a": { "type": "string" } } }, "type": { "type": "string" } } }""").RootElement;
 
-        JsonElement formatted = JsonDocument.Parse(engine.FormatSchema(schema)).RootElement;
+        JsonElement formatted = JsonDocument.Parse(engine.FormatSchema(schema)!).RootElement;
 
         Assert.Equal(["properties", "type"], formatted.GetProperty("required").EnumerateArray().Select(name => name.GetString()));
         Assert.False(formatted.GetProperty("properties").GetProperty("properties").GetProperty("additionalProperties").GetBoolean());
@@ -198,26 +199,69 @@ public sealed class CodexEngineTests
     }
 
     [Fact]
-    public void FormatSchema_LeavesASchemaWithoutPropertiesAlone()
+    public void FormatSchema_LetsAPropertyThatMayBeLeftOutBeNull()
     {
-        JsonElement schema = JsonDocument.Parse("""{ "type": "object" }""").RootElement;
+        JsonElement schema = JsonDocument.Parse("""
+            {
+              "type": "object",
+              "properties": {
+                "kept": { "type": "string" },
+                "text": { "type": "string" },
+                "pick": { "type": "string", "enum": ["a"] },
+                "either": { "anyOf": [ { "type": "string" } ] },
+                "next": { "$ref": "#" }
+              },
+              "required": ["kept"]
+            }
+            """).RootElement;
 
-        Assert.Equal("""{"type":"object"}""", engine.FormatSchema(schema));
+        JsonElement properties = JsonDocument.Parse(engine.FormatSchema(schema)!).RootElement.GetProperty("properties");
+
+        Assert.Equal("""{"type":"string"}""", properties.GetProperty("kept").GetRawText());
+        Assert.Equal("""{"type":["string","null"]}""", properties.GetProperty("text").GetRawText());
+        Assert.Equal("""{"type":["string","null"],"enum":["a",null]}""", properties.GetProperty("pick").GetRawText());
+        Assert.Equal("""{"anyOf":[{"type":"string"},{"type":"null"}]}""", properties.GetProperty("either").GetRawText());
+        Assert.Equal("""{"anyOf":[{"$ref":"#"},{"type":"null"}]}""", properties.GetProperty("next").GetRawText());
     }
+
+    [Theory]
+    [InlineData("""{ "type": "object" }""")]
+    [InlineData("""{ "type": "object", "properties": { "map": { "type": "object", "additionalProperties": { "type": "string" } } } }""")]
+    [InlineData("""{ "type": "object", "properties": { "free": {} } }""")]
+    [InlineData("""{ "type": "object", "properties": { "one": { "oneOf": [ { "type": "string" } ] } } }""")]
+    [InlineData("""{ "type": "object", "properties": { "list": { "type": "array" } } }""")]
+    public void FormatSchema_GivesNoneForASchemaCodexRefuses(string schema)
+        => Assert.Null(engine.FormatSchema(JsonDocument.Parse(schema).RootElement));
 
     [Fact]
     public void TheEngineHasASearchOfItsOwn()
         => Assert.True(((IPromptEngine)engine).NativeSearch);
+
+    [Theory]
+    [InlineData("""{"type":"webSearch","id":"w","query":"","action":{"type":"openPage","url":"https://a.test/"}}""", "https://a.test/")]
+    [InlineData("""{"type":"webSearch","id":"w","action":{"type":"search","query":"q"}}""", "q")]
+    [InlineData("""{"type":"webSearch","id":"w","query":""}""", "")]
+    public void Read_TakesWhatASearchWasForFromWhereverTheEngineSaysIt(string item, string query)
+    {
+        using JsonDocument values = JsonDocument.Parse($$"""{"item":{{item}},"turnId":"t"}""");
+
+        PromptToolResultEvent result = Assert.IsType<PromptToolResultEvent>(engine.Read("item/completed", values.RootElement, "t")[1].Event);
+
+        Assert.Equal(query, result.Output);
+    }
 
     [Fact]
     public void Read_TakesASearchOfTheEngineForAToolCallAndItsResult()
     {
         JsonElement item = JsonDocument.Parse("""{"item":{"type":"webSearch","id":"w","query":"q"},"turnId":"t"}""").RootElement;
 
-        PromptEngineEvent started = Assert.Single(engine.Read("item/started", item, "t"));
-        PromptEngineEvent finished = Assert.Single(engine.Read("item/completed", item, "t"));
+        Assert.Empty(engine.Read("item/started", item, "t"));
+        IReadOnlyList<PromptEngineEvent> events = engine.Read("item/completed", item, "t");
 
-        Assert.Equal(new PromptToolCallEvent { Id = "w", Server = null, Name = "web_search", Input = """{"query":"q"}""" }, started.Event);
+        Assert.Equal(2, events.Count);
+        PromptEngineEvent started = events[0];
+        PromptEngineEvent finished = events[1];
+        Assert.Equal(new PromptToolCallEvent { Id = "w", Server = "liveai", Name = "search_web", Input = """{"query":"q"}""" }, started.Event);
         Assert.Equal(new PromptToolResultEvent { Id = "w", Output = "q", IsError = false }, finished.Event);
     }
 
@@ -269,82 +313,6 @@ public sealed class CodexEngineTests
 
         Assert.IsType<CodexProcess>(engine.Attach(process, Record().ToStart(null, null, Tools())));
     }
-
-    [Fact]
-    public void Parse_ReportsTheThreadAsTheSession()
-    {
-        PromptEngineEvent session = Assert.Single(engine.Parse("""{"type":"thread.started","thread_id":"abc"}"""));
-
-        Assert.Equal(PromptEngineEventKind.Session, session.Kind);
-        Assert.Equal("abc", session.Text);
-    }
-
-    [Fact]
-    public void Parse_ReadsAgentMessagesAsReplies()
-    {
-        PromptEngineEvent reply = Assert.Single(engine.Parse("""{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"hello"}}"""));
-
-        Assert.Equal(PromptEngineEventKind.Reply, reply.Kind);
-        Assert.Equal("hello", reply.Text);
-    }
-
-    [Fact]
-    public void Parse_ReportsACompletedTurnAsFinished()
-    {
-        PromptEngineEvent finished = Assert.Single(engine.Parse("""{"type":"turn.completed"}"""));
-
-        Assert.Equal(PromptEngineEventKind.Finished, finished.Kind);
-    }
-
-    [Fact]
-    public void Parse_ReportsTheUsageOfACompletedTurn()
-    {
-        IReadOnlyList<PromptEngineEvent> events = engine.Parse("""{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":9,"reasoning_output_tokens":4}}""");
-
-        Assert.Equal(new PromptUsage { InputTokens = 40, CachedInputTokens = 60, OutputTokens = 9 }, Assert.IsType<PromptUsageEvent>(events[0].Event).Usage);
-        Assert.Equal(PromptEngineEventKind.Finished, events[1].Kind);
-    }
-
-    [Fact]
-    public void Parse_ReadsAToolCallWhenItStartsAndItsResultWhenItEnds()
-    {
-        PromptToolCallEvent call = Assert.IsType<PromptToolCallEvent>(Assert.Single(engine.Parse("""{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"liveai","tool":"read_file","arguments":{"path":"a"},"result":null,"error":null,"status":"in_progress"}}""")).Event);
-        PromptToolResultEvent ok = Assert.IsType<PromptToolResultEvent>(Assert.Single(engine.Parse("""{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"liveai","tool":"read_file","arguments":{"path":"a"},"result":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},"error":null,"status":"completed"}}""")).Event);
-        PromptToolResultEvent failed = Assert.IsType<PromptToolResultEvent>(Assert.Single(engine.Parse("""{"type":"item.completed","item":{"id":"item_2","type":"mcp_tool_call","server":"s","tool":"t","arguments":null,"result":null,"error":{"message":"boom"},"status":"failed"}}""")).Event);
-
-        Assert.Equal(("item_1", "liveai", "read_file", """{"path":"a"}"""), (call.Id, call.Server, call.Name, call.Input));
-        Assert.Equal(("item_1", "a\nb", false), (ok.Id, ok.Output, ok.IsError));
-        Assert.Equal(("item_2", "boom", true), (failed.Id, failed.Output, failed.IsError));
-    }
-
-    [Theory]
-    [InlineData("""{"type":"turn.failed","error":{"message":"plain"}}""", "plain")]
-    [InlineData("""{"type":"turn.failed","error":{"message":"{\"error\":{\"message\":\"wrapped\"}}"}}""", "wrapped")]
-    [InlineData("""{"type":"turn.failed","error":{"message":"{\"other\":1}"}}""", "{\"other\":1}")]
-    [InlineData("""{"type":"turn.failed"}""", "Codex failed.")]
-    [InlineData("""{"type":"turn.failed","error":{"message":"429"}}""", "429")]
-    [InlineData("""{"type":"turn.failed","error":{"message":"{\"error\":\"plain\"}"}}""", "{\"error\":\"plain\"}")]
-    [InlineData("""{"type":"turn.failed","error":"boom"}""", "Codex failed.")]
-    public void Parse_ReportsAFailedTurnWithItsMessage(string line, string text)
-    {
-        PromptEngineEvent failure = Assert.Single(engine.Parse(line));
-
-        Assert.Equal(PromptEngineEventKind.Failed, failure.Kind);
-        Assert.Equal(text, failure.Text);
-    }
-
-    [Theory]
-    [InlineData("")]
-    [InlineData("not json")]
-    [InlineData("[1,2]")]
-    [InlineData("""{"no":"type"}""")]
-    [InlineData("""{"type":"turn.started"}""")]
-    [InlineData("""{"type":"error","message":"x"}""")]
-    [InlineData("""{"type":"item.completed","item":{"type":"command_execution","command":"ls"}}""")]
-    [InlineData("""{"type":"item.completed","item":{"type":"agent_message","text":"  "}}""")]
-    [InlineData("""{"type":"item.completed"}""")]
-    public void Parse_IgnoresLinesOfNoInterest(string line)
-        => Assert.Empty(engine.Parse(line));
 
     [Fact]
     public void Accepts_ImagesOnlyAndNeedsFiles()

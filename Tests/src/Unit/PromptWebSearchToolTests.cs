@@ -36,6 +36,33 @@ public sealed class PromptWebSearchToolTests
         => await (tool ?? Tool()).Handler(JsonDocument.Parse(json).RootElement, CancellationToken.None);
 
     [Fact]
+    public async Task Run_WithAServiceSearchesThroughItAndNotTheWeb()
+    {
+        Mock<IPromptSearch> service = new();
+        service.Setup(mock => mock.Search("dotnet", It.IsAny<CancellationToken>())).ReturnsAsync([new PromptSearchResult { Title = "First", Address = "https://a.test/", Snippet = "one" }, new PromptSearchResult { Title = "Second", Address = "https://b.test/" }]);
+        PromptTool tool = new PromptLibraryTools(new Answering(_ => throw new InvalidOperationException("No web."))).CreateSearch(service.Object);
+
+        string all = await Run("""{"query":" dotnet "}""", tool);
+        string one = await Run("""{"query":"dotnet","max_results":1}""", tool);
+
+        Assert.Contains("1. First\n   https://a.test/\n   one", all, StringComparison.Ordinal);
+        Assert.Contains("2. Second\n   https://b.test/", all, StringComparison.Ordinal);
+        Assert.DoesNotContain("Second", one, StringComparison.Ordinal);
+        Assert.DoesNotContain("spaced", tool.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Run_PassesAFailureOfTheServiceToTheAi()
+    {
+        Mock<IPromptSearch> service = new();
+        service.Setup(mock => mock.Search(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("search is down"));
+
+        IOException failure = await Assert.ThrowsAsync<IOException>(() => Run("""{"query":"x"}""", new PromptLibraryTools().CreateSearch(service.Object)));
+
+        Assert.Equal("search is down", failure.Message);
+    }
+
+    [Fact]
     public async Task Run_PostsTheWordsToDuckDuckGosHtmlPageAndListsTheResultsWithTheirSnippets()
     {
         answer = _ => Page(Result("https://github.com/dotnet/core/releases", "Releases &middot; dotnet/core", ".NET <b>release</b> notes &amp; more") + Result("https://example.com/b", "Second", "second snippet"));

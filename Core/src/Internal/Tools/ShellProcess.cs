@@ -74,9 +74,14 @@ internal sealed class ShellProcess(Func<IToolProcessStarter?>? starter = null)
 
     private async Task Pump(StreamReader reader, ShellOutput output)
     {
-        for (string? line = await reader.ReadLineAsync(); line is not null; line = await reader.ReadLineAsync())
+        ShellLine line = output.Begin();
+        Memory<char> buffer = new char[4096];
+
+        for (int read = await reader.ReadAsync(buffer); read > 0; read = await reader.ReadAsync(buffer))
         {
-            output.Add(line);
+            output.Write(line, buffer.Span[..read]);
         }
+
+        output.End(line);
     }
 }

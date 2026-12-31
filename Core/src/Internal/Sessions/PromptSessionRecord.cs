@@ -76,6 +76,16 @@ internal sealed record PromptSessionRecord
     public PromptStorageSettings Storage { get; init; } = new();
 
     /// <summary>
+    /// Gets what the AI may hand to helpers, which is stored.
+    /// </summary>
+    public PromptDelegation Delegation { get; init; }
+
+    /// <summary>
+    /// Gets the helpers the AI can choose by name, which are stored.
+    /// </summary>
+    public IReadOnlyList<PromptHelper> Helpers { get; init; } = [];
+
+    /// <summary>
     /// Gets the setup the session was created with, which is stored.
     /// </summary>
     public PromptSetup? Setup { get; init; }
@@ -94,6 +104,15 @@ internal sealed record PromptSessionRecord
     /// Gets a value indicating whether the AI can make images, which is stored.
     /// </summary>
     public bool IsImageGenerationAllowed { get; init; }
+
+    /// <inheritdoc cref="PromptSessionLink.IsTaskFollowUpAllowed" />
+    public bool IsTaskFollowUpAllowed { get; init; }
+
+    /// <inheritdoc cref="PromptSessionLink.Tasks" />
+    public IReadOnlyList<PromptStoredTask> Tasks { get; init; } = [];
+
+    /// <inheritdoc cref="PromptSessionLink.EndedBecause" />
+    public string? EndedBecause { get; init; }
 
     /// <summary>
     /// Gets the external MCP servers, by name.
@@ -130,6 +149,24 @@ internal sealed record PromptSessionRecord
     /// </summary>
     public bool IsSystemAccessAllowed { get; init; }
 
+    /// <inheritdoc cref="PromptSessionLink.Earlier" />
+    public IReadOnlyList<PromptSegment> Earlier { get; init; } = [];
+
+    /// <inheritdoc cref="PromptSessionLink.Retired" />
+    public IReadOnlyList<PromptSegment> Retired { get; init; } = [];
+
+    /// <inheritdoc cref="PromptSegment.Handover" />
+    public string? Handover { get; init; }
+
+    /// <inheritdoc cref="PromptSegment.Since" />
+    public int Since { get; init; }
+
+    /// <inheritdoc cref="PromptSegment.Received" />
+    public bool Received { get; init; } = true;
+
+    /// <inheritdoc cref="PromptSessionLink.IsMoved" />
+    public bool IsMoved { get; init; }
+
     /// <summary>
     /// Gets when the session was last loaded, which is stored again with every write of its link.
     /// </summary>
@@ -164,7 +201,7 @@ internal sealed record PromptSessionRecord
     /// </summary>
     /// <returns>The link.</returns>
     public PromptSessionLink ToLink()
-        => new() { Id = Id, LastLoaded = LastLoaded, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, IsImageGenerationAllowed = IsImageGenerationAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion };
+        => new() { Id = Id, LastLoaded = LastLoaded, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, Delegation = Delegation, Helpers = Helpers, IsImageGenerationAllowed = IsImageGenerationAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion, Earlier = Earlier, Retired = Retired, Handover = Handover, Since = Since, Received = Received, IsMoved = IsMoved, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, Tasks = Tasks, EndedBecause = EndedBecause };
 
     /// <inheritdoc />
     public bool Equals(PromptSessionRecord? other)

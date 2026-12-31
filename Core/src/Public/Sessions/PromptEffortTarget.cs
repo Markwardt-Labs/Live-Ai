@@ -5,6 +5,7 @@ namespace Markwardt.LiveAi;
 /// </summary>
 public sealed record PromptEffortTarget
 {
+    [JsonConstructor]
     private PromptEffortTarget(PromptEffort? effort, string? level)
     {
         Effort = effort;

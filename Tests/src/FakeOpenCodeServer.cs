@@ -11,6 +11,8 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
 
     private readonly List<StreamWriter> streams = [];
 
+    private readonly List<HttpListenerResponse> listening = [];
+
     private readonly List<Recorded> recorded = [];
 
     private readonly object gate = new();
@@ -26,6 +28,8 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     private int created;
 
     private int events;
+
+    private int messages;
 
     private bool running;
 
@@ -55,6 +59,21 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     public string SessionId { get; set; } = "ses_fake";
 
     /// <summary>
+    /// Gets or sets the function that makes the identifier of each new session, in place of <see cref="SessionId" />.
+    /// </summary>
+    public Func<string>? Issue { get; set; }
+
+    /// <summary>
+    /// Gets or sets the function that says whether a session exists, besides the other ways it can.
+    /// </summary>
+    public Func<string, bool>? Knows { get; set; }
+
+    /// <summary>
+    /// Gets or sets the function that is told of input steered into a running prompt, with the session and the body of the request.
+    /// </summary>
+    public Action<string, JsonElement>? OnSteer { get; set; }
+
+    /// <summary>
     /// Gets or sets the identifiers of the sessions that already exist, besides the ones created.
     /// </summary>
     public IReadOnlyList<string> KnownSessions { get; set; } = [];
@@ -75,9 +94,24 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     public bool ConnectRecovers { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets a value indicating whether input that is steered into a running prompt is taken from the inbox, as the AI reading it.
+    /// </summary>
+    public bool DeliversSteered { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the identifiers of the messages that an earlier server left in the inbox of the session.
+    /// </summary>
+    public IReadOnlyList<string> Inbox { get; set; } = [];
+
+    /// <summary>
     /// Gets or sets the function that scripts the events of a prompt from the body of its request.
     /// </summary>
     public Func<JsonElement, IReadOnlyList<Step>> OnPrompt { get; set; } = _ => [];
+
+    /// <summary>
+    /// Gets the session of the latest prompt, which the events are about, or <see langword="null" /> before the first one.
+    /// </summary>
+    public string? Speaking { get; private set; }
 
     /// <summary>
     /// Gets the requests the server was sent, in order.
@@ -129,7 +163,7 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     public async Task Emit(string type, object data)
     {
         JsonObject body = JsonSerializer.SerializeToNode(data)!.AsObject();
-        body["sessionID"] = SessionId;
+        body["sessionID"] = Speaking ?? SessionId;
         string line = $"data: {new JsonObject { ["id"] = $"evt_{Interlocked.Increment(ref events)}", ["type"] = type, ["data"] = body }.ToJsonString()}\n\n";
         StreamWriter[] writers;
 
@@ -153,6 +187,29 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Cuts every event stream, as a server does that dies.
+    /// </summary>
+    public void Drop()
+    {
+        HttpListenerResponse[] cut;
+
+        lock (gate)
+        {
+            cut = [.. listening];
+            listening.Clear();
+            streams.Clear();
+        }
+
+        foreach (HttpListenerResponse response in cut)
+        {
+            response.Abort();
+        }
+
+        interrupt.TrySetResult();
+        running = false;
     }
 
     /// <inheritdoc />
@@ -235,6 +292,7 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
         lock (gate)
         {
             streams.Add(writer);
+            listening.Add(context.Response);
         }
 
         await writer.WriteAsync("data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}\n\n");
@@ -272,14 +330,18 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                         new { providerID = "fake", modelID = "big", id = "big", limit = new { context = 64000, output = 8000 }, variants = new[] { new { id = "low" }, new { id = "high" }, new { id = "max" } } }
                     }
                 });
+            case ("GET", var inbox) when inbox.EndsWith("/inbox", StringComparison.Ordinal):
+                return (200, new { data = Inbox.Select(id => new { id, type = "user" }).ToArray() });
+            case ("DELETE", var withdrawn) when withdrawn.Contains("/inbox/", StringComparison.Ordinal):
+                return (204, null);
             case ("GET", "/api/model/default"):
                 return (200, new { data = new { providerID = "fake", modelID = "model", id = "model" } });
             case ("POST", "/api/session"):
                 Interlocked.Increment(ref created);
-                return (200, new { data = new { id = SessionId } });
+                return (200, new { data = new { id = Issue?.Invoke() ?? SessionId } });
             case ("GET", var existing) when existing.StartsWith("/api/session/", StringComparison.Ordinal) && existing.Split('/').Length == 4:
                 string id = existing.Split('/')[3];
-                return KnownSessions.Contains(id) || (created > 0 && id == SessionId) ? (200, new { data = new { id } }) : (404, new { _tag = "SessionNotFoundError", message = $"Session not found: {id}" });
+                return KnownSessions.Contains(id) || Knows?.Invoke(id) == true || (created > 0 && id == SessionId) ? (200, new { data = new { id } }) : (404, new { _tag = "SessionNotFoundError", message = $"Session not found: {id}" });
             case ("POST", var model) when model.EndsWith("/model", StringComparison.Ordinal):
                 return (204, null);
             case ("POST", var cancel) when cancel.EndsWith("/interrupt", StringComparison.Ordinal):
@@ -290,16 +352,38 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                 _ = Task.Run(() => Play(OnPrompt(body)));
                 return (200, new { data = new { id = "msg_compact" } });
             case ("POST", var prompt) when prompt.EndsWith("/prompt", StringComparison.Ordinal):
+                string message = $"msg_{Interlocked.Increment(ref messages)}";
+                Speaking = prompt.Split('/')[3];
+
                 if (running && body.TryGetProperty("delivery", out JsonElement delivery) && delivery.GetString() == "steer")
                 {
-                    steer.TrySetResult();
+                    OnSteer?.Invoke(Speaking, body);
+
+                    if (DeliversSteered)
+                    {
+                        // The answer goes first, so that the library knows which message is delivered.
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(TimeSpan.FromMilliseconds(50));
+                            await Emit("session.inbox.delivered", new { inboxID = message });
+                            steer.TrySetResult();
+                        });
+                    }
+                    else
+                    {
+                        steer.TrySetResult();
+                    }
                 }
                 else
                 {
-                    _ = Task.Run(() => Play(OnPrompt(body)));
+                    _ = Task.Run(async () =>
+                    {
+                        await Emit("session.inbox.delivered", new { inboxID = message });
+                        await Play(OnPrompt(body));
+                    });
                 }
 
-                return (200, new { data = new { id = "msg_prompt" } });
+                return (200, new { data = new { id = message } });
             default:
                 await Task.CompletedTask;
                 return (404, new { message = $"Not mocked: {method} {path}" });
@@ -331,6 +415,22 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                 if (step.UntilSteered)
                 {
                     await steer.Task;
+                }
+
+                if (step.Held is { } held)
+                {
+                    if (await Task.WhenAny(interrupt.Task, steer.Task) == interrupt.Task)
+                    {
+                        await Emit("session.execution.interrupted", new { reason = "user" });
+                        return;
+                    }
+
+                    foreach (Step next in await held())
+                    {
+                        await Emit(next.Type!, next.Data ?? new { });
+                    }
+
+                    return;
                 }
 
                 if (step.Type is not null)
@@ -384,6 +484,11 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
         /// Gets a value indicating whether the step waits for input that is steered into the prompt.
         /// </summary>
         public bool UntilSteered { get; init; }
+
+        /// <summary>
+        /// Gets the function that, when the step holds the prompt until input is steered into it or it is interrupted, gives what follows the steered input.
+        /// </summary>
+        public Func<Task<IReadOnlyList<Step>>>? Held { get; init; }
 
         /// <summary>
         /// Makes a step that sends an event.

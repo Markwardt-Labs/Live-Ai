@@ -59,16 +59,44 @@ internal interface IPromptTasks : IAsyncDisposable
     string Stop(string id);
 
     /// <summary>
+    /// Gets a value indicating whether a task is running.
+    /// </summary>
+    bool IsBusy { get; }
+
+    /// <summary>
     /// Stops every task that runs, without waiting for them to end.
     /// </summary>
-    void StopAll();
+    /// <returns>The identifier and the description of each task that was running.</returns>
+    IReadOnlyList<(string Id, string Description)> StopAll();
+
+    /// <summary>
+    /// Occurs when a task was started, before it can end.
+    /// </summary>
+    event Action<string, string>? Started;
+
+    /// <summary>
+    /// Occurs when a task has ended, before a wait for it returns.
+    /// </summary>
+    event Action<PromptTaskEvent>? Ended;
+
+    /// <summary>
+    /// Takes the reports of the tasks that ended by themselves and that the AI was not told of, which count as told from then on.
+    /// </summary>
+    /// <returns>A report of each, with its result.</returns>
+    IReadOnlyList<string> TakeUnreported();
+
+    /// <summary>
+    /// Leaves the tasks that have ended by now out of <see cref="TakeUnreported" />. The task tools still tell of them.
+    /// </summary>
+    void Mute();
 }
 
 /// <inheritdoc />
 /// <param name="time">The clock the times of the tasks, their time limits and the waits run on, or <see langword="null" /> for the system's.</param>
 /// <param name="hold">Called when a command starts, and the hold it returns is disposed when the command ends, or <see langword="null" /> for none.</param>
 /// <param name="starter">Gives the starter that runs the commands elsewhere, or <see langword="null" /> to run them here.</param>
-internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? hold = null, Func<IToolProcessStarter?>? starter = null) : IPromptTasks
+/// <param name="issued">How many identifiers were given out before, so that none is given again.</param>
+internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? hold = null, Func<IToolProcessStarter?>? starter = null, int issued = 0) : IPromptTasks
 {
     private readonly TimeProvider clock = time ?? TimeProvider.System;
 
@@ -82,8 +110,6 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
 
     private readonly int keepEnded = 20;
 
-    private readonly int outputLimit = 64 * 1024;
-
     private readonly int tailLines = 8;
 
     private readonly int reportLines = 100;
@@ -92,13 +118,19 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
 
     private readonly TimeSpan batchGrace = TimeSpan.FromMilliseconds(300);
 
-    private int counter;
+    private int counter = issued;
+
+    /// <inheritdoc />
+    public event Action<string, string>? Started;
+
+    /// <inheritdoc />
+    public event Action<PromptTaskEvent>? Ended;
 
     /// <inheritdoc />
     public string StartCommand(string workingFolder, string command, int seconds, string? workspaceFolder = null)
     {
         BackgroundTask task = Register(command);
-        ShellOutput output = new(outputLimit);
+        ShellOutput output = new();
         task.Output = output;
 
         IDisposable held = Hold();
@@ -106,6 +138,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
         try
         {
             Process process = shell.Start(workingFolder, command, workspaceFolder);
+            Started?.Invoke(task.Id, task.Description);
             _ = Run(task, process, output, seconds, held);
         }
         catch
@@ -126,6 +159,8 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
     public string StartHelper(string description, Func<CancellationToken, Task<string>> run)
     {
         BackgroundTask task = Register(description);
+        task.IsHelper = true;
+        Started?.Invoke(task.Id, task.Description);
         _ = Run(task, run);
         return $"Started {task.Id} in the background: a helper works on the task and keeps going while you do other things. {Follow()}";
     }
@@ -209,19 +244,61 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
     }
 
     /// <inheritdoc />
-    public void StopAll()
+    public bool IsBusy
+    {
+        get
+        {
+            lock (gate)
+            {
+                return tasks.Values.Any(task => !task.IsFinished);
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<(string Id, string Description)> StopAll()
     {
         List<BackgroundTask> running;
 
         lock (gate)
         {
-            running = [.. tasks.Values.Where(task => !task.IsFinished)];
+            running = [.. tasks.Values.Where(task => !task.IsEnded)];
         }
 
         foreach (BackgroundTask task in running)
         {
             task.IsStopped = true;
             task.Cancel();
+        }
+
+        return [.. running.OrderBy(task => task.Number).Select(task => (task.Id, task.Description))];
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<string> TakeUnreported()
+    {
+        lock (gate)
+        {
+            List<BackgroundTask> ended = [.. tasks.Values.Where(task => task.IsEnded && !task.IsReported && !task.IsStopped && !task.IsMuted).OrderBy(task => task.Number)];
+
+            foreach (BackgroundTask task in ended)
+            {
+                task.IsReported = true;
+            }
+
+            return [.. ended.Select(task => $"{task.Id} ({Short(task.Description)}) {Result(task)}")];
+        }
+    }
+
+    /// <inheritdoc />
+    public void Mute()
+    {
+        lock (gate)
+        {
+            foreach (BackgroundTask task in tasks.Values.Where(task => task.IsEnded))
+            {
+                task.IsMuted = true;
+            }
         }
     }
 
@@ -288,13 +365,24 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
                 }
 
                 await Task.WhenAny(readers, Task.Delay(TimeSpan.FromSeconds(2), clock));
-                task.Finish(task.IsStopped ? "was stopped" : timedOut ? $"timed out and was stopped (limit {seconds} seconds)" : $"ended with exit code {process.ExitCode}");
+                if (task.IsStopped)
+                {
+                    End(task, "was stopped", PromptTaskOutcome.Stopped);
+                }
+                else if (timedOut)
+                {
+                    End(task, $"timed out and was stopped (limit {seconds} seconds)", PromptTaskOutcome.TimedOut);
+                }
+                else
+                {
+                    End(task, $"ended with exit code {process.ExitCode}", PromptTaskOutcome.Finished, process.ExitCode);
+                }
             }
             catch (Exception exception) when (exception is InvalidOperationException or IOException)
             {
                 shell.Stop(process);
                 output.Add(exception.Message);
-                task.Finish("failed");
+                End(task, "failed", PromptTaskOutcome.Failed);
             }
         }
     }
@@ -305,17 +393,48 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
         {
             string result = await Task.Run(() => run(task.Source.Token), CancellationToken.None);
             task.Result = result;
-            task.Finish("finished");
+            End(task, "finished", PromptTaskOutcome.Finished);
         }
         catch (OperationCanceledException)
         {
-            task.Finish("was stopped");
+            End(task, "was stopped", PromptTaskOutcome.Stopped);
         }
         catch (Exception exception)
         {
             task.Result = exception.Message;
-            task.Finish("failed");
+            End(task, "failed", PromptTaskOutcome.Failed);
         }
+    }
+
+    // The handlers have run by the time a wait for the task returns, so that a session tells of the end before it is disposed of.
+    private void End(BackgroundTask task, string said, PromptTaskOutcome outcome, int? exitCode = null)
+    {
+        if (!task.Finish(said))
+        {
+            return;
+        }
+
+        try
+        {
+            Ended?.Invoke(new PromptTaskEvent { Id = task.Id, Description = task.Description, IsHelper = task.IsHelper, Outcome = outcome, ExitCode = exitCode });
+        }
+        finally
+        {
+            task.Completion.TrySetResult();
+        }
+    }
+
+    private string Result(BackgroundTask task)
+    {
+        string body = task.Output is { } output ? output.Tail(reportLines) : task.Result ?? string.Empty;
+        string cut = task.Output is { IsCut: true } ? " The middle of its output was not kept." : string.Empty;
+        return $"{task.Outcome} after {Span(task.Elapsed)}.{cut}{(body.Length == 0 ? string.Empty : $"\n{body}")}";
+    }
+
+    private string Short(string description)
+    {
+        string line = description.ReplaceLineEndings(" ");
+        return line[..Math.Min(80, line.Length)];
     }
 
     private List<BackgroundTask> Select(IReadOnlyList<string>? ids)
@@ -365,9 +484,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
         foreach (BackgroundTask task in watched.Where(task => task.IsFinished && !task.IsReported))
         {
             task.IsReported = true;
-            string body = task.Output is { } output ? output.Tail(reportLines) : task.Result ?? string.Empty;
-            string cut = task.Output is { IsCut: true } ? " The output reached its limit." : string.Empty;
-            parts.Add($"{task.Id} {task.Outcome} after {Span(task.Elapsed)}.{cut}{(body.Length == 0 ? string.Empty : $"\n{body}")}");
+            parts.Add($"{task.Id} {Result(task)}");
         }
 
         bool timedOut = parts.Count == 0;
@@ -375,8 +492,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
         foreach (BackgroundTask task in watched.Where(task => !task.IsFinished))
         {
             string last = task.Output is { } output ? output.Tail(tailLines) : string.Empty;
-            string described = task.Description.ReplaceLineEndings(" ");
-            parts.Add($"{task.Id} is still running after {Span(task.Elapsed)} ({described[..Math.Min(80, described.Length)]}).{(last.Length == 0 ? string.Empty : $" Latest output:\n{last}")}");
+            parts.Add($"{task.Id} is still running after {Span(task.Elapsed)} ({Short(task.Description)}).{(last.Length == 0 ? string.Empty : $" Latest output:\n{last}")}");
         }
 
         string report = parts.Count == 0 ? "Nothing new: every task you asked about was already reported." : string.Join("\n\n", parts);
@@ -417,6 +533,12 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
 
         public bool IsReported { get; set; }
 
+        public bool IsMuted { get; set; }
+
+        public bool IsHelper { get; set; }
+
+        public bool IsEnded => ended is not null;
+
         public Action? OnCancel { get; set; }
 
         public CancellationTokenSource Source { get; } = new();
@@ -436,20 +558,20 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
             OnCancel?.Invoke();
         }
 
-        public void Finish(string outcome)
+        // The completion is set by the caller, once the end was told of.
+        public bool Finish(string outcome)
         {
             lock (sync)
             {
-                if (IsFinished)
+                if (IsEnded)
                 {
-                    return;
+                    return false;
                 }
 
                 Outcome = outcome;
                 ended = clock.GetUtcNow();
+                return true;
             }
-
-            Completion.TrySetResult();
         }
     }
 }

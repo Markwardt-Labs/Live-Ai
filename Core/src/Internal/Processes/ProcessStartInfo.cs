@@ -6,9 +6,11 @@ namespace Markwardt.LiveAi;
 internal static class ProcessStartInfoExtensions
 {
     // Waits in this program's group, so that what a terminal sends the program is still passed down, while nothing the child sends reaches back up.
+    // Given an owner, it ends the child's group once that is no longer its parent: asked first, and by force a second later.
     private static readonly string waiter = """
         use POSIX ();
         delete $ENV{PERL_BADLANG} if shift;
+        my $owner = shift;
         my $pid = fork // die "fork: $!\n";
         if (!$pid) {
             POSIX::setsid();
@@ -19,11 +21,29 @@ internal static class ProcessStartInfoExtensions
         for my $signal (qw(HUP INT QUIT TERM)) {
             $SIG{$signal} = sub { kill $signal, -$pid or kill $signal, $pid };
         }
+        if ($owner) {
+            my $asked;
+            $SIG{ALRM} = sub {
+                if (getppid != $owner) {
+                    my $signal = $asked++ ? 'KILL' : 'TERM';
+                    kill $signal, -$pid or kill $signal, $pid;
+                }
+                alarm 1;
+            };
+            alarm 1;
+        }
         close STDIN;
         close STDOUT;
         close STDERR;
         waitpid $pid, 0;
-        exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+        my $status = $?;
+        if ($owner) {
+            alarm 0;
+            # A program may end by itself as its owner dies, which shows a moment after its input closes, and leave what it started.
+            select(undef, undef, undef, 0.2) if kill 0, -$pid;
+            kill 'KILL', -$pid if getppid != $owner;
+        }
+        exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
         """;
 
     extension(ProcessStartInfo start)
@@ -33,11 +53,13 @@ internal static class ProcessStartInfoExtensions
         /// </summary>
         /// <remarks>
         /// Outside Windows the program runs in a session of its own, below a process that waits for it: Perl, which also passes the signals that end a program on to it, or else the shell with <c>setsid</c>, which does not. On Windows it gets a hidden console of its own. A program that cannot be found, or a system with neither Perl nor <c>setsid</c>, is left as it is.
+        /// <para>With <paramref name="isTied" />, the program also ends when this one is gone, however it went: Perl notices that and ends the program's whole group, and on Windows the caller puts the started process in a <see cref="IProcessJob" /> instead. A system without Perl has no such safeguard.</para>
         /// </remarks>
+        /// <param name="isTied">Whether the program may not outlive this one.</param>
         /// <param name="perl">The path of Perl.</param>
         /// <param name="setsid">The path of <c>setsid</c>.</param>
         /// <returns>The same start information.</returns>
-        public ProcessStartInfo Apart(string perl = "/usr/bin/perl", string setsid = "/usr/bin/setsid")
+        public ProcessStartInfo Apart(bool isTied = false, string perl = "/usr/bin/perl", string setsid = "/usr/bin/setsid")
         {
             if (OperatingSystem.IsWindows())
             {
@@ -55,7 +77,7 @@ internal static class ProcessStartInfoExtensions
             {
                 // Perl complains about an unusable locale on the error output of the command; the mark has it removed again.
                 bool quiet = start.Environment.TryAdd("PERL_BADLANG", "0");
-                Wrap(start, perl, ["-e", waiter, "--", quiet ? "1" : "0", program]);
+                Wrap(start, perl, ["-e", waiter, "--", quiet ? "1" : "0", (isTied ? Environment.ProcessId : 0).ToString(CultureInfo.InvariantCulture), program]);
             }
             else if (IsExecutable(setsid))
             {

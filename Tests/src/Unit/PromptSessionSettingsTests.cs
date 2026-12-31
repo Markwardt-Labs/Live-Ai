@@ -64,11 +64,12 @@ public sealed class PromptSessionSettingsTests
         settings.IsShellAllowed = true;
         settings.IsSystemAccessAllowed = true;
         settings.IsWebAllowed = true;
-        settings.Asker = (_, _) => Task.FromResult(string.Empty);
+        settings.Asker = (_, _) => Task.FromResult(new PromptAnswer());
+        settings.Search = Mock.Of<IPromptSearch>();
         settings.IsImageGenerationAllowed = true;
         settings.Instructions = "y";
 
-        Assert.Equal(8, changes);
+        Assert.Equal(9, changes);
     }
 
     [Fact]
@@ -89,13 +90,26 @@ public sealed class PromptSessionSettingsTests
     {
         PromptSessionSettings settings = Settings();
         PromptSessionSettings other = Settings();
-        PromptAsker asker = (_, _) => Task.FromResult("yes");
+        PromptAsker asker = (_, _) => Task.FromResult(PromptAnswer.Write("yes"));
 
         settings.Asker = asker;
         settings.Snapshot().CopyTo(other);
 
         Assert.Same(asker, settings.Snapshot().Asker);
         Assert.Same(asker, other.Asker);
+    }
+
+    [Fact]
+    public void TheSearchIsPartOfTheSnapshotAndIsCopiedToAnotherConfiguration()
+    {
+        PromptSessionSettings settings = Settings();
+        PromptSessionSettings other = Settings();
+        IPromptSearch search = Mock.Of<IPromptSearch>();
+
+        settings.Search = search;
+        settings.Snapshot().CopyTo(other);
+
+        Assert.Same(search, other.Search);
     }
 
     [Fact]
@@ -306,4 +320,43 @@ public sealed class PromptSessionSettingsTests
         Assert.Equal(400, settings.McpServers.Count);
     }
 
+
+    [Fact]
+    public void Helpers_AreRefusedWithABadOrRepeatedNameOrABlankDescription()
+    {
+        PromptSessionSettings settings = new(new PromptSessionRecordBuilder().Build(Mock.Of<IPromptEngine>()), []);
+        PromptHelper helper = new() { Name = "reviewer", Description = "Checks", Setup = new CodexSetup() };
+
+        Assert.Throws<ArgumentException>(() => settings.Helpers = [helper with { Name = "a b" }]);
+        Assert.Throws<ArgumentException>(() => settings.Helpers = [helper, helper with { Name = "REVIEWER" }]);
+        Assert.Throws<ArgumentException>(() => settings.Helpers = [helper with { Description = " " }]);
+        Assert.Throws<ArgumentNullException>(() => settings.Helpers = null!);
+        Assert.Throws<ArgumentOutOfRangeException>(() => settings.Delegation = (PromptDelegation)9);
+        Assert.Empty(settings.Helpers);
+        Assert.Equal(PromptDelegation.Open, settings.Delegation);
+    }
+
+    [Fact]
+    public void Helpers_AreTakenAsTheyAreWhenAssignedAndCopiedToABranch()
+    {
+        PromptSessionSettings settings = new(new PromptSessionRecordBuilder().Build(Mock.Of<IPromptEngine>()), []);
+        PromptSessionSettings branch = new(new PromptSessionRecordBuilder().Build(Mock.Of<IPromptEngine>()), []);
+        List<PromptHelper> given = [new() { Name = "reviewer", Description = "Checks", Setup = new CodexSetup() }];
+        settings.Helpers = given;
+        settings.Delegation = PromptDelegation.ChoicesOnly;
+        given.Clear();
+
+        settings.Snapshot().CopyTo(branch);
+
+        Assert.Equal("reviewer", Assert.Single(branch.Helpers).Name);
+        Assert.Equal(PromptDelegation.ChoicesOnly, branch.Delegation);
+    }
+
+    [Fact]
+    public void Helper_PrintedHidesTheKeyOfItsSetup()
+    {
+        PromptHelper helper = new() { Name = "reviewer", Description = "Checks", Setup = new ClaudeSetup { ApiKey = "secret-key" } };
+
+        Assert.DoesNotContain("secret-key", helper.ToString(), StringComparison.Ordinal);
+    }
 }

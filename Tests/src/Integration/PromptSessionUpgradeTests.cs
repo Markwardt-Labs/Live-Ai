@@ -60,6 +60,6 @@ public sealed class PromptSessionUpgradeTests : IDisposable
         await (await prompter.Create(new ClaudeSetup { WorkspacePath = temp.Combine("app") })).DisposeAsync();
 
         Assert.Empty(Directory.GetFiles(temp.Combine("Sessions"), "*.bak"));
-        Assert.Equal(5, JsonNode.Parse(await File.ReadAllTextAsync(Directory.GetFiles(temp.Combine("Sessions"), "*.json").Single()))!["version"]!.GetValue<int>());
+        Assert.Equal(6, JsonNode.Parse(await File.ReadAllTextAsync(Directory.GetFiles(temp.Combine("Sessions"), "*.json").Single()))!["version"]!.GetValue<int>());
     }
 }

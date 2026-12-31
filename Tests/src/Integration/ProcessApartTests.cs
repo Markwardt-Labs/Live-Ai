@@ -100,7 +100,7 @@ public sealed class ProcessApartTests : IDisposable
     {
         string program = temp.Script("tool", "true");
 
-        ProcessStartInfo start = new ProcessStartInfo(program).Apart(temp.Combine("no-perl"), temp.Combine("no-setsid"));
+        ProcessStartInfo start = new ProcessStartInfo(program).Apart(perl: temp.Combine("no-perl"), setsid: temp.Combine("no-setsid"));
 
         Assert.Equal(program, start.FileName);
         Assert.Empty(start.ArgumentList);

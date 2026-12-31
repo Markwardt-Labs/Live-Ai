@@ -9,7 +9,7 @@ public sealed class PromptEngineTests
         CodexEngine codex = new("/nonexistent/codex", Path.Combine(Path.GetTempPath(), "liveai-codex-tests"));
 
         Assert.Equal(("Claude Code", "claude"), (claude.Identifier, (await claude.CreateTestStart(null)).FileName));
-        Assert.Equal(("Codex", "/nonexistent/codex"), (codex.Identifier, (await codex.CreateTestStart(null)).FileName));
+        Assert.Equal(("Codex", "/nonexistent/codex"), (codex.Identifier, codex.CreatePersistentStart(await codex.CreateTest(null)).FileName));
     }
 
     [Fact]
@@ -17,9 +17,9 @@ public sealed class PromptEngineTests
     {
         IPromptEngine claude = new ClaudeEngine("my-claude", "/claude");
         string state = Path.Combine(Path.GetTempPath(), "liveai-codex-tests");
-        IPromptEngine codex = new CodexEngine("my-codex", state);
+        CodexEngine codex = new("my-codex", state);
         ProcessStartInfo claudeStart = await claude.CreateTestStart(null);
-        ProcessStartInfo codexStart = await codex.CreateTestStart(null);
+        ProcessStartInfo codexStart = codex.CreatePersistentStart(await codex.CreateTest(null));
 
         Assert.Equal(("my-claude", "/claude"), (claudeStart.FileName, claudeStart.Environment["CLAUDE_CONFIG_DIR"]));
         Assert.Equal(("my-codex", Path.Combine(state, "liveai")), (codexStart.FileName, codexStart.Environment["CODEX_HOME"]));

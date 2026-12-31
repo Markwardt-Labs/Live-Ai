@@ -7,6 +7,7 @@ namespace Markwardt.LiveAi;
 [JsonDerivedType(typeof(ClaudeSetup), "claude")]
 [JsonDerivedType(typeof(CodexSetup), "codex")]
 [JsonDerivedType(typeof(LocalSetup), "local")]
+[JsonDerivedType(typeof(CopilotSetup), "copilot")]
 public abstract record PromptSetup
 {
     private protected PromptSetup()

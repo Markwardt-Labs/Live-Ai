@@ -25,7 +25,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     private OpenCodeEngine Engine(IEnumerable<OpenCodeModelProvider>? providers = null, string? export = null, string? fork = null, string? command = null)
-        => new(command ?? fake.Script(server, export: export, fork: fork), [], providers) { ConnectWait = TimeSpan.FromSeconds(3), PollInterval = TimeSpan.FromMilliseconds(20) };
+        => new(command ?? fake.Script(server, export: export, fork: fork), [], providers) { ConnectWait = TimeSpan.FromSeconds(3), PollInterval = TimeSpan.FromMilliseconds(20), RegisterWait = TimeSpan.Zero };
 
     private IPromptToolService Service(OpenCodeEngine engine)
         => TestServices.Make(engine, temp.Combine("data"));
@@ -63,6 +63,27 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
 
         Assert.Equal<PromptEvent>([new PromptDeltaEvent { Text = "hello" }, new PromptDeltaEvent { Text = " world" }, new PromptMessageEvent { Text = "hello world" }, new PromptUsageEvent { Usage = new PromptUsage { InputTokens = 10, OutputTokens = 5 } }], events);
         Assert.Equal("hi", Assert.Single(server.Bodies("POST", "/api/session/ses_fake/prompt")).GetProperty("text").GetString());
+    }
+
+    [Fact]
+    public async Task TheFirstPromptIsSentOnlyOnceTheToolsHadTimeToBeOffered()
+    {
+        server.OnPrompt = _ => server.Reply("ok");
+        OpenCodeEngine engine = new(fake.Script(server), [], null) { PollInterval = TimeSpan.FromMilliseconds(20), RegisterWait = TimeSpan.FromMilliseconds(400) };
+        await using IPromptSession session = await Service(engine).Create(new PromptToolServiceOptions { WorkspacePath = temp.Path });
+        Stopwatch watch = Stopwatch.StartNew();
+
+        await session.Request("hi");
+
+        Assert.True(watch.Elapsed >= TimeSpan.FromMilliseconds(390));
+    }
+
+    [Fact]
+    public async Task TheHistoryOfAConversationThatIsGoneIsEmpty()
+    {
+        OpenCodeEngine engine = Engine(command: temp.Script("opencode-gone", "echo 'Session not found: ses_gone' >&2\nexit 1"));
+
+        Assert.Empty(await engine.ReadHistory("ses_gone").ToListAsync());
     }
 
     [Fact]
@@ -233,14 +254,30 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task AModelThatKeepsRetryingFailsTheRequestAtTheFirstRetryAndStopsTheWork()
+    public async Task ARetryIsReportedAndTheWorkGoesOnToItsAnswer()
     {
-        server.OnPrompt = _ => [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.retry.scheduled", new { attempt = 2, error = new { type = "provider.internal", message = "model exploded", status = 500 } }), FakeOpenCodeServer.Step.Interrupted()];
+        server.OnPrompt = _ => [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.retry.scheduled", new { attempt = 2, error = new { type = "provider.internal", message = "overloaded", status = 503 } }), .. server.Reply("done").Skip(1)];
+        await using IPromptSession session = await Create();
+
+        List<PromptEvent> events = await session.EventList("go");
+
+        PromptRetryEvent retry = Assert.Single(events.OfType<PromptRetryEvent>());
+        Assert.Equal((1, null, PromptFailureKind.Overloaded), (retry.Attempt, retry.MostAttempts, retry.Failure.Kind));
+        Assert.Equal("done", Assert.Single(events.OfType<PromptMessageEvent>()).Text);
+        Assert.DoesNotContain(server.Requests, request => request.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("provider.auth", 401, PromptFailureKind.Authentication)]
+    [InlineData("provider.quota", 429, PromptFailureKind.UsageLimit)]
+    public async Task ARetryThatCannotHelpFailsTheRequestAtOnceAndStopsTheWork(string type, int status, PromptFailureKind kind)
+    {
+        server.OnPrompt = _ => [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.retry.scheduled", new { attempt = 2, error = new { type, message = "no", status } }), FakeOpenCodeServer.Step.Interrupted()];
         await using IPromptSession session = await Create();
 
         PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
 
-        Assert.Equal("model exploded", exception.Message);
+        Assert.Equal(("no", kind), (exception.Message, exception.Failure.Kind));
         Assert.Single(server.Requests, request => request is { Method: "POST", Path: "/api/session/ses_fake/interrupt" });
     }
 
@@ -397,6 +434,61 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         Assert.Contains("be quick", prompts[1].GetProperty("text").GetString());
         await recorder.Until(values => values.OfType<PromptMessageEvent>().Any());
         Assert.Equal("both done", recorder.Values.OfType<PromptMessageEvent>().Single().Text);
+    }
+
+    private bool Withdrawn(string id)
+        => server.Requests.Any(request => request.Method == "DELETE" && request.Path == $"/api/session/ses_fake/inbox/{id}");
+
+    [Fact]
+    public async Task SteeredInputThatAnInterruptOvertakes_IsTakenFromTheInboxAndRunsAsTheNextWork()
+    {
+        server.DeliversSteered = false;
+        server.OnPrompt = body => body.GetProperty("text").GetString()!.EndsWith("first", StringComparison.Ordinal) ? [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), Tokens(), FakeOpenCodeServer.Step.Interrupted()] : server.Reply("done");
+        await using IPromptSession session = await Create();
+        await session.Send("first");
+        await WaitFor(() => Prompted(1));
+        await session.Send("second");
+
+        Assert.True(await session.Interrupt());
+        await WaitFor(() => Prompted(3) && session.State == PromptSessionState.Waiting);
+
+        Assert.True(Withdrawn("msg_2"));
+        Assert.EndsWith("second", server.Bodies("POST", "/api/session/ses_fake/prompt")[^1].GetProperty("text").GetString());
+        Assert.Equal(new PromptUsage { InputTokens = 20, OutputTokens = 10 }, session.Usage);
+    }
+
+    [Fact]
+    public async Task SteeredInputThatAFailureOvertakes_IsTakenFromTheInboxAndRunsAsTheNextWork()
+    {
+        server.DeliversSteered = false;
+        server.OnPrompt = body => body.GetProperty("text").GetString()!.EndsWith("first", StringComparison.Ordinal) ? [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), Tokens(), FakeOpenCodeServer.Step.Steered("session.execution.failed", new { error = new { message = "boom" } })] : server.Reply("done");
+        await using IPromptSession session = await Create();
+        await session.Send("first");
+        await WaitFor(() => Prompted(1));
+
+        await session.Send("second");
+        await WaitFor(() => Prompted(3) && session.State == PromptSessionState.Waiting);
+
+        Assert.True(Withdrawn("msg_2"));
+        Assert.EndsWith("second", server.Bodies("POST", "/api/session/ses_fake/prompt")[^1].GetProperty("text").GetString());
+        Assert.Equal(new PromptUsage { InputTokens = 20, OutputTokens = 10 }, session.Usage);
+    }
+
+    [Fact]
+    public async Task OpeningAStoredSession_DropsWhatAnEarlierServerLeftInItsInbox()
+    {
+        server.OnPrompt = _ => server.Reply("ok");
+        IPromptToolService service = Service(Engine());
+        IPromptSession first = await service.Create(new PromptToolServiceOptions { WorkspacePath = temp.Path });
+        await first.Request("one");
+        string id = first.Id;
+        await first.DisposeAsync();
+        server.Inbox = ["msg_left"];
+
+        await using IPromptSession loaded = await service.Load(id);
+        await loaded.Request("two");
+
+        Assert.True(Withdrawn("msg_left"));
     }
 
     [Fact]

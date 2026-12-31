@@ -47,7 +47,7 @@ public sealed record PromptTool
     public required JsonElement InputSchema { get; init; }
 
     /// <summary>
-    /// Gets the function that runs the tool, from the arguments the AI gave (an object that is only valid during the call) to the text it gets back. An exception becomes an error result that the AI sees, so it can react.
+    /// Gets the function that runs the tool, from the arguments the AI gave (an object that is only valid during the call) to the text it gets back. An exception becomes an error result that the AI sees, so it can react. The token is this call's own: it is cancelled when the tool cancels the call, when the session is interrupted and when the prompt ends, after which the call is answered as an error whether or not the function has stopped.
     /// </summary>
     public required Func<JsonElement, CancellationToken, Task<string>> Handler { get; init; }
 

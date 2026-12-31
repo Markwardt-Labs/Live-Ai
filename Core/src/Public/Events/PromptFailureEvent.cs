@@ -8,7 +8,12 @@ public sealed record PromptFailureEvent : PromptEvent
     /// <summary>
     /// Gets what went wrong.
     /// </summary>
-    public required string Message { get; init; }
+    public required PromptFailure Failure { get; init; }
+
+    /// <summary>
+    /// Gets what went wrong, as text.
+    /// </summary>
+    public string Message => Failure.Message;
 
     /// <summary>
     /// Gets the exception behind the failure.

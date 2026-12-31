@@ -6,6 +6,11 @@ namespace Markwardt.LiveAi;
 internal sealed record PromptInput
 {
     /// <summary>
+    /// Gets the identifier by which the process reports, with a <see cref="PromptEngineEventKind.Read" /> event, that the tool has recorded the input, or <see langword="null" /> when no report is wanted.
+    /// </summary>
+    public string? Id { get; init; }
+
+    /// <summary>
     /// Gets the text of the prompt.
     /// </summary>
     public required string Text { get; init; }

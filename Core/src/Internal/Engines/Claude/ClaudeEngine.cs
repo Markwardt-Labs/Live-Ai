@@ -11,6 +11,8 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
     private readonly PromptNotices notices = new();
 
+    private IPromptToolVersion? version;
+
     private readonly IConfinement confinement = new Confinement();
     private readonly IClaudeMemory memory = new ClaudeMemory();
 
@@ -22,6 +24,16 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     /// Gets how long a listing of the models waits for the tool before it gives none.
     /// </summary>
     internal TimeSpan ModelsTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Gets the variables of the application that Claude Code is not given.
+    /// </summary>
+    internal IToolVariables Variables { get; init; } = new ClaudeVariables();
+
+    /// <summary>
+    /// Gets the address the API is at, or <see langword="null" /> for the usual one.
+    /// </summary>
+    internal Uri? BaseUrl { get; init; }
 
     /// <inheritdoc />
     public string Identifier => "Claude Code";
@@ -44,10 +56,26 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     /// <inheritdoc />
     public bool NativeSearch => true;
 
+    /// <inheritdoc />
+    public bool TimesRetriesFromLatest => true;
+
     /// <summary>
     /// Gets the line that makes the process stop what it is doing and wait for the next prompt.
     /// </summary>
     public string? InterruptFrame => """{"type":"control_request","request_id":"liveai-interrupt","request":{"subtype":"interrupt"}}""";
+
+    /// <inheritdoc />
+    public PromptToolSupport? Support { get; } = new() { Lowest = new(2, 1, 355), Tested = new(2, 1, 358) };
+
+    /// <inheritdoc />
+    public Task<Version?> ReadVersion(bool fresh = false, CancellationToken cancellation = default)
+        => (version ??= new PromptToolVersion(Identifier, () =>
+        {
+            ProcessStartInfo start = NewStart(Path.GetTempPath());
+            start.ArgumentList.Add("--version");
+            Configure(start, null);
+            return start;
+        })).Read(fresh, cancellation);
 
     /// <inheritdoc />
     public bool HasSession(string aiSessionId)
@@ -75,7 +103,8 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
     /// <inheritdoc />
     public string Frame(PromptInput input)
-        => new JsonObject
+    {
+        JsonObject frame = new()
         {
             ["type"] = "user",
             ["message"] = new JsonObject
@@ -85,7 +114,16 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
                     ? input.Text
                     : new JsonArray([.. input.Notes.Select(note => new JsonObject { ["type"] = "text", ["text"] = Reminder(note) }), .. input.Attachments.Select(Block), new JsonObject { ["type"] = "text", ["text"] = input.Text }])
             }
-        }.ToJsonString();
+        };
+
+        // The tool repeats the identifier when it records the message.
+        if (input.Id is not null)
+        {
+            frame["uuid"] = input.Id;
+        }
+
+        return frame.ToJsonString();
+    }
 
     /// <inheritdoc />
     public string Plain(PromptInput input)
@@ -124,8 +162,20 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
             return await Branch(source, null, cancellation);
         }
 
+        return await Copy(source.WorkingFolder, origin, line => Stamp(line).Time >= before, null, cancellation) ?? new PromptBranch();
+    }
+
+    /// <inheritdoc />
+    public async Task<PromptBranch> Materialize(PromptEngineStart source, CancellationToken cancellation = default)
+        => source.AiSessionId is null && source.ForkedFrom is { } origin && await Copy(source.WorkingFolder, origin, _ => false, source.ForkedAt, cancellation) is { } copy
+            ? copy
+            : new PromptBranch { AiSessionId = source.AiSessionId, ForkedFrom = source.ForkedFrom, ForkedAt = source.ForkedAt };
+
+    // Copies a stored conversation up to a place as one of its own, or gives nothing when the AI had said nothing by then.
+    private async Task<PromptBranch?> Copy(string workingFolder, string origin, Func<string, bool> stops, string? through, CancellationToken cancellation)
+    {
         // A session that was moved leaves older copies behind, so the one of the folder it works in comes first.
-        string current = Path.Combine(ProjectFolder(source.WorkingFolder), $"{origin}.jsonl");
+        string current = Path.Combine(ProjectFolder(workingFolder), $"{origin}.jsonl");
         string path = File.Exists(current) ? current : Find(origin) ?? throw new PromptSessionException($"The Claude Code session {origin} to branch from was not found.");
         string id = Guid.NewGuid().ToString();
         List<string> kept = [];
@@ -137,25 +187,28 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
             while (await reader.ReadLineAsync(cancellation) is { } line)
             {
-                (bool whole, DateTimeOffset? time) = Stamp(line);
-
-                if (time >= before)
+                if (stops(line))
                 {
                     break;
                 }
 
                 // A line that is still being written is not part of the conversation yet.
-                if (whole)
+                if (Stamp(line).Whole)
                 {
                     answered |= Message(line) is { Answer: true };
                     kept.Add(line.Replace($"\"sessionId\":\"{origin}\"", $"\"sessionId\":\"{id}\"", StringComparison.Ordinal));
+
+                    if (through is not null && line.Contains($"\"uuid\":\"{through}\"", StringComparison.Ordinal))
+                    {
+                        break;
+                    }
                 }
             }
         }
 
         if (!answered)
         {
-            return new PromptBranch();
+            return null;
         }
 
         string folder = Path.GetDirectoryName(path)!;
@@ -231,15 +284,50 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
         using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
+        // Read from the newest, so a thinking block that may be a note waits for the block before it to show whether it is one.
+        (string Kind, string? Message) newer = default;
+        (PromptHistoryEntry Entry, string Message)? note = null;
+
         await foreach ((long offset, string line) in new ReverseLineReader().Read(stream, cancellation))
         {
-            IReadOnlyList<PromptHistoryEntry> entries = [.. Entries(line)];
+            IReadOnlyList<(string Kind, string? Message, PromptHistoryEntry? Entry, string? Thought)> blocks = Stored(line);
 
-            for (int index = entries.Count - 1; index >= 0; index--)
+            for (int index = blocks.Count - 1; index >= 0; index--)
             {
-                yield return entries[index] with { Point = new PromptHistoryPoint(offset, index) };
+                (string kind, string? message, PromptHistoryEntry? entry, string? thought) = blocks[index];
+
+                if (note is { } waiting)
+                {
+                    note = null;
+
+                    if (kind == "thinking" && message == waiting.Message)
+                    {
+                        yield return waiting.Entry;
+                    }
+                }
+
+                PromptHistoryPoint point = new(offset, index);
+
+                if (thought is not null && message is not null && newer.Kind == "tool_use" && newer.Message == message)
+                {
+                    note = (new PromptHistoryEntry { Event = new PromptMessageEvent { Text = thought }, Time = Stamp(line).Time, Point = point }, message);
+                }
+
+                newer = (kind, message);
+
+                if (entry is not null)
+                {
+                    yield return entry with { Point = point };
+                }
             }
         }
+    }
+
+    /// <inheritdoc />
+    public Func<string, IReadOnlyList<PromptEngineEvent>> CreateReader()
+    {
+        IClaudeThinking thinking = new ClaudeThinking(notices);
+        return line => thinking.Apply(line, Parse(line));
     }
 
     /// <inheritdoc />
@@ -259,6 +347,9 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
             switch (type.GetString())
             {
+                // The tool words an error of the API as if the AI said it. The result that follows reports the failure.
+                case "assistant" when main && IsApiError(root):
+                    return Conversation(root);
                 case "assistant" when main:
                     return [.. Conversation(root), .. Blocks(root.GetProperty("message").GetProperty("content"))];
                 case "stream_event" when main && Starts(root):
@@ -271,10 +362,25 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
                     return [Event(reasoning)];
                 case "system" when root.TryGetProperty("subtype", out JsonElement subtype) && subtype.GetString() == "status" && root.TryGetProperty("status", out JsonElement status) && status.GetString() == "compacting":
                     return [Event(new PromptNoticeEvent { Text = notices.Compacting })];
-                case "rate_limit_event" when root.TryGetProperty("rate_limit_info", out JsonElement info) && Windows(info) is { } windows:
-                    return [Event(new PromptWindowsEvent { Windows = windows })];
+                case "system" when Value(root, "subtype") == "status" && Value(root, "compact_result") == "failed":
+                    string reason = Value(root, "compact_error") ?? "Claude Code could not compact the conversation.";
+                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Uncompacted, Text = reason, Failure = new PromptFailure { Kind = PromptFailureKind.Unknown, Message = reason } }];
+                case "system" when Value(root, "subtype") == "api_retry":
+                    return [Event(Retry(root))];
+                case "system" when Value(root, "subtype") == "model_refusal_fallback" && Value(root, "scope") != "local" && Value(root, "fallback_model") is { } fallback:
+                    return [Event(new PromptModelChangedEvent { From = Value(root, "original_model"), To = fallback, Reason = "refusal" })];
+                case "system" when Value(root, "subtype") == "informational" && root.TryGetProperty("model_restriction", out JsonElement restriction) && Value(restriction, "effective_model") is { } effective:
+                    return [Event(new PromptModelChangedEvent { From = Value(restriction, "requested_model"), To = effective, Reason = "restriction" })];
+                case "rate_limit_event" when root.TryGetProperty("rate_limit_info", out JsonElement info):
+                    PromptEngineEvent[] windowed = Windows(info) is { } windows ? [Event(new PromptWindowsEvent { Windows = windows })] : [];
+                    return Value(info, "status") is { } allowed ? [.. windowed, new PromptEngineEvent { Kind = PromptEngineEventKind.Limited, Failure = allowed == "rejected" ? new PromptFailure { Kind = PromptFailureKind.UsageLimit, Message = "The usage limit is reached.", ResetsAt = Reset(info) } : null }] : windowed;
+                // Claude Code gave up on the schema by itself, which the session handles as it does any wrong answer.
+                case "result" when Value(root, "terminal_reason") == "structured_output_retry_exhausted" || Value(root, "subtype") == "error_max_structured_output_retries":
+                    return [.. Conversation(root), .. Usage(root) is { } wasted ? (PromptEngineEvent[])[Event(new PromptUsageEvent { Usage = wasted })] : [], new PromptEngineEvent { Kind = PromptEngineEventKind.Finished }];
                 case "result" when root.TryGetProperty("is_error", out JsonElement error) && error.ValueKind == JsonValueKind.True:
-                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = Failure(root) }];
+                    PromptFailure cause = Failure(root);
+                    PromptEngineEvent failure = new() { Kind = PromptEngineEventKind.Failed, Text = cause.Message, Failure = cause };
+                    return Usage(root) is { } spent && (spent.InputTokens > 0 || spent.CachedInputTokens > 0 || spent.OutputTokens > 0) ? [Event(new PromptUsageEvent { Usage = spent }), failure] : [failure];
                 case "result":
                     List<PromptEngineEvent> events = [.. Conversation(root)];
 
@@ -307,7 +413,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     /// <returns>The session, the week and the week of each single model the plan limits.</returns>
     /// <exception cref="PromptSessionException">The tool reported no limits (an API key has none), did not answer in time or could not be started.</exception>
     public Task<IReadOnlyList<PromptWindow>> GetWindows(CancellationToken cancellation = default)
-        => new ClaudeUsage(command, configFolder).Read(cancellation);
+        => new ClaudeUsage(command, configFolder, Variables, BaseUrl).Read(cancellation);
 
     /// <summary>
     /// Lists the models of Claude Code, as the tool itself reports them to a client (the same list its model picker shows, with the effort levels each model accepts). The pinned versions it lists are included, and its own <c>default</c> entry is not, since it is a name for one of the others.
@@ -322,7 +428,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
         try
         {
-            ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
+            ProcessStartInfo start = NewStart(Path.GetTempPath());
 
             foreach (string argument in (string[])["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", .. access])
             {
@@ -359,7 +465,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     /// <inheritdoc />
     public Task<ProcessStartInfo> CreateTestStart(string? apiKey, CancellationToken cancellation = default)
     {
-        ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
+        ProcessStartInfo start = NewStart(Path.GetTempPath());
 
         foreach (string argument in (string[])["-p", "--output-format", "stream-json", "--verbose", "--model", "haiku", "--effort", "low", "--strict-mcp-config", "--no-session-persistence", "--system-prompt", "Be terse.", .. access])
         {
@@ -380,7 +486,21 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         if (apiKey is not null)
         {
             start.Environment["ANTHROPIC_API_KEY"] = apiKey;
+            // A key in the user's settings would otherwise replace this one. Never without a key, as it also turns the subscription's sign in off.
+            start.Environment["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] = "1";
         }
+
+        if (BaseUrl is not null)
+        {
+            start.Environment["ANTHROPIC_BASE_URL"] = BaseUrl.AbsoluteUri.TrimEnd('/');
+        }
+    }
+
+    private ProcessStartInfo NewStart(string workingDirectory)
+    {
+        ProcessStartInfo start = new(command) { WorkingDirectory = workingDirectory };
+        Variables.Remove(start);
+        return start;
     }
 
     private IReadOnlyList<PromptModel>? ReadModels(string line)
@@ -487,19 +607,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         => streamed.ValueKind == JsonValueKind.Object && streamed.TryGetProperty("type", out JsonElement type) && type.GetString() == "content_block_delta" && streamed.TryGetProperty("delta", out JsonElement delta) && delta.ValueKind == JsonValueKind.Object && delta.TryGetProperty("type", out JsonElement kind) && kind.GetString() == "text_delta" && delta.TryGetProperty("text", out JsonElement text) && text.GetString() is { Length: > 0 } written ? written : null;
 
     private PromptEvent? Reasoning(JsonElement streamed)
-    {
-        if (streamed.ValueKind != JsonValueKind.Object || !streamed.TryGetProperty("type", out JsonElement type))
-        {
-            return null;
-        }
-
-        if (type.GetString() == "content_block_start" && streamed.TryGetProperty("content_block", out JsonElement block) && block.ValueKind == JsonValueKind.Object && block.TryGetProperty("type", out JsonElement kind) && kind.GetString() == "thinking")
-        {
-            return new PromptNoticeEvent { Text = notices.Thinking };
-        }
-
-        return type.GetString() == "content_block_delta" && streamed.TryGetProperty("delta", out JsonElement delta) && delta.ValueKind == JsonValueKind.Object && delta.TryGetProperty("type", out JsonElement deltaKind) && deltaKind.GetString() == "thinking_delta" && delta.TryGetProperty("thinking", out JsonElement thought) && thought.GetString() is { Length: > 0 } text ? new PromptThinkingEvent { Text = text } : null;
-    }
+        => streamed.ValueKind == JsonValueKind.Object && streamed.TryGetProperty("type", out JsonElement type) && type.GetString() == "content_block_delta" && streamed.TryGetProperty("delta", out JsonElement delta) && delta.ValueKind == JsonValueKind.Object && delta.TryGetProperty("type", out JsonElement kind) && kind.GetString() == "thinking_delta" && delta.TryGetProperty("thinking", out JsonElement thought) && thought.GetString() is { Length: > 0 } text ? new PromptThinkingEvent { Text = text } : null;
 
     private async Task<string> TurnEnd(string path, long position, CancellationToken cancellation = default)
     {
@@ -550,7 +658,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
             if (type.GetString() == "assistant")
             {
-                return (id, false, true, false);
+                return (id, false, !IsApiError(root), false);
             }
 
             if (type.GetString() == "system")
@@ -609,6 +717,12 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     {
         string name = block.TryGetProperty("name", out JsonElement found) ? found.GetString() ?? string.Empty : string.Empty;
         string[] parts = name.StartsWith("mcp__", StringComparison.Ordinal) ? name.Split("__", 3) : [];
+
+        // Its own web search is reported as the search of every provider is.
+        if (name == "WebSearch")
+        {
+            parts = ["mcp", "liveai", "search_web"];
+        }
 
         return new PromptToolCallEvent
         {
@@ -678,15 +792,15 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         {
             InputTokens = Count(usage, "input_tokens") + Count(usage, "cache_creation_input_tokens"),
             CachedInputTokens = Count(usage, "cache_read_input_tokens"),
-            OutputTokens = Count(usage, "output_tokens"),
-            CostUsd = result.TryGetProperty("total_cost_usd", out JsonElement cost) && cost.ValueKind == JsonValueKind.Number ? cost.GetDecimal() : null
+            OutputTokens = Count(usage, "output_tokens")
         };
     }
 
     private long Count(JsonElement usage, string name)
         => usage.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number ? value.GetInt64() : 0;
 
-    private IEnumerable<PromptHistoryEntry> Entries(string line)
+    // What a stored line holds of the conversation, block by block, with what has no entry of its own too, for what the blocks around it are told by.
+    private IReadOnlyList<(string Kind, string? Message, PromptHistoryEntry? Entry, string? Thought)> Stored(string line)
     {
         try
         {
@@ -696,23 +810,24 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
             if (type == "attachment" && Queued(root) is { } queued)
             {
-                return [queued];
+                return [("input", null, queued, null)];
             }
 
-            if (type is not ("user" or "assistant") || root.TryGetProperty("isSidechain", out JsonElement side) && side.ValueKind == JsonValueKind.True || root.TryGetProperty("isMeta", out JsonElement meta) && meta.ValueKind == JsonValueKind.True || !root.TryGetProperty("message", out JsonElement message) || !message.TryGetProperty("content", out JsonElement content))
+            if (type is not ("user" or "assistant") || IsApiError(root) || root.TryGetProperty("isSidechain", out JsonElement side) && side.ValueKind == JsonValueKind.True || root.TryGetProperty("isMeta", out JsonElement meta) && meta.ValueKind == JsonValueKind.True || !root.TryGetProperty("message", out JsonElement message) || !message.TryGetProperty("content", out JsonElement content))
             {
                 return [];
             }
 
             DateTimeOffset? time = root.TryGetProperty("timestamp", out JsonElement stamp) && stamp.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(stamp.GetString(), out DateTimeOffset parsed) ? parsed : null;
             bool user = type == "user";
+            string? id = user ? null : Value(message, "id");
 
             if (content.ValueKind == JsonValueKind.String)
             {
-                return content.GetString() is { Length: > 0 } plain ? [new PromptHistoryEntry { Event = Said(user, plain), Time = time }] : [];
+                return content.GetString() is { Length: > 0 } plain ? [("text", id, new PromptHistoryEntry { Event = Said(user, plain), Time = time }, null)] : [];
             }
 
-            return [.. content.EnumerateArray().Select(block => Entry(block, user, time)).OfType<PromptHistoryEntry>()];
+            return [.. content.EnumerateArray().Select(block => (Kind(block) ?? string.Empty, id, Entry(block, user, time), Kind(block) == "thinking" && Value(block, "thinking") is { Length: > 0 } thought ? thought : null))];
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
         {
@@ -756,24 +871,16 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
     private ProcessStartInfo Start(PromptEngineStart given, bool persistent)
     {
-        ProcessStartInfo start = new(command) { WorkingDirectory = given.WorkingFolder };
+        ProcessStartInfo start = NewStart(given.WorkingFolder);
         bool guarded = given.IsSandboxed || given.IsUntrusted;
         string[] sources = guarded ? ["--setting-sources", "user", "--add-dir", memory.Prepare(given.WorkingFolder)] : [];
 
-        foreach (string argument in (string[])["-p", .. persistent ? (string[])["--input-format", "stream-json", "--replay-user-messages"] : [], "--output-format", "stream-json", "--verbose", "--include-partial-messages", .. given.Model is { } model ? (string[])["--model", model] : [], .. given.Settings.TryGetValue("effort", out string? effort) ? (string[])["--effort", effort] : [], "--strict-mcp-config", .. sources, "--append-system-prompt", given.Instructions, .. given.Schema is { } schema ? (string[])["--json-schema", schema.GetRawText()] : [], .. Servers(given), .. Access(given.Search), .. Resume(given)])
+        foreach (string argument in (string[])["-p", .. persistent ? (string[])["--input-format", "stream-json", "--replay-user-messages"] : [], "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--thinking-display", "summarized", .. given.Model is { } model ? (string[])["--model", model] : [], .. given.Settings.TryGetValue("effort", out string? effort) ? (string[])["--effort", effort] : [], "--strict-mcp-config", .. sources, "--append-system-prompt", given.Instructions, .. given.Schema is { } schema ? (string[])["--json-schema", schema.GetRawText()] : [], .. Servers(given), .. Access(given.Search), .. Resume(given)])
         {
             start.ArgumentList.Add(argument);
         }
 
-        if (configFolder is not null)
-        {
-            start.Environment["CLAUDE_CONFIG_DIR"] = configFolder;
-        }
-
-        if (given.ApiKey is not null)
-        {
-            start.Environment["ANTHROPIC_API_KEY"] = given.ApiKey;
-        }
+        Configure(start, given.ApiKey);
 
         if (guarded)
         {
@@ -857,6 +964,12 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
             remote["headers"] = new JsonObject { ["Authorization"] = $"Bearer ${{{variable}}}" };
         }
 
+        // Claude Code ends a call to an HTTP server after 5 silent minutes, whatever MCP_TOOL_TIMEOUT says.
+        if (server.BearerToken is not null)
+        {
+            remote["timeout"] = 3_700_000;
+        }
+
         return remote;
     }
 
@@ -869,11 +982,29 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
             ["env"] = new JsonObject(server.EnvironmentVariables.Select(entry => KeyValuePair.Create<string, JsonNode?>(entry.Key, JsonValue.Create(entry.Value))))
         };
 
-    private string Failure(JsonElement result)
+    private PromptFailure Failure(JsonElement result)
     {
-        if (result.TryGetProperty("result", out JsonElement text) && text.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(text.GetString()))
+        int? status = result.TryGetProperty("api_error_status", out JsonElement given) && given.ValueKind == JsonValueKind.Number && given.TryGetInt32(out int number) ? number : null;
+        string? terminal = Value(result, "terminal_reason");
+        PromptFailureKind kind = status switch
         {
-            return text.GetString()!;
+            401 => PromptFailureKind.Authentication,
+            429 => PromptFailureKind.RateLimit,
+            529 => PromptFailureKind.Overloaded,
+            _ when terminal == "prompt_too_long" => PromptFailureKind.ContextFull,
+            _ when Value(result, "stop_reason") == "refusal" => PromptFailureKind.Refused,
+            400 or 404 or 413 or 422 => PromptFailureKind.InvalidRequest,
+            _ => PromptFailureKind.Unknown
+        };
+
+        return new PromptFailure { Kind = kind, Message = Message(result, "result"), Code = terminal ?? Value(result, "subtype"), IsRetryable = kind.IsRetryable };
+    }
+
+    private string Message(JsonElement result, string property)
+    {
+        if (Value(result, property) is { } text && !string.IsNullOrWhiteSpace(text))
+        {
+            return text;
         }
 
         if (result.TryGetProperty("errors", out JsonElement list) && list.ValueKind == JsonValueKind.Array && string.Join("\n", list.EnumerateArray().Select(item => item.GetString())) is { Length: > 0 } joined)
@@ -883,4 +1014,35 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
         return "Claude Code failed.";
     }
+
+    private PromptRetryEvent Retry(JsonElement root)
+    {
+        int? status = root.TryGetProperty("error_status", out JsonElement given) && given.ValueKind == JsonValueKind.Number && given.TryGetInt32(out int number) ? number : null;
+        string? code = Value(root, "error");
+        PromptFailureKind kind = status switch
+        {
+            // No status means no answer at all.
+            null => PromptFailureKind.Connection,
+            401 => PromptFailureKind.Authentication,
+            429 => PromptFailureKind.RateLimit,
+            529 => PromptFailureKind.Overloaded,
+            _ => PromptFailureKind.Unknown
+        };
+
+        return new PromptRetryEvent
+        {
+            Attempt = root.TryGetProperty("attempt", out JsonElement attempt) && attempt.TryGetInt32(out int count) ? count : 1,
+            MostAttempts = root.TryGetProperty("max_retries", out JsonElement most) && most.ValueKind == JsonValueKind.Number && most.TryGetInt32(out int limit) ? limit : null,
+            Delay = root.TryGetProperty("retry_delay_ms", out JsonElement delay) && delay.ValueKind == JsonValueKind.Number ? TimeSpan.FromMilliseconds(delay.GetDouble()) : null,
+            Failure = new PromptFailure { Kind = kind, Message = $"A request to the model failed{(status is null ? string.Empty : $" with status {status}")}{(code is null or "unknown" ? string.Empty : $" ({code})")}.", Code = code, IsRetryable = kind.IsRetryable }
+        };
+    }
+
+    private bool IsApiError(JsonElement root)
+        => root.TryGetProperty("is_api_error_message", out JsonElement error) && error.ValueKind == JsonValueKind.True
+            || root.TryGetProperty("isApiErrorMessage", out JsonElement stored) && stored.ValueKind == JsonValueKind.True
+            || Value(root, "local_command_source")?.StartsWith("<local-command-stderr>", StringComparison.Ordinal) == true;
+
+    private string? Value(JsonElement element, string name)
+        => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 }

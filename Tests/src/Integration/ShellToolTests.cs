@@ -96,13 +96,34 @@ public sealed class ShellToolTests : IDisposable
     }
 
     [Fact]
-    public async Task Run_CutsVeryLongOutput()
+    public async Task Run_KeepsTheStartAndTheEndOfVeryLongOutput()
     {
-        string result = await Run("head -c 300000 /dev/zero | tr '\\0' 'a' | fold -w 100");
+        string result = await Run("seq -f 'line %g' 1 30000");
 
-        Assert.Contains("(output cut at 64 KB)", result);
-        Assert.True(result.Length < 80000);
-        Assert.EndsWith("(exit code 0)", result);
+        Assert.StartsWith("line 1\nline 2\n", result);
+        Assert.Contains("left out ...]", result);
+        Assert.DoesNotContain("line 9000\n", result);
+        Assert.EndsWith("line 29999\nline 30000\n(exit code 0)", result);
+        Assert.True(result.Length < 70000);
+    }
+
+    [Fact]
+    public async Task Run_CutsTheMiddleOfAHugeLine()
+    {
+        string result = await Run("printf start; head -c 300000 /dev/zero | tr '\\0' 'a'; echo end");
+
+        Assert.StartsWith("startaaa", result);
+        Assert.Contains("characters left out ...]", result);
+        Assert.EndsWith("aaaend\n(exit code 0)", result);
+        Assert.True(result.Length < 9000);
+    }
+
+    [Fact]
+    public async Task Run_KeepsOnlyTheLastStateOfARedrawnLine()
+    {
+        string result = await Run("printf '10%%\\r50%%\\r'; sleep 0.1; printf '100%%\\r\\nnext\\r\\nlast\\r'");
+
+        Assert.Equal("100%\nnext\nlast\n(exit code 0)", result);
     }
 
     [Fact]

@@ -17,7 +17,7 @@ public sealed class BackgroundTaskTests : IAsyncLifetime
     {
         PromptLibraryTools tools = new();
         shell = tools.CreateShell(temp.Path, tasks);
-        delegation = tools.CreateDelegate((task, _, cancellation) => Helper(task, cancellation), tasks);
+        delegation = tools.CreateDelegate((task, _, _, cancellation) => Helper(task, cancellation), tasks, [], false);
         following = tools.CreateTasks(tasks).ToDictionary(tool => tool.Name);
     }
 

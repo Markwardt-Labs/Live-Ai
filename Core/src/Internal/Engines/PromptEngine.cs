@@ -36,6 +36,25 @@ internal interface IPromptEngine
     bool NeedsFiles => true;
 
     /// <summary>
+    /// Gets a value indicating whether the time a tool may spend retrying counts from its latest attempt, as one attempt can take minutes, rather than from the first retry. The default is <see langword="false" />.
+    /// </summary>
+    bool TimesRetriesFromLatest => false;
+
+    /// <summary>
+    /// Gets which versions of the tool are supported, or <see langword="null" /> when any is.
+    /// </summary>
+    PromptToolSupport? Support => null;
+
+    /// <summary>
+    /// Gets the version of the tool, which is read once unless asked for again.
+    /// </summary>
+    /// <param name="fresh">Whether to ask the tool again.</param>
+    /// <param name="cancellation">Cancels the read.</param>
+    /// <returns>The version, or <see langword="null" /> when it cannot be told.</returns>
+    Task<Version?> ReadVersion(bool fresh = false, CancellationToken cancellation = default)
+        => Task.FromResult<Version?>(null);
+
+    /// <summary>
     /// Checks whether the tool still has a session of its own.
     /// </summary>
     /// <param name="aiSessionId">The tool's session identifier.</param>
@@ -47,8 +66,8 @@ internal interface IPromptEngine
     /// Writes a JSON Schema the way the tool accepts it.
     /// </summary>
     /// <param name="schema">The schema of the structured output, whose root is an object.</param>
-    /// <returns>The schema text, adjusted to what the tool requires of a schema.</returns>
-    string FormatSchema(JsonElement schema)
+    /// <returns>The schema text, adjusted to what the tool requires of a schema, or <see langword="null" /> when the tool would refuse it, so that it has to be asked for in the prompt.</returns>
+    string? FormatSchema(JsonElement schema)
         => schema.GetRawText();
 
     /// <summary>
@@ -159,6 +178,15 @@ internal interface IPromptEngine
     }
 
     /// <summary>
+    /// Makes a branch that the tool would only make at its first prompt into a conversation of its own now, for one that has to outlive the conversation it is made from, or be read, before that prompt. A tool that makes every branch at once leaves it as it is.
+    /// </summary>
+    /// <param name="source">The session whose <see cref="PromptEngineStart.ForkedFrom" /> and <see cref="PromptEngineStart.ForkedAt" /> say what the branch holds.</param>
+    /// <param name="cancellation">Cancels the copy.</param>
+    /// <returns>Where the branch is.</returns>
+    Task<PromptBranch> Materialize(PromptEngineStart source, CancellationToken cancellation = default)
+        => Task.FromResult(new PromptBranch { AiSessionId = source.AiSessionId, ForkedFrom = source.ForkedFrom, ForkedAt = source.ForkedAt });
+
+    /// <summary>
     /// Reads the conversation the tool stored for a session.
     /// </summary>
     /// <param name="aiSessionId">The tool's session identifier.</param>
@@ -196,6 +224,13 @@ internal interface IPromptEngine
     IReadOnlyList<PromptEngineEvent> Parse(string line);
 
     /// <summary>
+    /// Makes what reads the lines of one process, in order, for a tool whose lines do not each say all by themselves.
+    /// </summary>
+    /// <returns>The reader, or <see langword="null" /> when <see cref="Parse" /> reads every line of the tool.</returns>
+    Func<string, IReadOnlyList<PromptEngineEvent>>? CreateReader()
+        => null;
+
+    /// <summary>
     /// Lists the models the tool can run, for the account or API key it is used with. A tool that cannot be asked, is not there, or answers in a way that cannot be read gives an empty list; a model that cannot call tools is left out when the tool tells which those are. The default is no models, which suits an engine for a tool with a single model.
     /// </summary>
     /// <param name="apiKey">The API key the models are for, or <see langword="null" /> for the configured sign in.</param>
@@ -218,6 +253,14 @@ internal interface IPromptEngine
     /// Gets the models to choose among when <see cref="GetModels" /> lists none (the tool could not be asked, or does not list its models), or an empty list when there are none to fall back on. The default is an empty list.
     /// </summary>
     IReadOnlyList<PromptModel> FallbackModels => [];
+
+    /// <summary>
+    /// Tells whether a model is left out when a capability is resolved, because the hints in its name do not say its tier. When every model would be left out, all are picked among.
+    /// </summary>
+    /// <param name="model">A listed model.</param>
+    /// <returns>Whether it is passed over. The default is no.</returns>
+    bool IsPassedOver(PromptModel model)
+        => false;
 
     /// <summary>
     /// Gets the name of the model the caller asked for at each capability, or <see langword="null" /> to pick by capability. The default is <see langword="null" />.
@@ -243,6 +286,20 @@ internal interface IPromptEngine
         PromptModel? model = (await GetModels(apiKey, cancellation)).FirstOrDefault();
         return CreateStart(new PromptEngineStart { Model = model?.Id, Settings = model?.Lowest() ?? [], WorkingFolder = Path.GetTempPath(), ApiKey = apiKey, Instructions = string.Empty });
     }
+
+    /// <summary>
+    /// Gets a value indicating whether the tool is tested through a process that holds a conversation (<see cref="CreateTest" />) instead of one that runs a single prompt (<see cref="CreateTestStart" />). The default is <see langword="false" />.
+    /// </summary>
+    bool TestsThroughProcess => false;
+
+    /// <summary>
+    /// Describes the process that proves the tool works, for a tool with <see cref="TestsThroughProcess" />.
+    /// </summary>
+    /// <param name="apiKey">The API key to run with, or <see langword="null" /> to use the configured sign in.</param>
+    /// <param name="cancellation">Cancels the choice of the model.</param>
+    /// <returns>What the process is started for.</returns>
+    Task<PromptEngineStart> CreateTest(string? apiKey, CancellationToken cancellation = default)
+        => throw new NotSupportedException($"{Identifier} is tested with a single prompt.");
 
     /// <summary>
     /// Reads how much of each window of the subscription's limits the tool has used, without sending a prompt.

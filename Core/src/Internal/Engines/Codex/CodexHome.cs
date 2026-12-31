@@ -17,8 +17,9 @@ internal interface ICodexHome
     /// </summary>
     /// <param name="codexHome">The folder Codex normally keeps its state in.</param>
     /// <param name="command">The command that starts Codex, asked for its own catalog when it has stored none yet.</param>
+    /// <param name="variables">The variables of the application that Codex is not given.</param>
     /// <returns>The catalog's file, or <see langword="null" /> when no catalog was to be had.</returns>
-    string? WriteCatalog(string codexHome, string command);
+    string? WriteCatalog(string codexHome, string command, IToolVariables variables);
 }
 
 /// <summary>
@@ -70,10 +71,10 @@ internal sealed class CodexHome : ICodexHome
     }
 
     /// <inheritdoc />
-    public string? WriteCatalog(string codexHome, string command)
+    public string? WriteCatalog(string codexHome, string command, IToolVariables variables)
     {
         // Codex stores what it knows of the models in its state folder, the one it is started with when the user's own had none.
-        JsonArray? models = Models(Read(Path.Combine(codexHome, "models_cache.json"))) ?? Models(Read(Path.Combine(Folder(codexHome), "models_cache.json"))) ?? Models(Bundled(command, codexHome));
+        JsonArray? models = Models(Read(Path.Combine(codexHome, "models_cache.json"))) ?? Models(Read(Path.Combine(Folder(codexHome), "models_cache.json"))) ?? Models(Bundled(command, codexHome, variables));
 
         if (models is null)
         {
@@ -125,7 +126,7 @@ internal sealed class CodexHome : ICodexHome
         }
     }
 
-    private string? Bundled(string command, string codexHome)
+    private string? Bundled(string command, string codexHome, IToolVariables variables)
     {
         ProcessStartInfo start = new(command) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
 
@@ -134,6 +135,7 @@ internal sealed class CodexHome : ICodexHome
             start.ArgumentList.Add(argument);
         }
 
+        variables.Remove(start);
         start.Environment["CODEX_HOME"] = codexHome;
 
         try

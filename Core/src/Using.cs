@@ -1,6 +1,7 @@
 global using System.Collections;
 global using System.Collections.Concurrent;
 global using System.Collections.Frozen;
+global using System.Collections.ObjectModel;
 global using System.ComponentModel;
 global using System.Diagnostics;
 global using System.Diagnostics.CodeAnalysis;
@@ -23,3 +24,4 @@ global using System.Text.Json.Serialization;
 global using System.Text.Json.Serialization.Metadata;
 global using Microsoft.Extensions.Logging;
 global using Microsoft.Extensions.Logging.Abstractions;
+global using System.Runtime.InteropServices;

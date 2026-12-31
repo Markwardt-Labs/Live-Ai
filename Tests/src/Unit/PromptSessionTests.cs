@@ -499,6 +499,8 @@ public sealed class PromptSessionTests
         PromptSession session = Persistent();
         engine.Setup(mock => mock.FormatSchema(It.IsAny<JsonElement>())).Returns((JsonElement schema) => schema.GetRawText());
 
+        // A schema is checked, so the answer has to be one that follows it.
+        process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Reply, "{}"), Event(PromptEngineEventKind.Finished)));
         await session.Messages("one", new PromptRequestOptions { Schema = Schema("""{"type":"object","a":1}""") });
         await session.Messages("two", new PromptRequestOptions { Schema = Schema("""{"type":"object","a":1}""") });
 
@@ -512,6 +514,8 @@ public sealed class PromptSessionTests
         PromptSession session = Persistent();
         engine.Setup(mock => mock.FormatSchema(It.IsAny<JsonElement>())).Returns((JsonElement schema) => schema.GetRawText());
 
+        // A schema is checked, so the answer has to be one that follows it.
+        process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Reply, "{}"), Event(PromptEngineEventKind.Finished)));
         await session.Messages("one", new PromptRequestOptions { Schema = Schema("""{"type":"object","a":1}""") });
         await session.Messages("two", new PromptRequestOptions { Schema = Schema("""{"type":"object","a":2}""") });
         await session.Messages("three");
@@ -1228,7 +1232,7 @@ public sealed class PromptSessionTests
 
         toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).SequenceEqual(new[] { "current_time", "tool_search", "delegate", "task_wait", "task_output", "task_stop", "respond" }))), Times.Once);
         libraryTools.Verify(mock => mock.CreateShell(It.IsAny<string>(), It.IsAny<IPromptTasks>()), Times.Never);
-        libraryTools.Verify(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, CancellationToken, Task<string>>>(), given!), Times.Once);
+        libraryTools.Verify(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), given!, It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>()), Times.Once);
         libraryTools.Verify(mock => mock.CreateTasks(given!), Times.Once);
     }
 
@@ -1237,7 +1241,7 @@ public sealed class PromptSessionTests
     {
         List<IPromptTasks> seen = [];
         libraryTools.Setup(mock => mock.CreateShell(It.IsAny<string>(), It.IsAny<IPromptTasks>())).Callback<string, IPromptTasks>((_, tasks) => seen.Add(tasks)).Returns(() => Tool("shell"));
-        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>())).Callback<Func<string, bool, CancellationToken, Task<string>>, IPromptTasks>((_, tasks) => seen.Add(tasks)).Returns(() => Tool("delegate"));
+        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>())).Callback<Func<string, bool, string?, CancellationToken, Task<string>>, IPromptTasks, IReadOnlyList<PromptHelper>, bool>((_, tasks, _, _) => seen.Add(tasks)).Returns(() => Tool("delegate"));
         libraryTools.Setup(mock => mock.CreateTasks(It.IsAny<IPromptTasks>())).Callback<IPromptTasks>(tasks => seen.Add(tasks)).Returns([Tool("task_wait")]);
         PromptSession session = Session(Record());
         session.Configuration.IsShellAllowed = true;
@@ -1354,7 +1358,56 @@ public sealed class PromptSessionTests
 
         Served("fetch_url", "download_url");
         engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.Search)), Times.Once);
-        libraryTools.Verify(mock => mock.CreateSearch(), Times.Never);
+        libraryTools.Verify(mock => mock.CreateSearch(It.IsAny<IPromptSearch?>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EnableWeb_WithASearchOfTheApplicationsOwn_SwitchesTheEnginesOffAndOffersTheTool(bool native)
+    {
+        engine.SetupGet(mock => mock.NativeSearch).Returns(native);
+        libraryTools.Setup(mock => mock.CreateFetch()).Returns(() => Tool("fetch_url"));
+        IPromptSearch search = Mock.Of<IPromptSearch>();
+        PromptSession session = Session(Record());
+        Plain();
+        session.Configuration.IsSystemAccessAllowed = true;
+        session.Configuration.IsWebAllowed = true;
+        session.Transient.Search = search;
+
+        await session.Messages("one");
+
+        Served("fetch_url", "download_url", "search_web");
+        libraryTools.Verify(mock => mock.CreateSearch(search), Times.Once);
+        engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => !start.Search)), Times.Once);
+    }
+
+    [Fact]
+    public async Task ASearchOfTheApplicationsOwn_IsNoSearchWhenTheWebIsNotAllowed()
+    {
+        PromptSession session = Session(Record());
+        Plain();
+        session.Transient.Search = Mock.Of<IPromptSearch>();
+
+        await session.Messages("one");
+
+        Served();
+        libraryTools.Verify(mock => mock.CreateSearch(It.IsAny<IPromptSearch?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ASearchSetBetweenPrompts_RestartsAKeptProcess()
+    {
+        engine.SetupGet(mock => mock.NativeSearch).Returns(true);
+        libraryTools.Setup(mock => mock.CreateFetch()).Returns(() => Tool("fetch_url"));
+        PromptSession session = Persistent();
+        session.Configuration.IsWebAllowed = true;
+        await session.Messages("one");
+
+        session.Transient.Search = Mock.Of<IPromptSearch>();
+        await session.Messages("two");
+
+        runner.Verify(mock => mock.Open(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<PromptEngineStart>()), Times.Exactly(2));
     }
 
     [Fact]
@@ -1369,7 +1422,7 @@ public sealed class PromptSessionTests
         Assert.False(session.Configuration.IsWebAllowed);
         Served();
         engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => !start.Search)), Times.Once);
-        libraryTools.Verify(mock => mock.CreateSearch(), Times.Never);
+        libraryTools.Verify(mock => mock.CreateSearch(It.IsAny<IPromptSearch?>()), Times.Never);
         libraryTools.Verify(mock => mock.CreateFetch(), Times.Never);
     }
 
@@ -1391,8 +1444,8 @@ public sealed class PromptSessionTests
     [Fact]
     public async Task Delegate_RunsTheTaskInAFreshHelperOfTheSameModelAndWorkspaceAndReturnsItsAnswer()
     {
-        Func<string, bool, CancellationToken, Task<string>>? run = null;
-        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>())).Callback<Func<string, bool, CancellationToken, Task<string>>, IPromptTasks>((given, _) => run = given).Returns(() => Tool("delegate"));
+        Func<string, bool, string?, CancellationToken, Task<string>>? run = null;
+        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>())).Callback<Func<string, bool, string?, CancellationToken, Task<string>>, IPromptTasks, IReadOnlyList<PromptHelper>, bool>((given, _, _, _) => run = given).Returns(() => Tool("delegate"));
         List<PromptInput> turns = Turns();
         PromptSession session = Session(Record());
         PromptSession helper = Session(Record());
@@ -1402,7 +1455,7 @@ public sealed class PromptSessionTests
         session.Configuration.Instructions = "Be brief.";
         await session.Messages("start");
 
-        string answer = await run!("look into x", false, CancellationToken.None);
+        string answer = await run!("look into x", false, null, CancellationToken.None);
 
         Assert.Equal("the helper found it", answer);
         Assert.Equal((PromptCapability.Balanced, "/work"), (session.Configuration.Model.Capability, created!.WorkspacePath));
@@ -1417,15 +1470,15 @@ public sealed class PromptSessionTests
     [Fact]
     public async Task Delegate_GivesTheHelperNoDelegationOfItsOwn()
     {
-        Func<string, bool, CancellationToken, Task<string>>? run = null;
-        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>())).Callback<Func<string, bool, CancellationToken, Task<string>>, IPromptTasks>((given, _) => run = given).Returns(() => Tool("delegate"));
+        Func<string, bool, string?, CancellationToken, Task<string>>? run = null;
+        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>())).Callback<Func<string, bool, string?, CancellationToken, Task<string>>, IPromptTasks, IReadOnlyList<PromptHelper>, bool>((given, _, _, _) => run = given).Returns(() => Tool("delegate"));
         Plain();
         PromptSession session = Session(Record());
         PromptSession helper = Session(Record());
         provider.Setup(mock => mock.Create(It.IsAny<PromptToolServiceOptions?>(), It.IsAny<CancellationToken>())).ReturnsAsync(helper);
         await session.Messages("start");
 
-        await run!("task", false, CancellationToken.None);
+        await run!("task", false, null, CancellationToken.None);
 
         toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "delegate"))), Times.Once);
         toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => !started.Any(tool => tool.Name == "delegate"))), Times.Once);
@@ -1434,8 +1487,8 @@ public sealed class PromptSessionTests
     [Fact]
     public async Task Delegate_WithTheContextShared_RunsTheTaskInAForkOfTheConversationThatIsThrownAway()
     {
-        Func<string, bool, CancellationToken, Task<string>>? run = null;
-        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>())).Callback<Func<string, bool, CancellationToken, Task<string>>, IPromptTasks>((given, _) => run = given).Returns(() => Tool("delegate"));
+        Func<string, bool, string?, CancellationToken, Task<string>>? run = null;
+        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>())).Callback<Func<string, bool, string?, CancellationToken, Task<string>>, IPromptTasks, IReadOnlyList<PromptHelper>, bool>((given, _, _, _) => run = given).Returns(() => Tool("delegate"));
         List<PromptInput> turns = Turns();
         PromptSession session = Session(Record());
         PromptSession fork = Session(Record());
@@ -1443,7 +1496,7 @@ public sealed class PromptSessionTests
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Reply, "forked answer"), Event(PromptEngineEventKind.Finished)));
         await session.Messages("start");
 
-        string answer = await run!("review the plan", true, CancellationToken.None);
+        string answer = await run!("review the plan", true, null, CancellationToken.None);
 
         Assert.Equal("forked answer", answer);
         Assert.Contains("review the plan", turns[^1].Text, StringComparison.Ordinal);
@@ -1456,8 +1509,8 @@ public sealed class PromptSessionTests
     [Fact]
     public async Task Delegate_WhenTheHelperFails_FailsTheCallWithItsReasonAndStillRemovesTheHelper()
     {
-        Func<string, bool, CancellationToken, Task<string>>? run = null;
-        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>())).Callback<Func<string, bool, CancellationToken, Task<string>>, IPromptTasks>((given, _) => run = given).Returns(() => Tool("delegate"));
+        Func<string, bool, string?, CancellationToken, Task<string>>? run = null;
+        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>())).Callback<Func<string, bool, string?, CancellationToken, Task<string>>, IPromptTasks, IReadOnlyList<PromptHelper>, bool>((given, _, _, _) => run = given).Returns(() => Tool("delegate"));
         Plain();
         PromptSession session = Session(Record());
         PromptSession helper = Session(Record());
@@ -1465,11 +1518,128 @@ public sealed class PromptSessionTests
         await session.Messages("start");
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Failed, "the helper broke")));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => run!("task", false, CancellationToken.None));
+        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => run!("task", false, null, CancellationToken.None));
 
         Assert.Equal("the helper broke", exception.Message);
         provider.Verify(mock => mock.Delete(helper.Id, It.IsAny<CancellationToken>()), Times.Once);
     }
+
+    [Fact]
+    public async Task Delegate_WhenTheHelperFails_StillCountsWhatItUsed()
+    {
+        Func<string, bool, string?, CancellationToken, Task<string>>? run = null;
+        libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>())).Callback<Func<string, bool, string?, CancellationToken, Task<string>>, IPromptTasks, IReadOnlyList<PromptHelper>, bool>((given, _, _, _) => run = given).Returns(() => Tool("delegate"));
+        Plain();
+        PromptSession session = Session(Record());
+        PromptSession helper = Session(Record());
+        provider.Setup(mock => mock.Create(It.IsAny<PromptToolServiceOptions?>(), It.IsAny<CancellationToken>())).ReturnsAsync(helper);
+        await session.Messages("start");
+        PromptUsage before = session.Usage;
+        PromptUsage used = new() { InputTokens = 3, OutputTokens = 2 };
+        runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(new PromptEngineEvent { Kind = PromptEngineEventKind.Event, Event = new PromptUsageEvent { Usage = used } }, Event(PromptEngineEventKind.Failed, "the helper broke")));
+
+        await Assert.ThrowsAsync<PromptSessionException>(() => run!("task", false, null, CancellationToken.None));
+
+        Assert.Equal(before.Plus(used), session.Usage);
+    }
+
+    [Fact]
+    public async Task Delegate_ToAChoice_RunsOnTheServiceOfItsSetupWithItsModelAndEffortAndRemovesItThere()
+    {
+        Func<string, bool, string?, CancellationToken, Task<string>>? run = null;
+        CaptureDelegate(given => run = given);
+        Plain();
+        PromptSession session = Session(Record());
+        PromptSession helper = Session(Record());
+        CodexSetup setup = new() { WorkspacePath = "/ignored" };
+        Mock<IPromptToolService> other = new();
+        PromptToolServiceOptions? created = null;
+        other.Setup(mock => mock.Create(It.IsAny<PromptToolServiceOptions?>(), It.IsAny<CancellationToken>())).Callback<PromptToolServiceOptions?, CancellationToken>((options, _) => created = options).ReturnsAsync(helper);
+        provider.Setup(mock => mock.Route(setup)).Returns(new PromptHelperRoute(other.Object, setup with { ApiKey = "filled" }, "filled"));
+        session.Configuration.Helpers = [new() { Name = "reviewer", Description = "Checks", Setup = setup, Model = PromptCapability.Max, Effort = PromptEffort.Low }];
+        await session.Messages("start");
+
+        await run!("task", false, "REVIEWER", CancellationToken.None);
+
+        Assert.Equal(("filled", "/work", "filled"), (created!.ApiKey, created.WorkspacePath, ((CodexSetup)created.Setup!).ApiKey));
+        Assert.Equal((PromptCapability.Max, PromptEffort.Low), (helper.Configuration.Model.Capability, helper.Configuration.Effort.Effort));
+        Assert.Empty(helper.Configuration.Helpers);
+        other.Verify(mock => mock.Delete(helper.Id, It.IsAny<CancellationToken>()), Times.Once);
+        provider.Verify(mock => mock.Delete(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Delegate_SharingTheContextWithAChoiceOfAnotherProvider_StartsAHelperOfThatProvider()
+    {
+        Func<string, bool, string?, CancellationToken, Task<string>>? run = null;
+        CaptureDelegate(given => run = given);
+        Plain();
+        PromptSession session = Session(Record());
+        CodexSetup setup = new();
+        Mock<IPromptEngine> foreign = new();
+        foreign.SetupGet(mock => mock.Provider).Returns(PromptProvider.Local);
+        Mock<IPromptToolService> other = new();
+        other.SetupGet(mock => mock.Engine).Returns(foreign.Object);
+        provider.Setup(mock => mock.Route(setup)).Returns(new PromptHelperRoute(other.Object, setup, null));
+        session.Configuration.Helpers = [new() { Name = "reviewer", Description = "Checks", Setup = setup }];
+        await session.Messages("start");
+
+        // The mock makes no session, so the call fails once the helper was asked for.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => run!("task", true, "reviewer", CancellationToken.None));
+
+        other.Verify(mock => mock.Create(It.Is<PromptToolServiceOptions?>(options => options!.Setup == setup), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(PromptDelegation.Open, "nobody")]
+    [InlineData(PromptDelegation.ChoicesOnly, null)]
+    public async Task Delegate_WithoutAChoiceThatIsAllowed_IsRefused(PromptDelegation delegation, string? name)
+    {
+        Func<string, bool, string?, CancellationToken, Task<string>>? run = null;
+        CaptureDelegate(given => run = given);
+        Plain();
+        PromptSession session = Session(Record());
+        session.Configuration.Delegation = delegation;
+        session.Configuration.Helpers = [new() { Name = "reviewer", Description = "Checks", Setup = new CodexSetup() }];
+        await session.Messages("start");
+
+        InvalidOperationException refused = await Assert.ThrowsAsync<InvalidOperationException>(() => run!("task", false, name, CancellationToken.None));
+
+        Assert.Contains("reviewer", refused.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(PromptDelegation.Off, true)]
+    [InlineData(PromptDelegation.ChoicesOnly, false)]
+    public async Task Delegation_WithNothingToHandTo_OffersNoDelegateTool(PromptDelegation delegation, bool listed)
+    {
+        Plain();
+        PromptSession session = Session(Record());
+        session.Configuration.Delegation = delegation;
+        session.Configuration.Helpers = listed ? [new() { Name = "reviewer", Description = "Checks", Setup = new CodexSetup() }] : [];
+
+        await session.Messages("start");
+
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.All(tool => tool.Name != "delegate" && tool.Name != "task_wait"))), Times.Once);
+    }
+
+    [Fact]
+    public async Task Helpers_Changed_MakeTheDelegateToolAgainFromTheNextPrompt()
+    {
+        Plain();
+        PromptSession session = Session(Record());
+        PromptHelper reviewer = new() { Name = "reviewer", Description = "Checks", Setup = new CodexSetup() };
+        await session.Messages("start");
+        session.Configuration.Helpers = [reviewer];
+        await session.Messages("again");
+        session.Configuration.Helpers = [reviewer with { Effort = PromptEffort.Low }];
+        await session.Messages("once more");
+
+        libraryTools.Verify(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>()), Times.Exactly(2));
+    }
+
+    private void CaptureDelegate(Action<Func<string, bool, string?, CancellationToken, Task<string>>> capture)
+        => libraryTools.Setup(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), It.IsAny<IPromptTasks>(), It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>())).Callback<Func<string, bool, string?, CancellationToken, Task<string>>, IPromptTasks, IReadOnlyList<PromptHelper>, bool>((given, _, _, _) => capture(given)).Returns(() => Tool("delegate"));
 
     [Fact]
     public async Task EnableShell_TurnedOffAgain_ReplacesTheServerWithoutTheShell()

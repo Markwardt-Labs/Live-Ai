@@ -97,6 +97,7 @@ public sealed class PromptToolServerTests : IAsyncLifetime
         JsonElement echo = tools[0];
         Assert.Equal("Echoes the note.", echo.GetProperty("description").GetString());
         Assert.Equal("object", echo.GetProperty("inputSchema").GetProperty("type").GetString());
+        Assert.Equal(500000, echo.GetProperty("_meta").GetProperty("anthropic/maxResultSizeChars").GetInt32());
     }
 
     [Fact]
@@ -201,6 +202,70 @@ public sealed class PromptToolServerTests : IAsyncLifetime
         HttpResponseMessage response = await client.SendAsync(Request(HttpMethod.Get, null, ""));
 
         Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
+    }
+
+    private async Task<string> Error(Task<JsonElement> call)
+    {
+        JsonElement result = (await call.WaitAsync(TimeSpan.FromSeconds(10))).GetProperty("result");
+        Assert.True(result.GetProperty("isError").GetBoolean());
+        return result.GetProperty("content")[0].GetProperty("text").GetString()!;
+    }
+
+    [Fact]
+    public async Task ACancelledNotification_EndsThatCallAsAToolError()
+    {
+        Task<JsonElement> running = Rpc("tools/call", """{"name":"slow","arguments":{}}""", 7);
+        await Task.Delay(200);
+
+        await Post("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}""");
+
+        Assert.Equal("The call was cancelled.", await Error(running));
+    }
+
+    [Fact]
+    public async Task Interrupt_EndsRunningAndLaterCallsUntilFinish()
+    {
+        Task<JsonElement> running = Rpc("tools/call", """{"name":"slow","arguments":{}}""");
+        await Task.Delay(200);
+
+        server.Interrupt();
+
+        Assert.Equal("The call was cancelled.", await Error(running));
+        Assert.Equal("The call was cancelled.", await Error(Rpc("tools/call", """{"name":"echo","arguments":{"note":"late"}}""", 2)));
+        await server.Finish();
+        Assert.False((await Rpc("tools/call", """{"name":"echo","arguments":{"note":"next"}}""", 3)).GetProperty("result").GetProperty("isError").GetBoolean());
+        Assert.DoesNotContain("late", calls);
+    }
+
+    [Fact]
+    public async Task Finish_CancelsAndWaitsForAHandlerThatDoesNotStopAtOnce()
+    {
+        TaskCompletionSource<string> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken seen = default;
+        await using IPromptToolServer other = new PromptToolHost().Start([new PromptTool
+        {
+            Name = "stubborn",
+            Description = "Ignores its token.",
+            InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement,
+            Handler = (_, cancellation) =>
+            {
+                seen = cancellation;
+                return release.Task;
+            }
+        }]);
+        using HttpRequestMessage request = new(HttpMethod.Post, other.Endpoint.Url) { Content = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stubborn","arguments":{}}}""", Encoding.UTF8, "application/json") };
+        request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {other.Endpoint.Token}");
+        Task<HttpResponseMessage> running = client.SendAsync(request);
+        await Task.Delay(200);
+
+        Task finishing = other.Finish();
+        using HttpResponseMessage response = await running.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(100);
+
+        Assert.True(seen.IsCancellationRequested);
+        Assert.False(finishing.IsCompleted);
+        release.SetResult("late");
+        await finishing.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Fact]

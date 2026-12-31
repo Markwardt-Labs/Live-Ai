@@ -53,11 +53,11 @@ internal static class TestServices
     /// <param name="engines">Makes the engine for options.</param>
     /// <param name="dataFolder">The folder that holds the stored sessions.</param>
     /// <returns>The prompter.</returns>
-    public static Prompter MakePrompter(Func<PromptSetup, IPromptEngine> engines, string dataFolder)
+    public static Prompter MakePrompter(Func<PromptSetup, IPromptEngine> engines, string dataFolder, IPromptToolHost? toolHost = null)
     {
         IPromptSessionStore store = new PromptSessionStore(dataFolder);
         ITurnRunner runner = new TurnRunner();
-        IPromptSessionOpener opener = new PromptSessionOpener(store, runner, new PromptToolHost(), new PromptLibraryTools(null, TimeProvider.System), null, TimeProvider.System);
+        IPromptSessionOpener opener = new PromptSessionOpener(store, runner, toolHost ?? new PromptToolHost(), new PromptLibraryTools(null, TimeProvider.System), null, TimeProvider.System);
         return new Prompter(store, opener, runner, TimeProvider.System, engines);
     }
 }

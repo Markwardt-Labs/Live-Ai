@@ -5,6 +5,8 @@ namespace Markwardt.LiveAi.Testing;
 /// </summary>
 public sealed class FakePromptSession : IPromptSession, IPromptCollector
 {
+    private readonly IPromptSchema schemas = new PromptSchema();
+
     private readonly object gate = new();
 
     private readonly SemaphoreSlim turn = new(1, 1);
@@ -85,7 +87,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
     public string Id { get; private set; }
 
     /// <inheritdoc />
-    public PromptProvider Provider { get; }
+    public PromptProvider Provider { get; private set; }
 
     /// <inheritdoc />
     public string WorkspacePath { get; private set; }
@@ -158,7 +160,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
     /// <summary>
     /// Gets the API key the session was made with, or <see langword="null" /> for none.
     /// </summary>
-    public string? ApiKey { get; }
+    public string? ApiKey { get; private set; }
 
     /// <summary>
     /// Gets how many times the session was compacted.
@@ -197,6 +199,11 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
     }
 
     /// <summary>
+    /// Gets or sets a value indicating whether input sent while the session works is taken into the running prompt, where it shows in <see cref="FakePrompt.Steered" />. When <see langword="false" />, it waits and runs as the next work, as input does that the AI did not record before the prompt was interrupted or failed.
+    /// </summary>
+    public bool ReadsSteeredInput { get; set; } = true;
+
+    /// <summary>
     /// Gets the prompts the session started, in order, as the real session would have run them.
     /// </summary>
     public IReadOnlyList<FakePrompt> Prompts
@@ -225,7 +232,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
     }
 
     /// <summary>
-    /// Scripts the answer to the next prompt that has none scripted yet: a string is one message, an <see cref="PromptEvent" /> is that event, and any other object is written as JSON, which is what a structured answer is.
+    /// Scripts the answer to the next prompt that has none scripted yet: a string is one message, an <see cref="PromptEvent" /> is that event, and any other object is written as JSON, which is what a structured answer is. For a prompt with a schema, a last message that does not follow it fails the prompt with a <see cref="PromptSessionOutputException" />.
     /// </summary>
     /// <param name="reply">The answer.</param>
     /// <returns>This session, for chaining.</returns>
@@ -262,6 +269,14 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
         => Fail(new PromptSessionException(message));
 
     /// <summary>
+    /// Scripts a failure of a kind for the next prompt that has none scripted yet, as an application that acts on <see cref="PromptSessionException.Failure" /> is tried with.
+    /// </summary>
+    /// <param name="failure">What goes wrong.</param>
+    /// <returns>This session, for chaining.</returns>
+    public FakePromptSession Fail(PromptFailure failure)
+        => Fail(new PromptSessionException(failure));
+
+    /// <summary>
     /// Scripts a prompt that never finishes by itself, to try cancellation and interruptions: it ends when it is cancelled, interrupted or the session is disposed.
     /// </summary>
     /// <returns>This session, for chaining.</returns>
@@ -278,6 +293,25 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
         lock (gate)
         {
             responder = answer;
+        }
+
+        return this;
+    }
+
+    /// <summary>
+    /// Reports the end of a background task, as a session does when a command or a helper of the AI ends, which the fake runs none of. With <see cref="IPromptSessionConfiguration.IsTaskFollowUpAllowed" /> on, the end of a task that was not stopped is also given to the AI as input, which starts a prompt when the session is waiting.
+    /// </summary>
+    /// <param name="ended">The task that ended.</param>
+    /// <returns>This session, for chaining.</returns>
+    public FakePromptSession EndTask(PromptTaskEvent ended)
+    {
+        ArgumentNullException.ThrowIfNull(ended);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        output.Publish(ended);
+
+        if (ended.Outcome != PromptTaskOutcome.Stopped && settings.IsTaskFollowUpAllowed)
+        {
+            Deliver(new Queued($"This message was sent because a background task of yours ended without you hearing of it. The user did not type it.\n\n{ended.Id} ({ended.Description}) ended: {ended.Outcome}.", [], null, null, []), true);
         }
 
         return this;
@@ -431,6 +465,59 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
     }
 
     /// <inheritdoc />
+    /// <remarks>The fake only changes the provider it reports, and the API key when the setup has one; the conversation it recorded stays.</remarks>
+    public async Task Switch(PromptSetup setup, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+        (PromptProvider provider, string? key) = setup switch
+        {
+            ClaudeSetup claude => (PromptProvider.Claude, claude.ApiKey),
+            CodexSetup codex => (PromptProvider.Codex, codex.ApiKey),
+            LocalSetup => (PromptProvider.Local, null),
+            CopilotSetup copilot => (PromptProvider.Copilot, copilot.ApiKey),
+            _ => throw new ArgumentException($"{setup.GetType().Name} is not a kind of session setup the library knows.", nameof(setup))
+        };
+
+        lock (gate)
+        {
+            if (state != PromptSessionState.Waiting)
+            {
+                throw new PromptSessionStateException(state, $"A session can only be moved while it is waiting, and it is {state.ToString().ToLowerInvariant()}.");
+            }
+        }
+
+        await turn.WaitAsync(cancellation);
+
+        try
+        {
+            lock (gate)
+            {
+                if (provider != Provider)
+                {
+                    if (settings.Model.Name is not null)
+                    {
+                        settings.Model = settings.Model.Capability;
+                    }
+
+                    if (settings.Effort.Level is not null)
+                    {
+                        settings.Effort = settings.Effort.Effort ?? PromptEffort.High;
+                    }
+                }
+
+                Provider = provider;
+                ApiKey = key ?? (provider == PromptProvider.Local ? null : ApiKey);
+            }
+        }
+        finally
+        {
+            turn.Release();
+        }
+    }
+
+    /// <inheritdoc />
     public async Task Compact(CancellationToken cancellation = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -543,6 +630,9 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
             givenWorkspace = workspace is not null;
         }
     }
+
+    private PromptFailure Described(Exception exception)
+        => (exception as PromptSessionException)?.Failure ?? new PromptFailure { Kind = PromptFailureKind.Unknown, Message = exception.Message };
 
     private string DefaultWorkspace()
         => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-fake-{Id}");
@@ -690,7 +780,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
                 }
                 catch (Exception exception) when (exception is not (OperationCanceledException or ObjectDisposedException))
                 {
-                    output.Publish(new PromptFailureEvent { Message = exception.Message, Exception = exception });
+                    output.Publish(new PromptFailureEvent { Failure = Described(exception), Exception = exception });
                     throw;
                 }
 
@@ -703,6 +793,12 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
             lock (gate)
             {
                 Enter(PromptSessionState.Waiting);
+
+                if (queued.Count > 0 && !disposed)
+                {
+                    Enter(PromptSessionState.Working);
+                    pumping = Task.Run(Pump, CancellationToken.None);
+                }
             }
         }
     }
@@ -754,18 +850,18 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
         }
     }
 
-    private void Deliver(Queued item)
+    private void Deliver(Queued item, bool waits = false)
     {
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
 
-            if (state == PromptSessionState.Responding)
+            if (state == PromptSessionState.Responding && !waits)
             {
                 throw new PromptSessionStateException(state, "The session is responding to a request and takes no input until it is waiting again.");
             }
 
-            if (state == PromptSessionState.Working && workingOn is { } running && item.Attachments.Count == 0)
+            if (state == PromptSessionState.Working && workingOn is { } running && ReadsSteeredInput && item.Attachments.Count == 0)
             {
                 running.Take(item.Text, item.Notes);
                 delivered.Add(item);
@@ -831,7 +927,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
             catch (Exception exception)
             {
                 failure = exception;
-                output.Publish(new PromptFailureEvent { Message = exception.Message, Exception = exception });
+                output.Publish(new PromptFailureEvent { Failure = Described(exception), Exception = exception });
             }
 
             string? answer = produced.OfType<PromptMessageEvent>().LastOrDefault()?.Text;
@@ -917,6 +1013,16 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
                 produced.Add(new PromptInterruptedEvent());
                 yield return new PromptInterruptedEvent();
             }
+            else if (run.Schema is { } asked)
+            {
+                string? answer = produced.OfType<PromptMessageEvent>().LastOrDefault()?.Text;
+
+                // A scripted AI cannot be asked to correct its answer, so a wrong one fails at once.
+                if (schemas.Read(asked, answer).Problem is { } problem)
+                {
+                    throw new PromptSessionOutputException(answer is null ? "The AI wrote no structured output." : $"The AI's structured output does not follow the schema:\n{problem}", answer);
+                }
+            }
         }
         finally
         {
@@ -953,6 +1059,10 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
             throw new ArgumentException("The schema must describe a JSON object, which the AI tools require of structured output.", nameof(run));
         }
 
+        if (run.Schema is { } given)
+        {
+            schemas.Check(given);
+        }
     }
 
     private FakePrompt Start(PromptRun run)

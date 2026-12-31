@@ -5,6 +5,7 @@ namespace Markwardt.LiveAi;
 /// </summary>
 public sealed record PromptModelTarget
 {
+    [JsonConstructor]
     private PromptModelTarget(PromptCapability capability, string? name, string? version)
     {
         if (!Enum.IsDefined(capability))

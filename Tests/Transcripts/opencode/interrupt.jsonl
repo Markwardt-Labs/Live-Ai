@@ -1,0 +1,39 @@
+{"header":{"version":"2.2.5","model":"local-1/fake-model","recorded":"scripted"}}
+{"start":["serve","--stdio","--port","0","--hostname","127.0.0.1"]}
+{"received":{"event":{"id":"evt_id1","type":"server.connected","data":{}}}}
+{"sent":{"id":1,"method":"GET","path":"/api/mcp","body":null}}
+{"received":{"id":1,"status":200,"body":{"location":{"directory":"/recorded/work"},"data":[]}}}
+{"sent":{"id":2,"method":"GET","path":"/api/mcp","body":null}}
+{"received":{"id":2,"status":200,"body":{"location":{"directory":"/recorded/work"},"data":[]}}}
+{"sent":{"id":3,"method":"GET","path":"/api/mcp","body":null}}
+{"received":{"id":3,"status":200,"body":{"location":{"directory":"/recorded/work"},"data":[{"name":"liveai","status":{"status":"connected"}}]}}}
+{"sent":{"id":4,"method":"POST","path":"/api/session","body":{}}}
+{"received":{"id":4,"status":200,"body":{"data":{"id":"ses_id2","projectID":"removed","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1798705420843,"updated":1798705420843},"location":{"directory":"/recorded/work"}}}}}
+{"sent":{"id":5,"method":"GET","path":"/api/model","body":null}}
+{"received":{"event":{"id":"evt_id3","created":1798705420843,"type":"session.created","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","slug":"lucky-engine","version":"2.2.5","projectID":"removed","location":{"directory":"/recorded/work"},"subpath":""},"durable":{"aggregateID":"ses_id2","seq":0,"version":1}}}}
+{"received":{"id":5,"status":200,"body":{"location":{"directory":"/recorded/work"},"data":[{"id":"fake-model","modelID":"fake-model","providerID":"local-1","name":"fake-model","package":"@opencode/ai/providers/openai-compatible","settings":{"apiKey":"none","baseURL":"http://127.0.0.1:1/v1","provider":"local-1"},"capabilities":{"tools":true,"input":["text","image"],"output":["text"]},"variants":[{"id":"low","settings":{"reasoningEffort":"low"}},{"id":"medium","settings":{"reasoningEffort":"medium"}},{"id":"high","settings":{"reasoningEffort":"high"}}],"time":{"released":0},"cost":[],"status":"active","enabled":true,"limit":{"context":0,"output":1000000}}]}}}
+{"sent":{"id":6,"method":"GET","path":"/api/model/default","body":null}}
+{"received":{"id":6,"status":200,"body":{"location":{"directory":"/recorded/work"},"data":{"id":"fake-model","modelID":"fake-model","providerID":"local-1","name":"fake-model","package":"@opencode/ai/providers/openai-compatible","settings":{"apiKey":"none","baseURL":"http://127.0.0.1:1/v1","provider":"local-1"},"capabilities":{"tools":true,"input":["text","image"],"output":["text"]},"variants":[{"id":"low","settings":{"reasoningEffort":"low"}},{"id":"medium","settings":{"reasoningEffort":"medium"}},{"id":"high","settings":{"reasoningEffort":"high"}}],"time":{"released":0},"cost":[],"status":"active","enabled":true,"limit":{"context":0,"output":1000000}}}}}
+{"sent":{"id":7,"method":"POST","path":"/api/session/ses_id2/prompt","body":{"text":"mk-hold-stop. Call the gate tool once, then reply with the single word done."}}}
+{"received":{"id":7,"status":200,"body":{"data":{"id":"msg_id4","sessionID":"ses_id2","time":{"created":1798705420854},"type":"user","payload":{"text":"mk-hold-stop. Call the gate tool once, then reply with the single word done."},"delivery":"steer"}}}}
+{"received":{"event":{"id":"evt_id5","created":1798705420854,"type":"session.inbox.enqueued","location":{"directory":"/recorded/work"},"data":{"inboxID":"msg_id4","sessionID":"ses_id2","item":{"type":"user","payload":{"text":"mk-hold-stop. Call the gate tool once, then reply with the single word done."},"delivery":"steer"}},"durable":{"aggregateID":"ses_id2","seq":1,"version":1}}}}
+{"received":{"event":{"id":"evt_id6","created":1798705420856,"type":"session.execution.started","data":{"sessionID":"ses_id2"},"durable":{"aggregateID":"ses_id2","seq":2,"version":1}}}}
+{"received":{"event":{"id":"evt_id7","created":1798705420861,"metadata":{"instructions":{"initial":true}},"type":"session.instructions.updated","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","delta":{"core/instructions":"hex-8","core/date":"hex-9","core/environment":"hex-10"}},"durable":{"aggregateID":"ses_id2","seq":3,"version":2}}}}
+{"received":{"event":{"id":"evt_id11","created":1798705420862,"type":"session.inbox.delivered","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","inboxID":"msg_id4"},"durable":{"aggregateID":"ses_id2","seq":4,"version":1}}}}
+{"received":{"event":{"id":"evt_id12","created":1798705420879,"type":"session.step.started","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","agent":"build","model":{"id":"fake-model","providerID":"local-1"},"assistantMessageID":"msg_id13","started":1798705420875},"durable":{"aggregateID":"ses_id2","seq":5,"version":1}}}}
+{"received":{"event":{"id":"evt_id14","created":1798705420881,"type":"session.tool.input.started","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","assistantMessageID":"msg_id13","id":"call_1","name":"liveai_gate"},"durable":{"aggregateID":"ses_id2","seq":6,"version":1}}}}
+{"received":{"event":{"id":"evt_id15","created":1798705420884,"type":"session.tool.input.ended","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","assistantMessageID":"msg_id13","id":"call_1","text":"{}"},"durable":{"aggregateID":"ses_id2","seq":7,"version":1}}}}
+{"received":{"event":{"id":"evt_id16","created":1798705420885,"type":"session.tool.called","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","assistantMessageID":"msg_id13","id":"call_1","input":{},"executed":false},"durable":{"aggregateID":"ses_id2","seq":8,"version":1}}}}
+{"received":{"event":{"id":"evt_id17","created":1798705420887,"type":"session.step.streamed","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","assistantMessageID":"msg_id13"},"durable":{"aggregateID":"ses_id2","seq":9,"version":1}}}}
+{"sent":{"id":8,"method":"POST","path":"/api/session/ses_id2/interrupt","body":null}}
+{"received":{"id":8,"status":200,"body":{"interrupted":true}}}
+{"received":{"event":{"id":"evt_id18","created":1798705420893,"type":"session.tool.failed","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","assistantMessageID":"msg_id13","id":"call_1","error":{"type":"aborted","message":"Tool execution interrupted"},"executed":false},"durable":{"aggregateID":"ses_id2","seq":10,"version":2}}}}
+{"received":{"event":{"id":"evt_id19","created":1798705420895,"type":"session.step.failed","location":{"directory":"/recorded/work"},"data":{"sessionID":"ses_id2","assistantMessageID":"msg_id13","error":{"type":"aborted","message":"Step interrupted"},"rawFinish":"tool_calls","tokens":{"input":10,"output":5,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0},"durable":{"aggregateID":"ses_id2","seq":11,"version":1}}}}
+{"received":{"event":{"id":"evt_id20","created":1798705420896,"type":"session.usage.updated","data":{"sessionID":"ses_id2","cost":0,"tokens":{"input":10,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}}}
+{"received":{"event":{"id":"evt_id21","created":1798705420897,"type":"session.execution.interrupted","data":{"sessionID":"ses_id2","reason":"user"},"durable":{"aggregateID":"ses_id2","seq":12,"version":1}}}}
+{"event":{"kind":"Session","text":"ses_id2"}}
+{"event":{"kind":"Read","text":"00000000-0000-4000-8000-900000000001"}}
+{"event":{"kind":"Event","type":"PromptToolCallEvent","event":{"Id":"call_1","Server":"liveai","Name":"gate","Input":"{}","Arguments":{}}}}
+{"event":{"kind":"Event","type":"PromptToolResultEvent","event":{"Id":"call_1","Output":"Tool execution interrupted","IsError":true}}}
+{"event":{"kind":"Event","type":"PromptUsageEvent","event":{"Usage":{"InputTokens":0,"CachedInputTokens":0,"OutputTokens":0}}}}
+{"event":{"kind":"Finished"}}

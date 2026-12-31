@@ -6,9 +6,14 @@ namespace Markwardt.LiveAi;
 public sealed record CodexSetup : PromptSetup
 {
     /// <summary>
-    /// Gets the API key to use, or <see langword="null" /> for the key of the environment (<see cref="PromptEnvironment.CodexApiKey" />) and, when that is not set either, the sign in already configured in <c>codex</c>. The key the session is created with, whichever it is, is stored with the session, in plain text in its file in the data folder (readable by the current user only on Linux and macOS), so a session that is loaded runs on the same key.
+    /// Gets the API key to use, or <see langword="null" /> for the key of the environment (<see cref="PromptEnvironment.CodexApiKey" />) and, when that is not set either, the sign in already configured in <c>codex</c>. A key in the application's environment variables is not used. The key the session is created with, whichever it is, is stored with the session, in plain text in its file in the data folder (readable by the current user only on Linux and macOS), so a session that is loaded runs on the same key.
     /// </summary>
     public string? ApiKey { get; init; }
+
+    /// <summary>
+    /// Gets the address of the API, such as that of a proxy or router, or <see langword="null" /> for the one of the environment (<see cref="PromptEnvironment.CodexBaseUrl" />) and, when that is not set either, the usual one. An address the application's environment names is not used. Like the key, the address the session is created with is stored with it, so a loaded session sends its key to the same server.
+    /// </summary>
+    public Uri? BaseUrl { get; init; }
 
     /// <summary>
     /// Gets the model that runs for each capability, by a name <see cref="IPrompter.ListModels" /> reports, or <see langword="null" />, the default, to have the library tell them apart by their names. A named model the tool does not offer is passed over for the library's choice, and a <see cref="PromptNoticeEvent" /> says so. It is stored with the session.
@@ -25,6 +30,11 @@ public sealed record CodexSetup : PromptSetup
         base.PrintMembers(builder);
         builder.Append(", ");
         builder.Append("ApiKey = ").Append(ApiKey is null ? string.Empty : "***");
+
+        if (BaseUrl is not null)
+        {
+            builder.Append(", BaseUrl = ").Append(BaseUrl);
+        }
 
         if (Models is not null)
         {

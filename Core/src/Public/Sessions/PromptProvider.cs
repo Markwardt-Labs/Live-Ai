@@ -18,5 +18,10 @@ public enum PromptProvider
     /// <summary>
     /// A model served by a model server on this machine or the network, run through OpenCode (<see cref="LocalSetup" />).
     /// </summary>
-    Local
+    Local,
+
+    /// <summary>
+    /// GitHub Copilot (<c>copilot</c>). Experimental.
+    /// </summary>
+    Copilot
 }

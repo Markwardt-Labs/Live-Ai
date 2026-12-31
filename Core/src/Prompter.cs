@@ -111,6 +111,8 @@ public sealed class Prompter : IPrompter
 
     private readonly Dictionary<string, PromptToolService> services = [];
 
+    private readonly IProviderDefinition.IFactory definitions = new IProviderDefinition.Factory();
+
     private readonly object gate = new();
 
     private readonly StrongBox<PromptEnvironment> current;
@@ -166,11 +168,12 @@ public sealed class Prompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         PromptEnvironment environment = Environment;
-        Check(setup, environment);
+        IProviderDefinition definition = Define(setup, environment);
+        definition.Check();
         CheckConfiguration(environment);
         CheckImages(environment.IsImageGenerationAllowed, environment);
-        PromptSetup given = WithKey(setup, environment);
-        return Service(given, environment).Create(new PromptToolServiceOptions { ApiKey = ApiKey(given), Setup = given, Environment = environment, WorkspacePath = given.WorkspacePath }, cancellation);
+        PromptSetup given = definition.Keyed;
+        return Service(given, environment).Create(new PromptToolServiceOptions { ApiKey = Define(given, environment).ApiKey, Setup = given, Environment = environment, WorkspacePath = given.WorkspacePath }, cancellation);
     }
 
     /// <inheritdoc />
@@ -179,9 +182,10 @@ public sealed class Prompter : IPrompter
         PromptSessionLink link = await Linked(id, cancellation);
         PromptSetup setup = link.Setup ?? throw Unreadable(id);
         PromptEnvironment environment = Environment;
-        Check(setup, environment);
+        IProviderDefinition definition = Define(setup, environment);
+        definition.Check();
         CheckImages(link.IsImageGenerationAllowed, environment);
-        return await Service(setup, environment).Load(id, new PromptToolServiceOptions { ApiKey = ApiKey(setup) }, cancellation);
+        return await Service(setup, environment).Load(id, new PromptToolServiceOptions { ApiKey = definition.ApiKey }, cancellation);
     }
 
     /// <inheritdoc />
@@ -211,8 +215,8 @@ public sealed class Prompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         PromptEnvironment environment = Environment;
-        PromptSetup given = WithKey(setup, environment);
-        return Service(given, environment).ListModels(ApiKey(given), cancellation);
+        PromptSetup given = Define(setup, environment).Keyed;
+        return Service(given, environment).ListModels(Define(given, environment).ApiKey, cancellation);
     }
 
     /// <inheritdoc />
@@ -220,10 +224,11 @@ public sealed class Prompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         PromptEnvironment environment = Environment;
-        Check(setup, environment);
-        PromptSetup given = WithKey(setup, environment);
+        IProviderDefinition definition = Define(setup, environment);
+        definition.Check();
+        PromptSetup given = definition.Keyed;
         PromptModelRequest request = new() { Model = model ?? environment.Capability, Effort = effort ?? environment.Effort };
-        PromptModelSelection selection = await Service(given, environment).Select(request, ApiKey(given), cancellation);
+        PromptModelSelection selection = await Service(given, environment).Select(request, Define(given, environment).ApiKey, cancellation);
 
         return new PromptModelResolution
         {
@@ -239,9 +244,10 @@ public sealed class Prompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         PromptEnvironment environment = Environment;
-        Check(setup, environment);
-        PromptSetup given = WithKey(setup, environment);
-        return Service(given, environment).Test(ApiKey(given), cancellation);
+        IProviderDefinition definition = Define(setup, environment);
+        definition.Check();
+        PromptSetup given = definition.Keyed;
+        return Service(given, environment).Test(Define(given, environment).ApiKey, cancellation);
     }
 
     private async Task<PromptSessionLink> Linked(string id, CancellationToken cancellation)
@@ -250,8 +256,8 @@ public sealed class Prompter : IPrompter
     private async Task<PromptSetup> Stored(string id, CancellationToken cancellation)
         => (await Linked(id, cancellation)).Setup ?? throw Unreadable(id);
 
-    private (Uri Server, PromptCapabilityModels? Models, PromptCapabilityContexts? Contexts) Settle(LocalSetup setup, PromptEnvironment environment)
-        => (setup.Overrides.Server ?? environment.LocalSettings.Server ?? PromptServerSettings.DefaultServer, setup.Overrides.Models ?? environment.LocalSettings.Models, setup.Overrides.Contexts ?? environment.LocalSettings.Contexts);
+    private IProviderDefinition Define(PromptSetup setup, PromptEnvironment environment)
+        => definitions.Create(setup, environment);
 
     private void CheckConfiguration(PromptEnvironment environment)
     {
@@ -273,31 +279,6 @@ public sealed class Prompter : IPrompter
         environment.Storage.Check();
     }
 
-    private void Check(PromptSetup setup, PromptEnvironment environment)
-    {
-        if (setup is LocalSetup local)
-        {
-            PromptCapabilityModels models = Settle(local, environment).Models ?? throw new ArgumentException("Local models need the model to run for each capability, and neither the environment nor the setup of the session name them.", nameof(setup));
-
-            if (new[] { models.Fast, models.Balanced, models.Strong, models.Max }.Any(string.IsNullOrWhiteSpace))
-            {
-                throw new ArgumentException("Every capability needs the name of a model to run.", nameof(setup));
-            }
-        }
-        else if (Preferred(setup) is { } chosen && new[] { chosen.Fast, chosen.Balanced, chosen.Strong, chosen.Max }.Any(string.IsNullOrWhiteSpace))
-        {
-            throw new ArgumentException("Every capability needs the name of a model to run.", nameof(setup));
-        }
-    }
-
-    private PromptCapabilityModels? Preferred(PromptSetup setup)
-        => setup switch
-        {
-            ClaudeSetup claude => claude.Models,
-            CodexSetup codex => codex.Models,
-            _ => null
-        };
-
     private void CheckImages(bool allowed, PromptEnvironment environment)
     {
         if (allowed)
@@ -309,56 +290,25 @@ public sealed class Prompter : IPrompter
     private PromptSessionException Unreadable(string id)
         => new($"The session {id} was stored without the setup it needs to be loaded, so it cannot be loaded or deleted by its identifier.");
 
-    private PromptSetup WithKey(PromptSetup setup, PromptEnvironment environment)
-        => setup switch
-        {
-            ClaudeSetup { ApiKey: null } claude => claude with { ApiKey = environment.ClaudeApiKey },
-            CodexSetup { ApiKey: null } codex => codex with { ApiKey = environment.CodexApiKey },
-            _ => setup
-        };
-
-    private string? ApiKey(PromptSetup setup)
-        => setup switch
-        {
-            ClaudeSetup claude => claude.ApiKey,
-            CodexSetup codex => codex.ApiKey,
-            LocalSetup => null,
-            _ => throw new ArgumentException($"{setup.GetType().Name} is not a kind of session setup the library knows.", nameof(setup))
-        };
-
-    private IPromptEngine CreateEngine(PromptSetup setup, PromptEnvironment environment)
-        => setup switch
-        {
-            ClaudeSetup claude => new ClaudeEngine(environment.ClaudeCommand, environment.ClaudeConfigFolder) { PreferredModels = claude.Models },
-            CodexSetup codex => new CodexEngine(environment.CodexCommand, environment.CodexConfigFolder) { PreferredModels = codex.Models },
-            LocalSetup local => CreateOpenCodeEngine(local, environment),
-            _ => throw new ArgumentException($"{setup.GetType().Name} is not a kind of session setup the library knows.", nameof(setup))
-        };
-
-    private OpenCodeEngine CreateOpenCodeEngine(LocalSetup setup, PromptEnvironment environment)
+    private PromptHelperRoute Route(PromptSetup setup)
     {
-        (Uri server, PromptCapabilityModels? models, PromptCapabilityContexts? contexts) = Settle(setup, environment);
-        return new OpenCodeEngine(environment.LocalCommand, [server.ToString()], null, models, contexts);
+        PromptEnvironment environment = Environment;
+        IProviderDefinition definition = Define(setup, environment);
+        definition.Check();
+        PromptSetup given = definition.ForHelper(setup);
+        return new PromptHelperRoute(Service(given, environment), given, Define(given, environment).ApiKey);
     }
-
-    private string EngineKey(PromptSetup setup, PromptEnvironment environment)
-        => setup switch
-        {
-            ClaudeSetup claude => $"claude|{environment.ClaudeCommand}|{environment.ClaudeConfigFolder}|{claude.Models}",
-            CodexSetup codex => $"codex|{environment.CodexCommand}|{environment.CodexConfigFolder}|{codex.Models}",
-            LocalSetup local => $"local|{environment.LocalCommand}|{Settle(local, environment)}",
-            _ => throw new ArgumentException($"{setup.GetType().Name} is not a kind of session setup the library knows.", nameof(setup))
-        };
 
     private PromptToolService Service(PromptSetup setup, PromptEnvironment environment)
     {
-        string key = EngineKey(setup, environment);
+        IProviderDefinition definition = Define(setup, environment);
+        string key = definition.EngineKey;
 
         lock (gate)
         {
             if (!services.TryGetValue(key, out PromptToolService? service))
             {
-                services[key] = service = new PromptToolService(engines?.Invoke(setup) ?? CreateEngine(setup, environment), store, opener, runner, time);
+                services[key] = service = new PromptToolService(engines?.Invoke(setup) ?? definition.CreateEngine(), store, opener, runner, time, Route);
             }
 
             return service;

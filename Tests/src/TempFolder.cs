@@ -22,7 +22,9 @@ public sealed class TempFolder : IDisposable
     {
         string path = Combine(name);
         string guard = name == "claude" && guarded ? "case \" $* \" in *\" --model \"*) ;; *\" --input-format \"*) exit 0 ;; esac\n" : string.Empty;
-        File.WriteAllText(path, $"#!/bin/sh\n{guard}{body.Replace("$PWD", Path)}\n");
+        // Reading the version of a tool is not a run of it, unless the script is written to answer that.
+        string version = !guarded || body.Contains("--version", StringComparison.Ordinal) ? string.Empty : "if [ \"$1\" = \"--version\" ]; then exit 0; fi\n";
+        File.WriteAllText(path, $"#!/bin/sh\n{version}{guard}{body.Replace("$PWD", Path)}\n");
 
         if (!OperatingSystem.IsWindows())
         {

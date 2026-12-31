@@ -25,7 +25,7 @@ public sealed class PromptSessionStoreTests : IDisposable
 
         await store.Save(link, CancellationToken.None);
 
-        Assert.Equal(link with { Version = 5 }, await new PromptSessionStore(temp.Path).Find(link.Id, CancellationToken.None));
+        Assert.Equal(link with { Version = 6 }, await new PromptSessionStore(temp.Path).Find(link.Id, CancellationToken.None));
     }
 
     [Fact]
@@ -48,7 +48,7 @@ public sealed class PromptSessionStoreTests : IDisposable
         await new PromptSessionStore(temp.Path).Save(link, CancellationToken.None);
 
         JsonElement written = JsonDocument.Parse(await File.ReadAllTextAsync(Directory.GetFiles(Path.Combine(temp.Path, "Sessions")).Single())).RootElement;
-        Assert.Equal(["version", "id", "lastLoaded", "provider", "workingFolder", "aiSessionId", "workspacePath", "isSystemAccessAllowed", "forkedFrom", "forkedAt", "options", "isShellAllowed", "isWebAllowed", "instructions", "storage", "isImageGenerationAllowed", "capability", "effort", "model", "modelVersion", "effortLevel", "ranModel", "ranVersion"], written.EnumerateObject().Select(property => property.Name));
+        Assert.Equal(["version", "id", "lastLoaded", "provider", "workingFolder", "aiSessionId", "workspacePath", "isSystemAccessAllowed", "forkedFrom", "forkedAt", "options", "isShellAllowed", "isWebAllowed", "instructions", "storage", "delegation", "helpers", "isImageGenerationAllowed", "isTaskFollowUpAllowed", "tasks", "endedBecause", "capability", "effort", "model", "modelVersion", "effortLevel", "ranModel", "ranVersion", "earlier", "retired", "handover", "since", "received", "isMoved"], written.EnumerateObject().Select(property => property.Name));
         Assert.Equal("codex", written.GetProperty("provider").GetString());
     }
 
@@ -72,11 +72,11 @@ public sealed class PromptSessionStoreTests : IDisposable
     {
         Guid id = Guid.NewGuid();
         Directory.CreateDirectory(temp.Combine("Sessions"));
-        await File.WriteAllTextAsync(temp.Combine($"Sessions/{id:N}.json"), $$$"""{"version":5,"id":"{{{id:N}}}","lastLoaded":"2026-11-01T12:00:00+00:00","provider":"claude","capability":"Max","reasoning":"High","isPersistent":true,"isShellAllowed":true,"mounts":{"a":{"path":"/x"}},"label":"old","workingFolder":"/work","aiSessionId":"abc","options":{"tool":"claude"}}""");
+        await File.WriteAllTextAsync(temp.Combine($"Sessions/{id:N}.json"), $$$"""{"version":6,"id":"{{{id:N}}}","lastLoaded":"2026-11-01T12:00:00+00:00","provider":"claude","capability":"Max","reasoning":"High","isPersistent":true,"isShellAllowed":true,"mounts":{"a":{"path":"/x"}},"label":"old","workingFolder":"/work","aiSessionId":"abc","options":{"tool":"claude"}}""");
 
         PromptSessionLink? found = await new PromptSessionStore(temp.Path).Find(id, CancellationToken.None);
 
-        Assert.Equal(new PromptSessionLink { LastLoaded = TestModels.Loaded, Id = id, Provider = PromptProvider.Claude, WorkingFolder = "/work", AiSessionId = "abc", Capability = PromptCapability.Max, IsShellAllowed = true, Setup = new ClaudeSetup(), Version = 5 }, found);
+        Assert.Equal(new PromptSessionLink { LastLoaded = TestModels.Loaded, Id = id, Provider = PromptProvider.Claude, WorkingFolder = "/work", AiSessionId = "abc", Capability = PromptCapability.Max, IsShellAllowed = true, Setup = new ClaudeSetup(), Version = 6 }, found);
     }
 
     [Fact]
@@ -196,11 +196,11 @@ public sealed class PromptSessionStoreTests : IDisposable
 
         PromptSessionLink found = (await new PromptSessionStore(temp.Path).Find(id, CancellationToken.None))!;
 
-        Assert.Equal(("tool-session", true, PromptCapability.Strong, PromptEffort.Max, 5), (found.AiSessionId, found.IsSystemAccessAllowed, found.Capability, found.Effort, found.Version));
+        Assert.Equal(("tool-session", true, PromptCapability.Strong, PromptEffort.Max, 6), (found.AiSessionId, found.IsSystemAccessAllowed, found.Capability, found.Effort, found.Version));
         Assert.IsType<ClaudeSetup>(found.Setup);
         Assert.Equal(Legacy(id), await File.ReadAllTextAsync(path + ".v1.bak"));
         JsonObject stored = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
-        Assert.Equal((5, "claude"), (stored["version"]!.GetValue<int>(), stored["provider"]!.GetValue<string>()));
+        Assert.Equal((6, "claude"), (stored["version"]!.GetValue<int>(), stored["provider"]!.GetValue<string>()));
         Assert.False(stored.ContainsKey("upgradedFrom"));
         Assert.False(stored.ContainsKey("sandbox"));
         Assert.Equal(["Sessions"], Directory.GetDirectories(temp.Path).Select(Path.GetFileName));
@@ -217,13 +217,13 @@ public sealed class PromptSessionStoreTests : IDisposable
         await store.Find(id, CancellationToken.None);
 
         PromptSessionLink again = (await new PromptSessionStore(temp.Path).Find(id, CancellationToken.None))!;
-        Assert.Equal(5, again.Version);
+        Assert.Equal(6, again.Version);
         Assert.DoesNotContain(Directory.GetFiles(temp.Combine("Sessions"), "*.bak"), file => !file.EndsWith(".v1.bak", StringComparison.Ordinal));
 
         await store.Save(again with { IsShellAllowed = true }, CancellationToken.None);
 
         PromptSessionLink saved = (await new PromptSessionStore(temp.Path).Find(id, CancellationToken.None))!;
-        Assert.Equal((5, true), (saved.Version, saved.IsShellAllowed));
+        Assert.Equal((6, true), (saved.Version, saved.IsShellAllowed));
         Assert.DoesNotContain("upgradedFrom", await File.ReadAllTextAsync(temp.Combine($"Sessions/{id:N}.json")));
     }
 
@@ -336,7 +336,7 @@ public sealed class PromptSessionStoreTests : IDisposable
 
         PromptSessionLink found = (await new PromptSessionStore(temp.Path).Find(id, CancellationToken.None))!;
 
-        Assert.Equal((PromptProvider.Local, PromptCapability.Strong, 5), (found.Provider, found.Capability, found.Version));
+        Assert.Equal((PromptProvider.Local, PromptCapability.Strong, 6), (found.Provider, found.Capability, found.Version));
         Assert.Equal(text, await File.ReadAllTextAsync(path + ".v2.bak"));
         Assert.Equal("local", JsonNode.Parse(await File.ReadAllTextAsync(path))!["provider"]!.GetValue<string>());
     }
@@ -359,7 +359,7 @@ public sealed class PromptSessionStoreTests : IDisposable
         Guid id = Guid.NewGuid();
         Directory.CreateDirectory(temp.Combine("Sessions"));
         string path = temp.Combine($"Sessions/{id:N}.json");
-        await File.WriteAllTextAsync(path, $$"""{ "version": 5, "id": "{{id:N}}", "provider": "claude", "workingFolder": "/w" }""");
+        await File.WriteAllTextAsync(path, $$"""{ "version": 6, "id": "{{id:N}}", "provider": "claude", "workingFolder": "/w" }""");
         DateTime written = new(2026, 3, 1, 8, 30, 0, DateTimeKind.Utc);
         File.SetLastWriteTimeUtc(path, written);
 
@@ -397,7 +397,7 @@ public sealed class PromptSessionStoreTests : IDisposable
 
         PromptSessionLink found = (await new PromptSessionStore(temp.Path).Find(id, CancellationToken.None))!;
 
-        Assert.Equal((true, 5), (found.IsSystemAccessAllowed, found.Version));
+        Assert.Equal((true, 6), (found.IsSystemAccessAllowed, found.Version));
         Assert.Equal(text, await File.ReadAllTextAsync(path + ".v4.bak"));
         JsonObject stored = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
         Assert.Equal((true, false), (stored["isSystemAccessAllowed"]!.GetValue<bool>(), stored.ContainsKey("isSandboxed")));

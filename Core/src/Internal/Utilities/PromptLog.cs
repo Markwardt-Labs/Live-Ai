@@ -13,6 +13,13 @@ internal interface IPromptLog
     void State(string sessionId, PromptSessionState state);
 
     /// <summary>
+    /// Gets what reports the type and size of each message of a session's tool process.
+    /// </summary>
+    /// <param name="sessionId">The identifier of the session.</param>
+    /// <returns>The trace, or <see langword="null" /> when trace messages are not logged.</returns>
+    IPromptTrace? Trace(string sessionId);
+
+    /// <summary>
     /// Reports what became of input given while the AI was working.
     /// </summary>
     /// <param name="sessionId">The identifier of the session.</param>
@@ -73,6 +80,13 @@ internal sealed partial class PromptLog : IPromptLog
     /// <param name="logger">The caller's logger, or <see langword="null" /> to report nothing.</param>
     public PromptLog(ILogger? logger)
         => this.logger = logger ?? NullLogger.Instance;
+
+    /// <inheritdoc />
+    public IPromptTrace? Trace(string sessionId)
+        => logger.IsEnabled(LogLevel.Trace) ? new PromptTrace((direction, type, size) => Protocol(sessionId, direction, type, size)) : null;
+
+    [LoggerMessage(EventId = 11, Level = LogLevel.Trace, Message = "Session {SessionId}: {Direction} {Type} ({Size} bytes).")]
+    private partial void Protocol(string sessionId, string direction, string type, int size);
 
     /// <inheritdoc />
     [LoggerMessage(EventId = 1, Level = LogLevel.Debug, Message = "Session {SessionId} is now {State}.")]

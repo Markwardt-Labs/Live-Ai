@@ -379,23 +379,23 @@ public sealed class PromptSetupTests
 #pragma warning restore CS0162
     }
 
-    private PromptEngineEvent Usage(long input, long output, decimal? cost = null)
-        => new() { Kind = PromptEngineEventKind.Event, Event = new PromptUsageEvent { Usage = new PromptUsage { InputTokens = input, OutputTokens = output, CostUsd = cost } } };
+    private PromptEngineEvent Usage(long input, long output)
+        => new() { Kind = PromptEngineEventKind.Event, Event = new PromptUsageEvent { Usage = new PromptUsage { InputTokens = input, OutputTokens = output } } };
 
-    private void EveryPromptUses(long input, long output, decimal? cost = null)
-        => runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Reply, "ok"), Usage(input, output, cost), Event(PromptEngineEventKind.Finished)));
+    private void EveryPromptUses(long input, long output)
+        => runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Reply, "ok"), Usage(input, output), Event(PromptEngineEventKind.Finished)));
 
     [Fact]
     public async Task Usage_AddsUpWhatEveryPromptUsed()
     {
         PromptSession session = Session();
-        EveryPromptUses(100, 20, 0.25m);
+        EveryPromptUses(100, 20);
 
         Assert.Equal(new PromptUsage(), session.Usage);
         await session.Request("one");
         await session.Request("two");
 
-        Assert.Equal(new PromptUsage { InputTokens = 200, OutputTokens = 40, CostUsd = 0.5m }, session.Usage);
+        Assert.Equal(new PromptUsage { InputTokens = 200, OutputTokens = 40 }, session.Usage);
     }
 
     [Fact]
