@@ -1,0 +1,105 @@
+namespace Markwardt.LiveAi;
+
+/// <summary>
+/// The temporary folder of the session as the AI's file tools see it: a sandbox on the folder, so that no link leads out of it, which makes the folder again for whatever writes into it, reads a missing one as empty and tells it what is used.
+/// </summary>
+/// <param name="temp">The temporary folder of the session.</param>
+internal sealed class SessionTempStore(ISessionTemp temp) : IStore, IStoreTransfer, IDiskBacked
+{
+    /// <inheritdoc />
+    public IAsyncEnumerable<StoreEntry> List(string directory, bool recursive = false, CancellationToken cancellation = default)
+    {
+        if (Disk() is { } disk)
+        {
+            return disk.List(directory, recursive, cancellation);
+        }
+
+        return directory.Length == 0 ? AsyncEnumerable.Empty<StoreEntry>() : throw new DirectoryNotFoundException($"The folder '{directory}' does not exist.");
+    }
+
+    /// <inheritdoc />
+    public Task<Stream> Open(string path, StoreOpenMode mode, CancellationToken cancellation = default)
+    {
+        DiskStore disk = mode is StoreOpenMode.Read or StoreOpenMode.Open ? Found(path) : Made(path);
+        temp.Touch(path);
+        return disk.Open(path, mode, cancellation);
+    }
+
+    /// <inheritdoc />
+    public Task CreateFolder(string path, CancellationToken cancellation = default)
+    {
+        DiskStore disk = Made(path);
+        temp.Touch(path);
+        return disk.CreateFolder(path, cancellation);
+    }
+
+    /// <inheritdoc />
+    public Task Delete(string path, CancellationToken cancellation = default)
+        => Found(path).Delete(path, cancellation);
+
+    /// <inheritdoc />
+    public Task Move(string from, string to, CancellationToken cancellation = default)
+    {
+        DiskStore disk = Found(from);
+        temp.Touch(from);
+        temp.Touch(to);
+        return disk.Move(from, to, cancellation);
+    }
+
+    /// <inheritdoc />
+    public Task<bool> IsFolder(string path, CancellationToken cancellation = default)
+        => Disk() is { } disk ? disk.IsFolder(path, cancellation) : Task.FromResult(path.Length == 0);
+
+    /// <inheritdoc />
+    public Task<long> GetSize(string path, CancellationToken cancellation = default)
+    {
+        if (Disk() is { } disk)
+        {
+            return disk.GetSize(path, cancellation);
+        }
+
+        return path.Length == 0 ? Task.FromResult(0L) : throw new FileNotFoundException($"'{path}' does not exist.");
+    }
+
+    /// <inheritdoc />
+    public Task Copy(string from, string to, CancellationToken cancellation = default)
+    {
+        DiskStore disk = Found(from);
+        temp.Touch(from);
+        temp.Touch(to);
+        return disk.Copy(from, to, cancellation);
+    }
+
+    /// <inheritdoc />
+    public Task<bool> TryMoveTo(string from, IStore target, string to, CancellationToken cancellation = default)
+    {
+        DiskStore disk = Found(from);
+        temp.Touch(from);
+        return disk.TryMoveTo(from, target, to, cancellation);
+    }
+
+    /// <inheritdoc />
+    public Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
+    {
+        DiskStore disk = Found(from);
+        temp.Touch(from);
+        return disk.TryCopyTo(from, target, to, cancellation);
+    }
+
+    /// <inheritdoc />
+    public DiskStore? Writable(string path)
+    {
+        DiskStore disk = Made(path);
+        temp.Touch(path);
+        return disk;
+    }
+
+    private DiskStore? Disk()
+        => temp.Existing is { } folder ? new DiskStore(folder) : null;
+
+    private DiskStore Found(string path)
+        => Disk() ?? throw new FileNotFoundException($"'{path}' does not exist.");
+
+    private DiskStore Made(string path)
+        => temp.Make() is { } folder ? new DiskStore(folder) : throw new IOException($"'{path}' cannot be written: there is no temporary folder.");
+}

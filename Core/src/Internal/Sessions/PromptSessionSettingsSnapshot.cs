@@ -56,7 +56,7 @@ internal sealed record PromptSessionSettingsSnapshot
     public string? Instructions { get; init; }
 
     /// <summary>
-    /// Gets how the session storage and the cache behave.
+    /// Gets how the session storage and the temporary folder behave.
     /// </summary>
     public required PromptStorageSettings Storage { get; init; }
 

@@ -579,16 +579,16 @@ public sealed class FakePromptSessionTests
     {
         FakePromptSession session = Session().Reply("x");
         await session.Workspace.WriteText(".liveai-session/a.txt", "kept");
-        await session.Workspace.WriteText(".liveai-cache/b.txt", "kept too");
+        await session.Workspace.WriteText(".liveai-temp/b.txt", "kept too");
 
         FakePromptSession fork = (FakePromptSession)await session.Fork();
 
         Assert.Equal("kept", await session.Workspace.ReadText(".liveai-session/a.txt"));
         Assert.Empty(await fork.Workspace.List(".liveai-session").ToListAsync());
-        Assert.Empty(await fork.Workspace.List(".liveai-cache").ToListAsync());
+        Assert.Empty(await fork.Workspace.List(".liveai-temp").ToListAsync());
         await session.DisposeAsync();
         Assert.Empty(await session.Workspace.List(".liveai-session").ToListAsync());
-        Assert.Empty(await session.Workspace.List(".liveai-cache").ToListAsync());
+        Assert.Empty(await session.Workspace.List(".liveai-temp").ToListAsync());
     }
 
     [Fact]

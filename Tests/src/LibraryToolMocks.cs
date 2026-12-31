@@ -8,13 +8,12 @@ internal static class LibraryToolMocks
     extension(Mock<IPromptLibraryTools> tools)
     {
         /// <summary>
-        /// Names and builds the tools that are offered in every session: the time, the search of tools and the delegation, besides the search of the web, and names the cache.
+        /// Names and builds the tools that are offered in every session: the time, the search of tools and the delegation, besides the search of the web, and names the places of the session's storage.
         /// </summary>
         public void OfferTheEverydayTools()
         {
             tools.SetupGet(mock => mock.SessionName).Returns(".liveai-session");
-            tools.SetupGet(mock => mock.CacheName).Returns(".liveai-cache");
-            tools.SetupGet(mock => mock.WorkspaceTempName).Returns(".liveai-temp");
+            tools.SetupGet(mock => mock.TempName).Returns(".liveai-temp");
             tools.SetupGet(mock => mock.DownloadName).Returns("download_url");
             tools.SetupGet(mock => mock.SearchName).Returns("search_web");
             tools.SetupGet(mock => mock.GenerateImageName).Returns("generate_image");

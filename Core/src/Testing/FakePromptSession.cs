@@ -62,7 +62,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
 
     private readonly IStore sessionStore = new MemoryStore();
 
-    private readonly IStore cacheStore = new MemoryStore();
+    private readonly IStore tempStore = new MemoryStore();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FakePromptSession" /> class.
@@ -79,7 +79,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
         Id = Guid.NewGuid().ToString("N");
         WorkspacePath = DefaultWorkspace();
         PromptLibraryTools library = new();
-        Workspace = new MountedStore(new MemoryStore(), new Dictionary<string, IStore> { [library.SessionName] = sessionStore, [library.CacheName] = cacheStore });
+        Workspace = new MountedStore(new MemoryStore(), new Dictionary<string, IStore> { [library.SessionName] = sessionStore, [library.TempName] = tempStore });
         settings = new PromptSessionSettings(new PromptSessionRecord { Id = Guid.NewGuid(), Engine = new ClaudeEngine(), WorkingFolder = string.Empty, LastLoaded = this.time.GetUtcNow() }, [.. library.GetReservedNames(), "respond"]);
     }
 
@@ -588,7 +588,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
         Close();
         closing.Cancel();
         output.Complete();
-        _ = ClearCache();
+        _ = ClearStorage();
     }
 
     /// <inheritdoc />
@@ -599,7 +599,7 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
         turn.Release();
         await pumping.ContinueWith(static _ => { }, CancellationToken.None);
         output.Complete();
-        await ClearCache();
+        await ClearStorage();
     }
 
     internal FakePromptSession Resume()
@@ -611,9 +611,9 @@ public sealed class FakePromptSession : IPromptSession, IPromptCollector
         }
     }
 
-    private async Task ClearCache()
+    private async Task ClearStorage()
     {
-        foreach (IStore store in new[] { sessionStore, cacheStore })
+        foreach (IStore store in new[] { sessionStore, tempStore })
         {
             foreach (StoreEntry entry in await store.List(string.Empty).ToListAsync())
             {

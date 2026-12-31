@@ -26,11 +26,6 @@ internal sealed class StoredFile
     public long Used { get; set; }
 
     /// <summary>
-    /// Gets or sets when the file was last used (read or written) on the clock of the session, from which it expires.
-    /// </summary>
-    public DateTimeOffset UsedAt { get; set; }
-
-    /// <summary>
     /// Gets or sets when the bytes last moved between memory and a file, which keeps a file from moving back at once.
     /// </summary>
     public DateTimeOffset TierAt { get; set; }

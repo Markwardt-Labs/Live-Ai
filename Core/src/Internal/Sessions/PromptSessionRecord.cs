@@ -71,7 +71,7 @@ internal sealed record PromptSessionRecord
     public string? Instructions { get; init; }
 
     /// <summary>
-    /// Gets how the session storage and the cache of the session behave, which is stored.
+    /// Gets how the session storage and the temporary folder of the session behave, which is stored.
     /// </summary>
     public PromptStorageSettings Storage { get; init; } = new();
 

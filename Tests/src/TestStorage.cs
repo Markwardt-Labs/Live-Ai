@@ -17,7 +17,7 @@ internal static class TestStorage
     /// <param name="memoryLimit">How many bytes stay in memory.</param>
     /// <param name="fileLimit">The most bytes a file may have.</param>
     /// <param name="time">The clock, or <see langword="null" /> for the system's.</param>
-    /// <param name="retention">How long unused files in an expiring store are kept.</param>
+    /// <param name="retention">How long unused entries of a temporary folder are kept.</param>
     /// <returns>The pool.</returns>
     public static StoragePool Pool(string? folder, long memoryLimit = 64L * 1024 * 1024, long fileLimit = 256L * 1024 * 1024, TimeProvider? time = null, TimeSpan? retention = null)
         => new(time ?? TimeProvider.System, new PromptStorageSettings { MemoryLimit = memoryLimit, FileLimit = fileLimit, Retention = retention ?? TimeSpan.FromMinutes(30) }, folder);
@@ -43,7 +43,7 @@ internal static class TestStorage
                     pools[kind] = pool = Pool(Path.Combine(folder, "pool"), kind == "spilled" ? 0 : 64L * 1024 * 1024);
                 }
 
-                return pool.Create("session", false);
+                return pool.Create("session");
         }
     }
 }

@@ -197,36 +197,84 @@ public sealed class PromptToolSessionTests : IDisposable
     }
 
     [Fact]
-    public async Task Ask_TheAiWritesInTheCacheAndTheTempFolder_AndBothAreGoneWhenTheSessionEnds()
+    public async Task Ask_TheAiWritesInItsSessionStorageAndTemporaryFolder_AndBothAreGoneWhenTheSessionEnds()
     {
         Directory.CreateDirectory(temp.Combine("work"));
         string script = Library(
-            Call("write_file", """{"path":".liveai-cache/a.txt","content":"cached"}""", "w1.txt"),
-            Call("write_file", """{"path":".liveai-session/s.txt","content":"kept"}""", "w2.txt"),
-            Call("write_file", """{"path":".liveai-temp/b.txt","content":"timed"}""", "w3.txt"));
+            Call("write_file", """{"path":".liveai-session/s.txt","content":"kept"}""", "w1.txt"),
+            Call("write_file", """{"path":".liveai-temp/b.txt","content":"timed"}""", "w2.txt"));
         IPromptSession session = await Session(script, temp.Combine("work"));
         session.Configuration.Storage = new PromptStorageSettings { MemoryLimit = 0 };
 
         await session.Request("work");
 
         string folder = temp.Combine($"data/{session.Id}");
-        Assert.Single(Directory.GetFiles(Path.Combine(folder, "cache"), "*.bin"));
         Assert.Single(Directory.GetFiles(Path.Combine(folder, "session"), "*.bin"));
-        Assert.Equal("cached", await session.Workspace.ReadText(".liveai-cache/a.txt"));
         Assert.Equal("kept", await session.Workspace.ReadText(".liveai-session/s.txt"));
-        Assert.Equal("timed", await File.ReadAllTextAsync(temp.Combine("work/.liveai-temp/b.txt")));
-        Assert.Equal("*\n", await File.ReadAllTextAsync(temp.Combine("work/.liveai-temp/.gitignore")));
-        Assert.False(File.Exists(temp.Combine("work/a.txt")));
+        Assert.Equal("timed", await File.ReadAllTextAsync(Path.Combine(folder, "temp/b.txt")));
+        Assert.Empty(Directory.GetFileSystemEntries(temp.Combine("work")));
 
         await session.DisposeAsync();
 
         Assert.False(Directory.Exists(folder));
-        Assert.False(Directory.Exists(temp.Combine("work/.liveai-temp")));
-        Assert.Empty(await session.Workspace.List(".liveai-cache", true).ToListAsync());
+        Assert.Empty(await session.Workspace.List(".liveai-temp", true).ToListAsync());
     }
 
     [Fact]
-    public async Task Ask_AFolderOfTheNameOfTheTempFolderThatSomethingElseMade_IsNeverTouched()
+    public async Task Ask_AfterACommandRemovesTheTemporaryFolder_TheNextCommandFindsItAgain()
+    {
+        string script = Library(
+            Call("shell", """{"command":"echo a > \"$LIVEAI_TEMP/first\"; rm -rf \"$LIVEAI_TEMP\"; test ! -e \"$LIVEAI_TEMP\" && echo removed"}""", "c1.txt"),
+            Call("shell", """{"command":"test -d \"$LIVEAI_TEMP\" && echo found again; echo b > \"$LIVEAI_TEMP/second\""}""", "c2.txt"),
+            Call("read_file", """{"path":".liveai-temp/second"}""", "read.txt"));
+        IPromptSession session = await Session(script, temp.Combine("work"));
+        session.Configuration.IsShellAllowed = true;
+
+        await session.Request("work");
+
+        Assert.Contains("removed", await File.ReadAllTextAsync(temp.Combine("c1.txt")));
+        Assert.Contains("found again", await File.ReadAllTextAsync(temp.Combine("c2.txt")));
+        Assert.Contains("1\\tb", await File.ReadAllTextAsync(temp.Combine("read.txt")));
+    }
+
+    [Fact]
+    public async Task Ask_ASessionThatDownloadsAndRunsCommands_LeavesNothingInTheWorkspace()
+    {
+        using HttpListener server = new();
+        TcpListener probe = new(IPAddress.Loopback, 0);
+        probe.Start();
+        string address = $"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}/";
+        probe.Stop();
+        server.Prefixes.Add(address);
+        server.Start();
+        Task serving = Task.Run(async () =>
+        {
+            HttpListenerContext context = await server.GetContextAsync();
+            await context.Response.OutputStream.WriteAsync("payload"u8.ToArray());
+            context.Response.Close();
+        });
+        string script = Library(
+            Call("download_url", $$"""{"url":"{{address}}data.bin"}""", "download.txt"),
+            Call("shell", """{"command":"cat \"$LIVEAI_TEMP/downloads/data.bin\"; echo made > \"$LIVEAI_TEMP/made\""}""", "command.txt"),
+            Call("shell", """{"command":"echo background >> \"$LIVEAI_TEMP/made\"","background":true}""", "background.txt"),
+            Call("task_wait", """{"timeout_seconds":30}""", "wait.txt"));
+        IPromptSession session = await Session(script, temp.Combine("work"));
+        session.Configuration.IsShellAllowed = true;
+        session.Configuration.IsWebAllowed = true;
+
+        await session.Request("work");
+        await serving;
+
+        Assert.Contains("Saved .liveai-temp/downloads/data.bin", await File.ReadAllTextAsync(temp.Combine("download.txt")));
+        Assert.Contains("payload", await File.ReadAllTextAsync(temp.Combine("command.txt")));
+        Assert.Equal("made\nbackground\n", await session.Workspace.ReadText(".liveai-temp/made"));
+        Assert.Empty(Directory.GetFileSystemEntries(temp.Combine("work")));
+        await session.DisposeAsync();
+        Assert.Empty(Directory.GetFileSystemEntries(temp.Combine("work")));
+    }
+
+    [Fact]
+    public async Task Ask_AFolderOfTheNameOfTheTemporaryFolderInTheWorkspace_IsLeftAsItIs()
     {
         Directory.CreateDirectory(temp.Combine("work/.liveai-temp"));
         await File.WriteAllTextAsync(temp.Combine("work/.liveai-temp/theirs.txt"), "mine");
@@ -236,7 +284,7 @@ public sealed class PromptToolSessionTests : IDisposable
         await session.Request("work");
         await session.DisposeAsync();
 
+        Assert.Equal(["theirs.txt"], Directory.GetFileSystemEntries(temp.Combine("work/.liveai-temp")).Select(Path.GetFileName));
         Assert.Equal("mine", await File.ReadAllTextAsync(temp.Combine("work/.liveai-temp/theirs.txt")));
-        Assert.False(File.Exists(temp.Combine("work/.liveai-temp/.gitignore")));
     }
 }

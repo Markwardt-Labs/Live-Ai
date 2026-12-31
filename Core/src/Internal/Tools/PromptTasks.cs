@@ -20,7 +20,7 @@ internal interface IPromptTasks : IAsyncDisposable
     /// Tells the session that a command is running, which the foreground commands of the shell tool do for as long as they run, and the background commands do by themselves.
     /// </summary>
     /// <returns>The hold, which is disposed when the command ends.</returns>
-    IDisposable Hold();
+    ICommandHold Hold();
 
     /// <summary>
     /// Starts a helper that keeps working after this call returns.
@@ -96,7 +96,7 @@ internal interface IPromptTasks : IAsyncDisposable
 /// <param name="hold">Called when a command starts, and the hold it returns is disposed when the command ends, or <see langword="null" /> for none.</param>
 /// <param name="starter">Gives the starter that runs the commands elsewhere, or <see langword="null" /> to run them here.</param>
 /// <param name="issued">How many identifiers were given out before, so that none is given again.</param>
-internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? hold = null, Func<IToolProcessStarter?>? starter = null, int issued = 0) : IPromptTasks
+internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>? hold = null, Func<IToolProcessStarter?>? starter = null, int issued = 0) : IPromptTasks
 {
     private readonly TimeProvider clock = time ?? TimeProvider.System;
 
@@ -133,11 +133,11 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
         ShellOutput output = new();
         task.Output = output;
 
-        IDisposable held = Hold();
+        ICommandHold held = Hold();
 
         try
         {
-            Process process = shell.Start(workingFolder, command, workspaceFolder);
+            Process process = shell.Start(workingFolder, command, workspaceFolder, held.TempFolder);
             Started?.Invoke(task.Id, task.Description);
             _ = Run(task, process, output, seconds, held);
         }
@@ -152,8 +152,8 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
     }
 
     /// <inheritdoc />
-    public IDisposable Hold()
-        => hold?.Invoke() ?? new Idle();
+    public ICommandHold Hold()
+        => hold?.Invoke() ?? new CommandHold();
 
     /// <inheritdoc />
     public string StartHelper(string description, Func<CancellationToken, Task<string>> run)
@@ -501,13 +501,6 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<IDisposable>? 
 
     private string Span(TimeSpan time)
         => time.TotalMinutes >= 1 ? $"{(int)time.TotalMinutes} min {time.Seconds} s" : $"{Math.Max(1, (int)time.TotalSeconds)} s";
-
-    private sealed class Idle : IDisposable
-    {
-        public void Dispose()
-        {
-        }
-    }
 
     private sealed class BackgroundTask(string id, string description, TimeProvider clock)
     {

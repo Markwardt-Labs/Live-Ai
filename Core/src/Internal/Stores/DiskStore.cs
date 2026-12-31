@@ -5,7 +5,7 @@ namespace Markwardt.LiveAi;
 /// </summary>
 /// <param name="root">The full path of the folder.</param>
 /// <param name="sandbox">Whether only paths inside the folder are accepted.</param>
-internal sealed class DiskStore(string root, bool sandbox = true) : IStore, IStoreTransfer
+internal sealed class DiskStore(string root, bool sandbox = true) : IStore, IStoreTransfer, IDiskBacked
 {
     /// <summary>
     /// Makes a store of an existing folder.
@@ -69,11 +69,33 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
     /// <inheritdoc />
     public Task Copy(string from, string to, CancellationToken cancellation = default)
     {
-        string source = Resolve(from);
-        string destination = Resolve(to);
-        Changeable(to, destination);
+        Duplicate(from, this, to);
+        return Task.CompletedTask;
+    }
 
-        if (source == Root || destination == Root || Path.GetPathRoot(destination) == destination)
+    /// <inheritdoc />
+    public Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
+    {
+        if (target is not IDiskBacked backed || backed.Writable(to) is not { } other)
+        {
+            return Task.FromResult(false);
+        }
+
+        Duplicate(from, other, to);
+        return Task.FromResult(true);
+    }
+
+    /// <inheritdoc />
+    public DiskStore? Writable(string path)
+        => this;
+
+    private void Duplicate(string from, DiskStore other, string to)
+    {
+        string source = Resolve(from);
+        string destination = other.Resolve(to);
+        other.Changeable(to, destination);
+
+        if (source == Root || destination == other.Root || Path.GetPathRoot(destination) == destination)
         {
             throw new ArgumentException("The root of the store itself cannot be copied or be the destination.");
         }
@@ -95,7 +117,7 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
             throw new IOException($"The folder '{from}' cannot be copied into itself.");
         }
 
-        EnsureFolder(Path.GetDirectoryName(destination)!);
+        other.EnsureFolder(Path.GetDirectoryName(destination)!);
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
 
         try
@@ -128,8 +150,6 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
 
             throw;
         }
-
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -227,7 +247,7 @@ internal sealed class DiskStore(string root, bool sandbox = true) : IStore, ISto
 
     /// <inheritdoc />
     public Task<bool> TryMoveTo(string from, IStore target, string to, CancellationToken cancellation = default)
-        => Task.FromResult(target is DiskStore other && Relocate(from, other, to));
+        => Task.FromResult(target is IDiskBacked backed && backed.Writable(to) is { } other && Relocate(from, other, to));
 
     /// <summary>
     /// Tells where a path really leads: made full from the folder, with every link on the way resolved.

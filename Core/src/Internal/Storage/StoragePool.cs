@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The storage of one session: the memory the session storage and the cache share, the folder on disk the files that do not fit move to, and the work in the background that moves them.
+/// The storage of one session: the memory of the session storage, the folder on disk the files that do not fit move to, and the work in the background that moves them.
 /// </summary>
 internal interface IStoragePool : IAsyncDisposable
 {
@@ -21,6 +21,11 @@ internal interface IStoragePool : IAsyncDisposable
     TimeProvider Time { get; }
 
     /// <summary>
+    /// Gets the folder of the session on disk, or <see langword="null" /> when everything stays in memory.
+    /// </summary>
+    string? Root { get; }
+
+    /// <summary>
     /// Gets how many bytes the files in memory take.
     /// </summary>
     long MemoryUsed { get; }
@@ -29,9 +34,8 @@ internal interface IStoragePool : IAsyncDisposable
     /// Makes a store that shares the memory and the disk folder of the pool.
     /// </summary>
     /// <param name="name">The name of the store, which is the name of its folder on disk.</param>
-    /// <param name="expires">Whether the files of the store are removed after they were not used for the retention.</param>
     /// <returns>The store.</returns>
-    IStore Create(string name, bool expires);
+    IStore Create(string name);
 
     /// <summary>
     /// Gives the next sequence number, which orders files by how recently they were used. The caller holds <see cref="Gate" />.
@@ -73,17 +77,10 @@ internal interface IStoragePool : IAsyncDisposable
     Task Settle(CancellationToken cancellation = default);
 
     /// <summary>
-    /// Removes the files of the stores that expire which were not used for the retention.
+    /// Adds work that runs regularly on the clock of the pool, such as removing what was not used for the retention, and starts the timer for it if it is not running yet.
     /// </summary>
-    /// <param name="cancellation">Cancels the work.</param>
-    /// <returns>A task that completes when the files are removed.</returns>
-    Task Expire(CancellationToken cancellation = default);
-
-    /// <summary>
-    /// Starts the timer that expires files regularly, on the clock of the pool, if it is not running yet, and adds work that runs on every tick besides the expiry of the pool's own files.
-    /// </summary>
-    /// <param name="sweep">Work to run on every tick, or <see langword="null" /> for none.</param>
-    void Watch(Action? sweep = null);
+    /// <param name="sweep">The work to run on every tick; adding the same work again changes nothing.</param>
+    void Watch(Action sweep);
 }
 
 /// <inheritdoc />
@@ -93,7 +90,7 @@ internal interface IStoragePool : IAsyncDisposable
 /// <param name="report">Receives what is worth a look, or <see langword="null" /> to drop it.</param>
 internal sealed class StoragePool(TimeProvider time, PromptStorageSettings settings, string? root, Action<string>? report = null) : IStoragePool
 {
-    private static readonly string[] folderNames = ["session", "cache"];
+    private static readonly string[] folderNames = ["session", "temp"];
 
     private readonly object gate = new();
 
@@ -140,6 +137,9 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
 
     /// <inheritdoc />
     public TimeProvider Time => time;
+
+    /// <inheritdoc />
+    public string? Root => root;
 
     /// <inheritdoc />
     public long MemoryUsed
@@ -246,9 +246,9 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
     }
 
     /// <inheritdoc />
-    public IStore Create(string name, bool expires)
+    public IStore Create(string name)
     {
-        TieredStore store = new(this, name, expires);
+        TieredStore store = new(this, name);
 
         lock (gate)
         {
@@ -310,7 +310,7 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 diskFailed = true;
-                Report($"The disk folder of the session's storage cannot be used ({exception.Message}), so files stay in memory.");
+                Report($"The disk folder of the session's storage cannot be used ({exception.Message}), so files stay in memory and the temporary folder of the session is made elsewhere.");
                 return null;
             }
         }
@@ -330,30 +330,7 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
     }
 
     /// <inheritdoc />
-    public Task Expire(CancellationToken cancellation = default)
-    {
-        List<string> garbage = [];
-
-        lock (gate)
-        {
-            DateTimeOffset cutoff = time.GetUtcNow() - current.Retention;
-
-            foreach (TieredStore store in stores.Where(store => store.Expires))
-            {
-                store.RemoveExpired(cutoff, garbage);
-            }
-        }
-
-        foreach (string path in garbage)
-        {
-            Remove(path);
-        }
-
-        return Task.CompletedTask;
-    }
-
-    /// <inheritdoc />
-    public void Watch(Action? sweep = null)
+    public void Watch(Action sweep)
     {
         lock (gate)
         {
@@ -362,12 +339,12 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
                 return;
             }
 
-            if (sweep is not null && !sweeps.Contains(sweep))
+            if (!sweeps.Contains(sweep))
             {
                 sweeps.Add(sweep);
             }
 
-            sweeper ??= time.CreateTimer(_ => _ = Sweep(), null, Interval(), Interval());
+            sweeper ??= time.CreateTimer(_ => Sweep(), null, Interval(), Interval());
         }
     }
 
@@ -442,11 +419,10 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
     private TimeSpan Interval()
         => TimeSpan.FromTicks(Math.Clamp(current.Retention.Ticks / 4, TimeSpan.FromSeconds(1).Ticks, TimeSpan.FromMinutes(1).Ticks));
 
-    private async Task Sweep()
+    private void Sweep()
     {
         try
         {
-            await Expire();
             Action[] work;
 
             lock (gate)

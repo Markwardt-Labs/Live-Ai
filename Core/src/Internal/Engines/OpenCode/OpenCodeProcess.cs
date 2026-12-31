@@ -73,7 +73,8 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         {
             try
             {
-                return !process.HasExited;
+                // Without its stream of events a server can do no more prompts, also while its process is not gone yet.
+                return !process.HasExited && !events.Reader.Completion.IsCompleted;
             }
             catch (InvalidOperationException)
             {

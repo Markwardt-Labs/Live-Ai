@@ -6,7 +6,7 @@ namespace Markwardt.LiveAi;
 /// <param name="inner">The files of the workspace.</param>
 /// <param name="paths">The workspace folder without a sandbox, which tells where a path really leads.</param>
 /// <param name="grants">The granted folders.</param>
-internal sealed class GrantedStore(IStore inner, DiskStore paths, ReadGrants grants) : IStore, IStoreTransfer
+internal sealed class GrantedStore(IStore inner, DiskStore paths, ReadGrants grants) : IStore, IStoreTransfer, IDiskBacked
 {
     /// <inheritdoc />
     public IAsyncEnumerable<StoreEntry> List(string directory, bool recursive = false, CancellationToken cancellation = default)
@@ -66,6 +66,24 @@ internal sealed class GrantedStore(IStore inner, DiskStore paths, ReadGrants gra
     {
         RefuseTaking(from);
         return inner is IStoreTransfer transfer ? transfer.TryMoveTo(from, target, to, cancellation) : Task.FromResult(false);
+    }
+
+    /// <inheritdoc />
+    public Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
+    {
+        if (Granted(from) is { } shared)
+        {
+            return shared.Store.TryCopyTo(shared.Path, target, to, cancellation);
+        }
+
+        return inner is IStoreTransfer transfer ? transfer.TryCopyTo(from, target, to, cancellation) : Task.FromResult(false);
+    }
+
+    /// <inheritdoc />
+    public DiskStore? Writable(string path)
+    {
+        Refuse(path);
+        return (inner as IDiskBacked)?.Writable(path);
     }
 
     private (DiskStore Store, string Path, string Full)? Granted(string path)

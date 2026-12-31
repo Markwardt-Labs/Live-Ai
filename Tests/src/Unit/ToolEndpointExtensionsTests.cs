@@ -10,10 +10,10 @@ public sealed class ToolEndpointExtensionsTests
     }
 
     private ToolEndpoint Endpoint(bool hasShell = false)
-        => new() { Url = "http://127.0.0.1:1/mcp", Token = "t", Names = ["x"], HasShell = hasShell, SessionName = ".liveai-session", CacheName = ".liveai-cache" };
+        => new() { Url = "http://127.0.0.1:1/mcp", Token = "t", Names = ["x"], HasShell = hasShell, SessionName = ".liveai-session", TempName = ".liveai-temp" };
 
     private ToolEndpoint Full(bool hasShell = true)
-        => Endpoint(hasShell) with { WorkspaceTempName = ".liveai-temp", DownloadName = "download_url", FileLimit = 256L * 1024 * 1024, Retention = TimeSpan.FromMinutes(30) };
+        => Endpoint(hasShell) with { DownloadName = "download_url", FileLimit = 256L * 1024 * 1024, Retention = TimeSpan.FromMinutes(30) };
 
     [Fact]
     public void Guidance_TellsTheAiTheThreePlacesAndWhatEachIsFor()
@@ -22,36 +22,30 @@ public sealed class ToolEndpointExtensionsTests
 
         Assert.Contains("which is kept for the long term", text);
         Assert.Contains(".liveai-session, fast storage that lasts as long as this session, with files of up to 256 MiB each", text);
-        Assert.Contains(".liveai-cache, which is the same except that a file in it that you did not read or write for 30 minutes is removed", text);
+        Assert.Contains(".liveai-temp, a temporary folder of this session outside the workspace, where what was not used for 30 minutes is removed", text);
         Assert.Contains("copy it into the workspace with copy_file", text);
-        Assert.Contains("Save files from the web with download_url, which puts them in .liveai-cache/downloads", text);
+        Assert.Contains("Save files from the web with download_url, which puts them in .liveai-temp/downloads", text);
     }
 
     [Fact]
-    public void Guidance_WithAShell_SaysCommandsReachOnlyTheWorkspaceAndTheTempFolder()
+    public void Guidance_WithAShell_TellsTheAiHowCommandsAndFileToolsNameTheTemporaryFolder()
     {
         string text = Full().Guidance(Record());
 
-        Assert.Contains("The commands you run reach only the workspace, not .liveai-session or .liveai-cache", text);
-        Assert.Contains("the folder .liveai-temp in the workspace: what is in it that was not used for 30 minutes is removed (running a command counts as using all of it)", text);
+        Assert.Contains("The commands you run do not reach .liveai-session", text);
+        Assert.Contains("write $LIVEAI_TEMP (%LIVEAI_TEMP% on Windows) in commands", text);
+        Assert.Contains(".liveai-temp/ in the file tools", text);
+        Assert.Contains("Never write .liveai-temp in a command.", text);
     }
 
     [Fact]
-    public void Guidance_WithoutAShell_SaysNothingAboutCommandsOrTheTempFolder()
+    public void Guidance_WithoutAShell_SaysNothingAboutCommands()
     {
         string text = Full(false).Guidance(Record());
 
         Assert.DoesNotContain("commands", text);
-        Assert.DoesNotContain(".liveai-temp", text);
-    }
-
-    [Fact]
-    public void Guidance_WithoutAUsableTempFolder_DoesNotMentionIt()
-    {
-        string text = (Full() with { WorkspaceTempName = string.Empty }).Guidance(Record());
-
-        Assert.Contains("The commands you run reach only the workspace", text);
-        Assert.DoesNotContain(".liveai-temp", text);
+        Assert.DoesNotContain("LIVEAI_TEMP", text);
+        Assert.Contains(".liveai-temp", text);
     }
 
     [Fact]
@@ -63,12 +57,12 @@ public sealed class ToolEndpointExtensionsTests
     {
         Assert.NotEqual(Full(), Full() with { FileLimit = 1 });
         Assert.NotEqual(Full(), Full() with { Retention = TimeSpan.FromMinutes(5) });
-        Assert.NotEqual(Full(), Full() with { WorkspaceTempName = string.Empty });
+        Assert.NotEqual(Full(), Full() with { TempName = string.Empty });
         Assert.Equal(Full(), Full());
     }
 
     [Fact]
-    public void Guidance_ForFileToolsWithoutAShell_TellsTheAiItsPathsAreRelativeToItsWorkspaceExceptTheCache()
+    public void Guidance_ForFileToolsWithoutAShell_TellsTheAiItsPathsAreRelativeToItsWorkspaceExceptTheSessionStorage()
     {
         string guidance = Endpoint().Guidance(Record());
 
@@ -91,7 +85,7 @@ public sealed class ToolEndpointExtensionsTests
         => Assert.Contains("You have no tools", ((ToolEndpoint?)null).Guidance(Record()));
 
     [Fact]
-    public void Guidance_WithTheShellAndFileToolsMentionsBothAndTheCache()
+    public void Guidance_WithTheShellAndFileToolsMentionsBothAndTheSessionStorage()
     {
         string text = Endpoint(true).Guidance(Record());
 
@@ -106,7 +100,7 @@ public sealed class ToolEndpointExtensionsTests
         => Assert.NotEqual(Endpoint(false), Endpoint(true));
 
     [Fact]
-    public void Guidance_WithFileTools_PointsAtThemAndAtTheWorkspaceAndTheCache()
+    public void Guidance_WithFileTools_PointsAtThemAndAtTheWorkspaceAndTheSessionStorage()
     {
         string text = Endpoint().Guidance(Record());
 

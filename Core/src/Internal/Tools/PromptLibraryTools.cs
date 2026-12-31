@@ -51,14 +51,9 @@ internal interface IPromptLibraryTools
     string SessionName { get; }
 
     /// <summary>
-    /// Gets the first part of a path that is in the session's cache (the <c>.liveai-cache</c> of <c>.liveai-cache/page.html</c>), which the file tools and the descriptions of the tools use.
+    /// Gets the first part of a path that is in the temporary folder of the session (the <c>.liveai-temp</c> of <c>.liveai-temp/page.html</c>), which the file tools and the descriptions of the tools use.
     /// </summary>
-    string CacheName { get; }
-
-    /// <summary>
-    /// Gets the name of the folder in the workspace where the AI and its commands put data that is wanted for a while, which is removed when not used for a while and when the session ends.
-    /// </summary>
-    string WorkspaceTempName { get; }
+    string TempName { get; }
 
     /// <summary>
     /// Gets the name of the tool that tells the time, which a caller's own tools cannot use either.
@@ -83,7 +78,7 @@ internal interface IPromptLibraryTools
     /// <summary>
     /// Builds the tools for a store.
     /// </summary>
-    /// <param name="store">The files the tools work on, with the session storage at <see cref="SessionName" /> and the cache at <see cref="CacheName" /> in its top level.</param>
+    /// <param name="store">The files the tools work on, with the session storage at <see cref="SessionName" /> and the temporary folder at <see cref="TempName" /> in its top level.</param>
     /// <returns>The tools.</returns>
     IReadOnlyList<PromptTool> Create(IStore store);
 
@@ -105,7 +100,7 @@ internal interface IPromptLibraryTools
     /// <summary>
     /// Builds the tool that shows the AI an image of a store.
     /// </summary>
-    /// <param name="store">The files the image is read from, with the session storage and the cache at their names in its top level.</param>
+    /// <param name="store">The files the image is read from, with the session storage and the temporary folder at their names in its top level.</param>
     /// <param name="give">Gives the AI the image, by the path it was read from, as an input of its own.</param>
     /// <returns>The tool.</returns>
     PromptTool CreateImage(IStore store, Func<string, PromptAttachment, CancellationToken, Task> give);
@@ -119,7 +114,7 @@ internal interface IPromptLibraryTools
     /// <summary>
     /// Builds the tool that downloads a file from the web into a store without it passing through the conversation.
     /// </summary>
-    /// <param name="store">Where the file is saved, with the cache at <see cref="CacheName" /> in its top level, which is where a file goes when the AI gives no path.</param>
+    /// <param name="store">Where the file is saved, with the temporary folder at <see cref="TempName" /> in its top level, which is where a file goes when the AI gives no path.</param>
     /// <param name="limit">Gives the most bytes a download may have, at the moment of the download.</param>
     /// <returns>The tool.</returns>
     PromptTool CreateDownload(IStore store, Func<long> limit);
@@ -154,7 +149,7 @@ internal interface IPromptLibraryTools
     /// <summary>
     /// Builds the tool that makes an image with a generator and saves it in a store.
     /// </summary>
-    /// <param name="store">Where the images are saved, with the session storage and the cache at their names in its top level.</param>
+    /// <param name="store">Where the images are saved, with the session storage and the temporary folder at their names in its top level.</param>
     /// <param name="generator">Makes the images, and decides what the tool offers.</param>
     /// <returns>The tool.</returns>
     PromptTool CreateGenerateImage(IStore store, IPromptImageGenerator generator);
@@ -317,15 +312,12 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
     public string SessionName => PromptStorageNames.Session;
 
     /// <inheritdoc />
-    public string CacheName => PromptStorageNames.Cache;
-
-    /// <inheritdoc />
-    public string WorkspaceTempName => PromptStorageNames.Temp;
+    public string TempName => PromptStorageNames.Temp;
 
     /// <inheritdoc />
     public IReadOnlyList<PromptTool> Create(IStore store)
         => [
-            PromptTool.Create<DirectoryInput, string>("list_directory", "Lists the files and folders directly in a folder (folders end with /). " + Where() + $" Leave path out to list the workspace, {SessionName} and {CacheName}.", (input, cancellation) => ListDirectory(store, input, cancellation)),
+            PromptTool.Create<DirectoryInput, string>("list_directory", "Lists the files and folders directly in a folder (folders end with /). " + Where() + $" Leave path out to list the workspace, {SessionName} and {TempName}.", (input, cancellation) => ListDirectory(store, input, cancellation)),
             PromptTool.Create<FindInput, string>("find_files", "Finds files by glob pattern, as paths you can give the other tools. A pattern without / (like *.cs) matches file names at any depth; with / (like src/**/*.md) it matches the whole path. * matches within a folder name, ** across folders, ? one character.", (input, cancellation) => FindFiles(store, input, cancellation)),
             PromptTool.Create<SearchInput, string>("search_files", "Searches file contents with a regular expression and returns path:line:text for each match (at most 200). Optionally limit it to a folder (path) or to files matching a glob (glob)." + Where(), (input, cancellation) => SearchFiles(store, input, cancellation)),
             PromptTool.Create<ReadInput, string>("read_file", "Reads a text file and returns its lines numbered (line number, tab, text). Reads up to 2000 lines; use offset (first line, starting at 1) and limit to read more or a part.", (input, cancellation) => ReadFile(store, input, cancellation)),
@@ -397,11 +389,11 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
 
     /// <inheritdoc />
     public PromptTool CreateShell(string workingFolder, IPromptTasks tasks)
-        => PromptTool.Create<ShellInput, string>(ShellName, $"Runs a shell command on the local machine, with the full rights of the user this program runs as, and returns its output (standard output and standard error together) followed by its exit code. The command runs with /bin/sh -c (cmd /c on Windows). It starts in the workspace unless working_directory is given, so use absolute paths or working_directory. Standard input is empty, so a command that waits for input ends at once. A command is stopped after timeout_seconds (default {shellDefaultSeconds}, at most {shellMaxSeconds}), and very long output is cut. Set background to true for a command that takes long: the call returns a task identifier at once and the command keeps running (timeout_seconds then defaults to {backgroundDefaultSeconds}, at most {backgroundMaxSeconds}), so you can go on with other work and write status updates meanwhile; follow it with {TaskWaitName}, {TaskOutputName} and {TaskStopName}.", (input, cancellation) => RunShell(workingFolder, input, tasks, cancellation));
+        => PromptTool.Create<ShellInput, string>(ShellName, $"Runs a shell command on the local machine, with the full rights of the user this program runs as, and returns its output (standard output and standard error together) followed by its exit code. The command runs with /bin/sh -c (cmd /c on Windows). It starts in the workspace unless working_directory is given, so use absolute paths or working_directory. The environment variable LIVEAI_TEMP holds the path of the folder the file tools call {TempName}, for data that is wanted only for a while: in a command write $LIVEAI_TEMP (%LIVEAI_TEMP% on Windows), never {TempName}, which would be another folder, in the workspace. Standard input is empty, so a command that waits for input ends at once. A command is stopped after timeout_seconds (default {shellDefaultSeconds}, at most {shellMaxSeconds}), and very long output is cut. Set background to true for a command that takes long: the call returns a task identifier at once and the command keeps running (timeout_seconds then defaults to {backgroundDefaultSeconds}, at most {backgroundMaxSeconds}), so you can go on with other work and write status updates meanwhile; follow it with {TaskWaitName}, {TaskOutputName} and {TaskStopName}.", (input, cancellation) => RunShell(workingFolder, input, tasks, cancellation));
 
     /// <inheritdoc />
     public PromptTool CreateImage(IStore store, Func<string, PromptAttachment, CancellationToken, Task> give)
-        => PromptTool.Create<ImageInput, string>(ImageName, $"Shows you an image file (PNG, JPEG, GIF or WebP, up to 5 MB) that you can read with the file tools, such as a screenshot or a picture in the project, with the same paths as the file tools (relative to the workspace, or starting with {SessionName} or {CacheName}). The file tools only read text, so they cannot show you an image. The image is not returned by this call: it is sent to you as a message from the user, which arrives while you work, or right after your turn if it could not reach you sooner. Carry on, and describe or use the image once the message with it has arrived. If it has not arrived when you need it, call this tool again.", (input, cancellation) => ViewImage(store, give, input, cancellation));
+        => PromptTool.Create<ImageInput, string>(ImageName, $"Shows you an image file (PNG, JPEG, GIF or WebP, up to 5 MB) that you can read with the file tools, such as a screenshot or a picture in the project, with the same paths as the file tools (relative to the workspace, or starting with {SessionName} or {TempName}). The file tools only read text, so they cannot show you an image. The image is not returned by this call: it is sent to you as a message from the user, which arrives while you work, or right after your turn if it could not reach you sooner. Carry on, and describe or use the image once the message with it has arrived. If it has not arrived when you need it, call this tool again.", (input, cancellation) => ViewImage(store, give, input, cancellation));
 
     /// <inheritdoc />
     public PromptTool CreateFetch()
@@ -573,7 +565,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
             }
 
             bool given = !string.IsNullOrWhiteSpace(input.Path);
-            string path = given ? Normalize(input.Path!) : $"{CacheName}/downloads/{DownloadFileName(address, media)}";
+            string path = given ? Normalize(input.Path!) : $"{TempName}/downloads/{DownloadFileName(address, media)}";
 
             if (given && (path.Length == 0 || input.Path!.TrimEnd().EndsWith('/') || input.Path.TrimEnd().EndsWith('\\')))
             {
@@ -622,7 +614,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
                 throw;
             }
 
-            string next = path.StartsWith(CacheName, StringComparison.Ordinal) ? " It is in the cache, where an unused file is removed after a while, so copy it to the workspace to keep it." : string.Empty;
+            string next = path.StartsWith($"{TempName}/", StringComparison.Ordinal) ? $" It is in {TempName}, where what is not used is removed after a while, so copy it to the workspace to keep it. A command finds it under $LIVEAI_TEMP." : string.Empty;
             string view = media.IsImage() ? $" Look at it with {ImageName}." : string.Empty;
             return $"Saved {path} ({total.DescribeSize()}, {media}).{view}{next}";
         }
@@ -670,7 +662,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
         => Downloading(publicHttp.Value, PublicNote, store, limit);
 
     private PromptTool Downloading(HttpClient client, string note, IStore store, Func<long> limit)
-        => PromptTool.Create<DownloadInput, string>(DownloadName, $"Downloads a file from an http or https address and saves it as a file, without it passing through the conversation: use it for images, PDFs, archives and any other large or binary file, and then open the file with the file tools or {ImageName}. path says where to save it, as with the file tools, and ends in / for a folder; leave it out to save it in {CacheName}/downloads under the name in the address. It never replaces an existing file, and a file larger than {limit().DescribeSize()} is refused. Use {FetchName} to read a page as text.{note}", (input, cancellation) => Download(client, store, limit, input, cancellation));
+        => PromptTool.Create<DownloadInput, string>(DownloadName, $"Downloads a file from an http or https address and saves it as a file, without it passing through the conversation: use it for images, PDFs, archives and any other large or binary file, and then open the file with the file tools or {ImageName}. path says where to save it, as with the file tools, and ends in / for a folder; leave it out to save it in {TempName}/downloads under the name in the address. It never replaces an existing file, and a file larger than {limit().DescribeSize()} is refused. Use {FetchName} to read a page as text.{note}", (input, cancellation) => Download(client, store, limit, input, cancellation));
 
     /// <inheritdoc />
     public PromptTool CreateSearch(IPromptSearch? service = null)
@@ -1125,8 +1117,8 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
         }
 
         int seconds = Math.Clamp(input.TimeoutSeconds ?? shellDefaultSeconds, 1, shellMaxSeconds);
-        using IDisposable hold = tasks.Hold();
-        using Process process = shell.Start(folder, input.Command, workingFolder);
+        using ICommandHold hold = tasks.Hold();
+        using Process process = shell.Start(folder, input.Command, workingFolder, hold.TempFolder);
         ShellOutput output = new();
         Task readers = shell.Read(process, output);
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -1370,7 +1362,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
     }
 
     private string Where()
-        => $" A path is relative to the workspace, your working directory, except that one starting with {SessionName} is in storage that is lost when the session ends (for example {SessionName}/notes.txt), and one starting with {CacheName} is in the same kind of storage, in which a file you did not read or write for a while is removed. An absolute path is a path on this machine, which only works if the workspace allows it.";
+        => $" A path is relative to the workspace, your working directory, except that one starting with {SessionName} is in storage that is lost when the session ends (for example {SessionName}/notes.txt), and one starting with {TempName} is in the temporary folder of the session, where what you did not use for a while is removed. An absolute path is a path on this machine, which only works if the workspace allows it.";
 
     private async IAsyncEnumerable<string> Walk(IStore store, string directory, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
@@ -1463,7 +1455,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
     /// <summary>
     /// The arguments of the tool that lists a folder.
     /// </summary>
-    /// <param name="Path">The folder, or <see langword="null" /> for the top, the workspace, the session storage and the cache.</param>
+    /// <param name="Path">The folder, or <see langword="null" /> for the top, the workspace, the session storage and the temporary folder.</param>
     internal sealed record DirectoryInput(string? Path = null);
 
     /// <summary>
@@ -1540,7 +1532,7 @@ internal sealed class PromptLibraryTools(HttpMessageHandler? handler = null, Tim
     /// The arguments of the tool that downloads a file.
     /// </summary>
     /// <param name="Url">The http or https address.</param>
-    /// <param name="Path">Where to save the file, or <see langword="null" /> for the downloads folder of the cache.</param>
+    /// <param name="Path">Where to save the file, or <see langword="null" /> for the downloads folder of the temporary folder.</param>
     internal sealed record DownloadInput(string Url, string? Path = null);
 
     /// <summary>

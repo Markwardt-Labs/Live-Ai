@@ -7,12 +7,15 @@ public sealed class ToolProcessStarterTests : IDisposable
 
     private readonly List<(string Workspace, string Folder, string Command)> started = [];
 
+    private readonly List<string?> temporary = [];
+
     private readonly Mock<IToolProcessStarter> starter = new();
 
     public ToolProcessStarterTests()
-        => starter.Setup(x => x.Start(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>())).Returns((string workspace, string folder, string command) =>
+        => starter.Setup(x => x.Start(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>())).Returns((string workspace, string folder, string command, string? temporaryFolder) =>
         {
             started.Add((workspace, folder, command));
+            temporary.Add(temporaryFolder);
             ProcessStartInfo start = new("/bin/sh") { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
             start.ArgumentList.Add("-c");
             start.ArgumentList.Add($"echo elsewhere; {command}");
@@ -54,6 +57,32 @@ public sealed class ToolProcessStarterTests : IDisposable
         Assert.Single(started);
         Assert.Equal("echo background", started[0].Command);
         Assert.False(string.IsNullOrEmpty(id));
+    }
+
+    [Fact]
+    public async Task TheStarter_IsGivenTheTemporaryFolderOfTheSession()
+    {
+        Mock<IPromptTasks> tasks = new();
+        tasks.Setup(mock => mock.Hold()).Returns(new CommandHold("/the/temp"));
+        PromptTool shell = new PromptLibraryTools(null, null, () => starter.Object).CreateShell(temp.Path, tasks.Object);
+
+        await shell.Handler(JsonDocument.Parse("""{"command":"true"}""").RootElement, default);
+
+        Assert.Equal(["/the/temp"], temporary);
+    }
+
+    [Theory]
+    [InlineData("/the/temp", "/the/temp")]
+    [InlineData(null, "unset")]
+    public async Task ACommandHere_FindsTheTemporaryFolderInItsEnvironment(string? folder, string expected)
+    {
+        ShellProcess shell = new();
+        ShellOutput output = new();
+        using Process process = shell.Start(temp.Path, "echo \"${LIVEAI_TEMP-unset}\"", tempFolder: folder);
+
+        await shell.Read(process, output);
+
+        Assert.Equal(expected, output.ToString().Trim());
     }
 
     [Fact]

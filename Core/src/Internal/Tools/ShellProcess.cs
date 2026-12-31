@@ -12,13 +12,14 @@ internal sealed class ShellProcess(Func<IToolProcessStarter?>? starter = null)
     /// <param name="workingFolder">The folder to run in.</param>
     /// <param name="command">The command line.</param>
     /// <param name="workspaceFolder">The workspace folder of the session, or <see langword="null" /> when it is the folder to run in.</param>
+    /// <param name="tempFolder">The temporary folder of the session, which the command finds in <c>LIVEAI_TEMP</c>, or <see langword="null" /> when there is none.</param>
     /// <returns>The running process.</returns>
     /// <exception cref="InvalidOperationException">The command could not be started.</exception>
-    public Process Start(string workingFolder, string command, string? workspaceFolder = null)
+    public Process Start(string workingFolder, string command, string? workspaceFolder = null, string? tempFolder = null)
     {
         if (starter?.Invoke() is { } custom)
         {
-            Process started = custom.Start(workspaceFolder ?? workingFolder, workingFolder, command);
+            Process started = custom.Start(workspaceFolder ?? workingFolder, workingFolder, command, tempFolder);
             started.StandardInput.Close();
             return started;
         }
@@ -32,6 +33,17 @@ internal sealed class ShellProcess(Func<IToolProcessStarter?>? starter = null)
         };
         start.ArgumentList.Add(OperatingSystem.IsWindows() ? "/c" : "-c");
         start.ArgumentList.Add(command);
+
+        // One that is inherited, such as from a session that runs this program, belongs to someone else.
+        if (tempFolder is null)
+        {
+            start.Environment.Remove("LIVEAI_TEMP");
+        }
+        else
+        {
+            start.Environment["LIVEAI_TEMP"] = tempFolder;
+        }
+
         Process process = new() { StartInfo = start.Apart() };
 
         try

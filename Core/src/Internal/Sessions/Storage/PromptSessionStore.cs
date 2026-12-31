@@ -44,7 +44,7 @@ internal interface IPromptSessionStore
     string GetWorkspaceFolder(Guid id);
 
     /// <summary>
-    /// Gets the full path of the folder the files of a session's session storage and cache move to when they do not fit in memory, which is inside the data folder and named after the session. The folder is not made. The first call also removes what sessions that ended without cleaning up left behind.
+    /// Gets the full path of the folder of a session's storage, which the files of its session storage move to when they do not fit in memory and which holds its temporary folder. It is inside the data folder and named after the session. The folder is not made. The first call also removes what sessions that ended without cleaning up left behind.
     /// </summary>
     /// <param name="id">The identifier of the session.</param>
     /// <returns>The path, or <see langword="null" /> when the files of the session stay in memory.</returns>
@@ -139,6 +139,7 @@ internal sealed class PromptSessionStore(string? folder) : IPromptSessionStore
             {
                 swept = true;
                 StoragePool.ClearOrphans(root);
+                SessionTemp.ClearOrphans(SessionTemp.SharedFolder);
             }
         }
 

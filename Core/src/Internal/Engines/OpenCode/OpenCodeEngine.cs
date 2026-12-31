@@ -46,7 +46,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     /// <summary>
     /// Gets how long a start waits after the MCP servers connected, for OpenCode to offer their tools to the model. It registers them a tenth of a second after the fact and says nowhere that it has, so a prompt sent at once can reach the model without them.
     /// </summary>
-    internal TimeSpan RegisterWait { get; init; } = TimeSpan.FromMilliseconds(500);
+    internal TimeSpan RegisterWait { get; init; } = TimeSpan.FromSeconds(1);
 
     /// <inheritdoc />
     public string Identifier => "OpenCode";

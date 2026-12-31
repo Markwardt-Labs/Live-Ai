@@ -24,8 +24,8 @@ public sealed class PromptDownloadToolTests
 
         string result = await Run("""{"url":"https://example.com/files/data.bin"}""");
 
-        Assert.Contains(".liveai-cache/downloads/data.bin", result);
-        await using Stream stream = await store.Open(".liveai-cache/downloads/data.bin", StoreOpenMode.Read);
+        Assert.Contains(".liveai-temp/downloads/data.bin", result);
+        await using Stream stream = await store.Open(".liveai-temp/downloads/data.bin", StoreOpenMode.Read);
         using MemoryStream copy = new();
         await stream.CopyToAsync(copy);
         Assert.Equal(new byte[] { 1, 2, 3 }, copy.ToArray());
@@ -39,8 +39,8 @@ public sealed class PromptDownloadToolTests
         await Run("""{"url":"https://example.com/pic.png"}""");
         string second = await Run("""{"url":"https://example.com/pic.png"}""");
 
-        Assert.Contains(".liveai-cache/downloads/pic-2.png", second);
-        Assert.Equal(1, await store.GetSize(".liveai-cache/downloads/pic.png"));
+        Assert.Contains(".liveai-temp/downloads/pic-2.png", second);
+        Assert.Equal(1, await store.GetSize(".liveai-temp/downloads/pic.png"));
     }
 
     [Fact]
@@ -50,7 +50,7 @@ public sealed class PromptDownloadToolTests
 
         string result = await Run("""{"url":"https://example.com/"}""");
 
-        Assert.Contains(".liveai-cache/downloads/download.jpg", result);
+        Assert.Contains(".liveai-temp/downloads/download.jpg", result);
         Assert.Contains("Look at it with view_image", result);
     }
 
@@ -118,6 +118,6 @@ public sealed class PromptDownloadToolTests
 
         string result = await Run("""{"url":"https://example.com/a%3Ab%2F..%2Fc.txt"}""");
 
-        Assert.StartsWith("Saved .liveai-cache/downloads/ab..c.txt (", result);
+        Assert.StartsWith("Saved .liveai-temp/downloads/ab..c.txt (", result);
     }
 }

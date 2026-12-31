@@ -116,7 +116,7 @@ public sealed record PromptEnvironment
     public string? Instructions { get; init; }
 
     /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.Storage" /> has in a session that is created: how much its session storage and cache hold in memory, the largest single file, and how long unused files are kept. The defaults are sensible for most uses.
+    /// Gets the value <see cref="IPromptSessionConfiguration.Storage" /> has in a session that is created: how much its session storage holds in memory, the largest single file, and how long unused files are kept. The defaults are sensible for most uses.
     /// </summary>
     public PromptStorageSettings Storage { get; init; } = new();
 

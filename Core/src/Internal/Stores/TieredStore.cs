@@ -1,26 +1,20 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// Files and folders that are kept in memory and move to files on disk, and back, as the pool of the session needs the memory. Folders are real: one can be empty, moved and deleted. A file that was not used for the retention can expire. Moving between memory and disk is not visible: a reader gets the same bytes either way.
+/// Files and folders that are kept in memory and move to files on disk, and back, as the pool of the session needs the memory. Folders are real: one can be empty, moved and deleted. Moving between memory and disk is not visible: a reader gets the same bytes either way.
 /// </summary>
 /// <param name="pool">The pool this store shares its memory and its disk folder with.</param>
 /// <param name="name">The name of the store, which is the name of its folder on disk.</param>
-/// <param name="expires">Whether files that were not used for the retention are removed.</param>
-internal sealed class TieredStore(IStoragePool pool, string name, bool expires) : IStore, IStoreTransfer
+internal sealed class TieredStore(IStoragePool pool, string name) : IStore, IStoreTransfer
 {
     private readonly Dictionary<string, StoredFile> files = new(StringComparer.Ordinal);
 
-    private readonly Dictionary<string, DateTimeOffset> folders = new(StringComparer.Ordinal) { [string.Empty] = DateTimeOffset.MaxValue };
+    private readonly HashSet<string> folders = new(StringComparer.Ordinal) { string.Empty };
 
     /// <summary>
     /// Gets the name of the store.
     /// </summary>
     public string Name => name;
-
-    /// <summary>
-    /// Gets a value indicating whether files that were not used for the retention are removed.
-    /// </summary>
-    public bool Expires => expires;
 
     /// <summary>
     /// Gets the pool of the store.
@@ -32,7 +26,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
     {
         lock (pool.Gate)
         {
-            if (!folders.ContainsKey(directory))
+            if (!folders.Contains(directory))
             {
                 throw new DirectoryNotFoundException($"The folder '{directory}' does not exist.");
             }
@@ -41,7 +35,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
             bool Inside(string path)
                 => recursive ? path.StartsWith(prefix, StringComparison.Ordinal) : Parent(path) == directory;
 
-            return files.Keys.Where(Inside).Select(path => new StoreEntry(path[prefix.Length..], false)).Concat(folders.Keys.Where(path => path.Length > 0 && Inside(path)).Select(path => new StoreEntry(path[prefix.Length..], true))).ToList().ToAsyncEnumerable();
+            return files.Keys.Where(Inside).Select(path => new StoreEntry(path[prefix.Length..], false)).Concat(folders.Where(path => path.Length > 0 && Inside(path)).Select(path => new StoreEntry(path[prefix.Length..], true))).ToList().ToAsyncEnumerable();
         }
     }
 
@@ -50,7 +44,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
     {
         lock (pool.Gate)
         {
-            return Task.FromResult(folders.ContainsKey(path));
+            return Task.FromResult(folders.Contains(path));
         }
     }
 
@@ -64,7 +58,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
                 return Task.FromResult(file.Length);
             }
 
-            if (!folders.ContainsKey(path))
+            if (!folders.Contains(path))
             {
                 throw new FileNotFoundException($"'{path}' does not exist.");
             }
@@ -89,12 +83,12 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
 
             bool file = files.ContainsKey(from);
 
-            if (!file && !folders.ContainsKey(from))
+            if (!file && !folders.Contains(from))
             {
                 throw new FileNotFoundException($"'{from}' does not exist.");
             }
 
-            if (files.ContainsKey(to) || folders.ContainsKey(to))
+            if (files.ContainsKey(to) || folders.Contains(to))
             {
                 throw new IOException($"'{to}' already exists.");
             }
@@ -113,7 +107,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
             else
             {
                 copies.AddRange(files.Where(entry => entry.Key.StartsWith($"{from}/", StringComparison.Ordinal)).Select(entry => ($"{to}{entry.Key[from.Length..]}", entry.Value)));
-                newFolders.AddRange(folders.Keys.Where(path => path == from || path.StartsWith($"{from}/", StringComparison.Ordinal)).Select(path => $"{to}{path[from.Length..]}"));
+                newFolders.AddRange(folders.Where(path => path == from || path.StartsWith($"{from}/", StringComparison.Ordinal)).Select(path => $"{to}{path[from.Length..]}"));
             }
 
             foreach ((_, StoredFile source) in copies)
@@ -142,7 +136,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
 
         lock (pool.Gate)
         {
-            taken = files.ContainsKey(to) || folders.ContainsKey(to);
+            taken = files.ContainsKey(to) || folders.Contains(to);
 
             if (taken)
             {
@@ -155,11 +149,9 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
                     Install(copies[index].Path, made[index], garbage);
                 }
 
-                DateTimeOffset now = pool.Time.GetUtcNow();
-
                 foreach (string folder in newFolders)
                 {
-                    folders[folder] = now;
+                    folders.Add(folder);
                 }
 
                 MakeParents(to);
@@ -202,7 +194,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
                 Release(file, garbage);
                 files.Remove(path);
             }
-            else if (folders.ContainsKey(path))
+            else if (folders.Contains(path))
             {
                 foreach (string inside in files.Keys.Where(other => other.StartsWith($"{path}/", StringComparison.Ordinal)).ToList())
                 {
@@ -210,7 +202,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
                     files.Remove(inside);
                 }
 
-                foreach (string inside in folders.Keys.Where(other => other == path || other.StartsWith($"{path}/", StringComparison.Ordinal)).ToList())
+                foreach (string inside in folders.Where(other => other == path || other.StartsWith($"{path}/", StringComparison.Ordinal)).ToList())
                 {
                     folders.Remove(inside);
                 }
@@ -239,7 +231,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
             {
                 Missing(path);
                 MakeParents(path);
-                folders[path] = pool.Time.GetUtcNow();
+                folders.Add(path);
             }
 
             return Task.CompletedTask;
@@ -270,6 +262,10 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
             return Task.FromResult(true);
         }
     }
+
+    /// <inheritdoc />
+    public Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
+        => Task.FromResult(false);
 
     /// <summary>
     /// Finds the file in memory that was used least recently, and that is not being moved. The caller holds the lock of the pool.
@@ -312,30 +308,6 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
     }
 
     /// <summary>
-    /// Removes the files that were not used since a time, and the folders that were not used since then and have nothing left inside. The caller holds the lock of the pool.
-    /// </summary>
-    /// <param name="cutoff">Files used at or before this time are removed.</param>
-    /// <param name="garbage">Receives the paths of the disk files that are no longer needed.</param>
-    internal void RemoveExpired(DateTimeOffset cutoff, List<string> garbage)
-    {
-        foreach (KeyValuePair<string, StoredFile> entry in files.Where(entry => entry.Value is { Moving: false } && entry.Value.UsedAt <= cutoff).ToList())
-        {
-            Release(entry.Value, garbage);
-            files.Remove(entry.Key);
-        }
-
-        foreach (string folder in folders.Where(entry => entry.Key.Length > 0 && entry.Value <= cutoff).Select(entry => entry.Key).OrderByDescending(path => path.Length).ToList())
-        {
-            string prefix = $"{folder}/";
-
-            if (!files.Keys.Any(path => path.StartsWith(prefix, StringComparison.Ordinal)) && !folders.Keys.Any(path => path.StartsWith(prefix, StringComparison.Ordinal)))
-            {
-                folders.Remove(folder);
-            }
-        }
-    }
-
-    /// <summary>
     /// Removes everything. The caller holds the lock of the pool.
     /// </summary>
     /// <param name="garbage">Receives the paths of the disk files that are no longer needed.</param>
@@ -348,7 +320,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
 
         files.Clear();
 
-        foreach (string folder in folders.Keys.Where(path => path.Length > 0).ToList())
+        foreach (string folder in folders.Where(path => path.Length > 0).ToList())
         {
             folders.Remove(folder);
         }
@@ -367,7 +339,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
 
         lock (pool.Gate)
         {
-            if (folders.ContainsKey(path))
+            if (folders.Contains(path))
             {
                 if (diskPath is not null)
                 {
@@ -406,7 +378,6 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
     private void Use(StoredFile file)
     {
         file.Used = pool.Use();
-        file.UsedAt = pool.Time.GetUtcNow();
     }
 
     private void Release(StoredFile file, List<string> garbage)
@@ -456,11 +427,9 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
 
     private void MakeParents(string path)
     {
-        DateTimeOffset now = pool.Time.GetUtcNow();
-
         for (string parent = Parent(path); parent.Length > 0; parent = Parent(parent))
         {
-            folders[parent] = now;
+            folders.Add(parent);
         }
     }
 
@@ -512,11 +481,6 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
         bool placeholder = false;
         List<string> garbage = [];
 
-        if (expires)
-        {
-            pool.Watch();
-        }
-
         lock (pool.Gate)
         {
             bool exists = files.TryGetValue(path, out StoredFile? file);
@@ -526,7 +490,7 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
                 throw new FileNotFoundException($"The file '{path}' does not exist.");
             }
 
-            if (path.Length == 0 || folders.ContainsKey(path))
+            if (path.Length == 0 || folders.Contains(path))
             {
                 throw new IOException($"'{path}' is a folder.");
             }
@@ -610,12 +574,12 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
 
         bool file = files.ContainsKey(from);
 
-        if (!file && !folders.ContainsKey(from))
+        if (!file && !folders.Contains(from))
         {
             throw new FileNotFoundException($"'{from}' does not exist.");
         }
 
-        if (to.Length == 0 || other.files.ContainsKey(to) || other.folders.ContainsKey(to))
+        if (to.Length == 0 || other.files.ContainsKey(to) || other.folders.Contains(to))
         {
             throw new IOException($"'{to}' already exists.");
         }
@@ -646,10 +610,10 @@ internal sealed class TieredStore(IStoragePool pool, string name, bool expires) 
                 Carry(path, $"{to}{path[from.Length..]}");
             }
 
-            foreach (string path in folders.Keys.Where(path => path == from || path.StartsWith($"{from}/", StringComparison.Ordinal)).ToList())
+            foreach (string path in folders.Where(path => path == from || path.StartsWith($"{from}/", StringComparison.Ordinal)).ToList())
             {
                 folders.Remove(path);
-                other.folders[$"{to}{path[from.Length..]}"] = pool.Time.GetUtcNow();
+                other.folders.Add($"{to}{path[from.Length..]}");
             }
         }
 

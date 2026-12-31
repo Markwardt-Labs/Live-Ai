@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The names of the three places besides the rest of the workspace that the files of a session (<see cref="IPromptSession.Workspace" />) have, which are the first part of a path in them, such as <c>.liveai-session/notes.txt</c>.
+/// The names of the two places besides the workspace that the files of a session (<see cref="IPromptSession.Workspace" />) have, which are the first part of a path in them, such as <c>.liveai-session/notes.txt</c>.
 /// </summary>
 public static class PromptStorageNames
 {
@@ -11,12 +11,7 @@ public static class PromptStorageNames
     public static string Session => ".liveai-session";
 
     /// <summary>
-    /// Gets the name of the cache: like the session storage, except that a file in it that was not read or written for the retention of <see cref="PromptStorageSettings" /> is removed, and what the AI downloads goes there.
-    /// </summary>
-    public static string Cache => ".liveai-cache";
-
-    /// <summary>
-    /// Gets the name of the folder in the workspace itself, on disk, where the AI and the commands it runs put data that is wanted for a while: it is removed on the same terms as the cache, and when the session ends. Unlike the other two it is a real folder, so the shell reaches it.
+    /// Gets the name of the temporary folder of the session, a real folder outside the workspace where the AI and the commands it runs put data that is wanted for a while, and where what the AI downloads goes: what was not used for the retention of <see cref="PromptStorageSettings" /> is removed, and all of it when the session ends. Commands of the shell tool have its path in the environment variable <c>LIVEAI_TEMP</c>.
     /// </summary>
     public static string Temp => ".liveai-temp";
 }

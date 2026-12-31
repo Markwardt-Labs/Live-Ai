@@ -723,20 +723,20 @@ public sealed class PromptSessionTests
     }
 
     [Fact]
-    public async Task Workspace_HasAnEmptyCacheAndTemporaryStorageOfTheSessionThatAreLostWhenItIsDisposed()
+    public async Task Workspace_HasAnEmptySessionStorageAndTemporaryFolderThatAreLostWhenItIsDisposed()
     {
         PromptSession session = Session(Record());
         Assert.Empty(await session.Workspace.List(".liveai-session").ToListAsync());
-        Assert.Empty(await session.Workspace.List(".liveai-cache").ToListAsync());
+        Assert.Empty(await session.Workspace.List(".liveai-temp").ToListAsync());
 
         await session.Workspace.WriteText(".liveai-session/notes/a.txt", "x");
-        await session.Workspace.WriteText(".liveai-cache/b.txt", "y");
+        await session.Workspace.WriteText(".liveai-temp/b.txt", "y");
         Assert.Equal("x", await session.Workspace.ReadText(".liveai-session/notes/a.txt"));
-        Assert.Equal("y", await session.Workspace.ReadText(".liveai-cache/b.txt"));
+        Assert.Equal("y", await session.Workspace.ReadText(".liveai-temp/b.txt"));
         await session.DisposeAsync();
 
         Assert.Empty(await session.Workspace.List(".liveai-session", true).ToListAsync());
-        Assert.Empty(await session.Workspace.List(".liveai-cache", true).ToListAsync());
+        Assert.Empty(await session.Workspace.List(".liveai-temp", true).ToListAsync());
     }
 
     [Fact]

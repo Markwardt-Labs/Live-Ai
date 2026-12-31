@@ -79,6 +79,21 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task AfterTheEventStreamEnds_TheNextPromptStartsAServerAgainThoughTheProcessStillRuns()
+    {
+        server.OnPrompt = _ => server.Reply("ok");
+        await using IPromptSession session = await Create();
+        await session.Request("first");
+
+        server.Drop();
+        // Long enough for the library to see the stream end.
+        await Task.Delay(500);
+
+        Assert.Equal("ok", await session.Request("second"));
+        Assert.Equal(2, (await File.ReadAllLinesAsync(temp.Combine("pids.txt"))).Length);
+    }
+
+    [Fact]
     public async Task TheHistoryOfAConversationThatIsGoneIsEmpty()
     {
         OpenCodeEngine engine = Engine(command: temp.Script("opencode-gone", "echo 'Session not found: ses_gone' >&2\nexit 1"));

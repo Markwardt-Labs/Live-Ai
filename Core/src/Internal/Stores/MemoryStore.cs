@@ -214,6 +214,10 @@ internal sealed class MemoryStore : IStore, IStoreTransfer
     }
 
     /// <inheritdoc />
+    public Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
+        => Task.FromResult(false);
+
+    /// <inheritdoc />
     public Task<bool> TryMoveTo(string from, IStore target, string to, CancellationToken cancellation = default)
     {
         if (target is not MemoryStore other || other == this)

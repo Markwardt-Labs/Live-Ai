@@ -51,7 +51,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task Files_StayInMemoryUntilTheyPassTheLimit()
     {
         StoragePool pool = Pool(100);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await store.WriteText("a.txt", Text(60, 'a'));
         await pool.Settle();
@@ -65,7 +65,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task Files_PassingTheLimit_MoveToDiskLeastRecentlyUsedFirstAndStayReadable()
     {
         StoragePool pool = Pool(100);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await store.WriteText("a.txt", Text(60, 'a'));
         await store.WriteText("b.txt", Text(60, 'b'));
@@ -82,8 +82,8 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task Files_OfBothStoresShareOneMemoryLimit()
     {
         StoragePool pool = Pool(100);
-        IStore cache = pool.Create("session", false);
-        IStore tmp = pool.Create("cache", true);
+        IStore cache = pool.Create("session");
+        IStore tmp = pool.Create("temp");
 
         await cache.WriteText("a.txt", Text(60, 'a'));
         await tmp.WriteText("b.txt", Text(60, 'b'));
@@ -91,14 +91,14 @@ public sealed class TieredStoreTests : IAsyncLifetime
 
         Assert.Equal(60, pool.MemoryUsed);
         Assert.Single(Spilled("session"));
-        Assert.Empty(Spilled("cache"));
+        Assert.Empty(Spilled("temp"));
     }
 
     [Fact]
     public async Task AFileWrittenInOneGo_PastTheLimit_GoesStraightToDisk()
     {
         StoragePool pool = Pool(100);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await store.WriteText("big.txt", Text(500, 'x'));
         await pool.Settle();
@@ -112,7 +112,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task ZeroMemoryLimit_KeepsEverythingInFiles()
     {
         StoragePool pool = Pool(0);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await store.WriteText("a.txt", "one");
         await store.WriteText("b.txt", "two");
@@ -127,7 +127,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task ADeletedFile_RemovesItsDiskFile()
     {
         StoragePool pool = Pool(0);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
         await store.WriteText("a.txt", "one");
         await pool.Settle();
 
@@ -141,7 +141,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     {
         ManualTime time = new();
         StoragePool pool = Pool(400, time: time);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         foreach (string name in new[] { "a", "b", "c", "d", "e" })
         {
@@ -170,7 +170,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     {
         ManualTime time = new();
         StoragePool pool = Pool(0, time: time);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
         await store.WriteText("a.txt", "one");
         await pool.Settle();
         time.Advance(TimeSpan.FromMinutes(1));
@@ -182,93 +182,10 @@ public sealed class TieredStoreTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task TheTemporaryStore_RemovesFilesThatWereNotUsedForTheRetention()
-    {
-        ManualTime time = new();
-        StoragePool pool = Pool(time: time, retention: TimeSpan.FromMinutes(10));
-        IStore store = pool.Create("cache", true);
-        await store.WriteText("a.txt", "a");
-        await store.WriteText("b.txt", "b");
-
-        time.Advance(TimeSpan.FromMinutes(6));
-        await store.ReadText("a.txt");
-        time.Advance(TimeSpan.FromMinutes(6));
-        await pool.Expire();
-
-        Assert.True(await Has(store, "a.txt"));
-        Assert.False(await Has(store, "b.txt"));
-    }
-
-    [Fact]
-    public async Task TheTemporaryStore_CountsAWriteAsUseButNotAListing()
-    {
-        ManualTime time = new();
-        StoragePool pool = Pool(time: time, retention: TimeSpan.FromMinutes(10));
-        IStore store = pool.Create("cache", true);
-        await store.WriteText("a.txt", "a");
-        await store.WriteText("b.txt", "b");
-
-        time.Advance(TimeSpan.FromMinutes(6));
-        await store.WriteText("b.txt", "again");
-        time.Advance(TimeSpan.FromMinutes(5));
-        _ = await store.List(string.Empty, true).ToListAsync();
-        await pool.Expire();
-
-        Assert.False(await Has(store, "a.txt"));
-        Assert.Equal("again", await store.ReadText("b.txt"));
-    }
-
-    [Fact]
-    public async Task TheTemporaryStore_ExpiresFilesOnItsOwnAsTheClockAdvances()
-    {
-        ManualTime time = new();
-        StoragePool pool = Pool(time: time, retention: TimeSpan.FromMinutes(4));
-        IStore store = pool.Create("cache", true);
-        await store.WriteText("a.txt", "a");
-
-        time.Advance(TimeSpan.FromMinutes(3));
-        Assert.True(await Has(store, "a.txt"));
-        time.Advance(TimeSpan.FromMinutes(3));
-
-        Assert.False(await Has(store, "a.txt"));
-    }
-
-    [Fact]
-    public async Task TheTemporaryStore_RemovesTheDiskFileOfAnExpiredFile()
-    {
-        ManualTime time = new();
-        StoragePool pool = Pool(0, time: time, retention: TimeSpan.FromMinutes(1));
-        IStore store = pool.Create("cache", true);
-        await store.WriteText("a.txt", "a");
-        await pool.Settle();
-        Assert.Single(Spilled("cache"));
-
-        time.Advance(TimeSpan.FromMinutes(2));
-        await pool.Expire();
-
-        Assert.Empty(Spilled("cache"));
-        Assert.False(await Has(store, "a.txt"));
-    }
-
-    [Fact]
-    public async Task TheCache_NeverExpires()
-    {
-        ManualTime time = new();
-        StoragePool pool = Pool(time: time, retention: TimeSpan.FromMinutes(1));
-        IStore store = pool.Create("session", false);
-        await store.WriteText("a.txt", "a");
-
-        time.Advance(TimeSpan.FromDays(30));
-        await pool.Expire();
-
-        Assert.Equal("a", await store.ReadText("a.txt"));
-    }
-
-    [Fact]
     public async Task AWriteOverTheFileLimit_Fails_AndStoresNothing()
     {
         StoragePool pool = Pool(fileLimit: 10);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         IOException failure = await Assert.ThrowsAsync<IOException>(() => store.WriteText("big.txt", Text(20, 'x')));
 
@@ -283,7 +200,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task AWriteOverTheFileLimit_WithNoMemory_LeavesNoDiskFile()
     {
         StoragePool pool = Pool(0, fileLimit: 10);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await Assert.ThrowsAsync<IOException>(() => store.WriteText("big.txt", Text(20, 'x')));
 
@@ -295,7 +212,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task AWriteOfExactlyTheFileLimit_Succeeds()
     {
         StoragePool pool = Pool(fileLimit: 10);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await store.WriteText("a.txt", Text(10, 'x'));
 
@@ -310,7 +227,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
         List<string> reports = [];
         StoragePool pool = new(TimeProvider.System, new PromptStorageSettings { MemoryLimit = 0 }, System.IO.Path.Combine(blocked, "session"), reports.Add);
         pools.Add(pool);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await store.WriteText("a.txt", "kept");
         await pool.Settle();
@@ -325,7 +242,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     {
         StoragePool pool = new(TimeProvider.System, new PromptStorageSettings { MemoryLimit = 0 }, null);
         pools.Add(pool);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await store.WriteText("a.txt", "kept");
         await pool.Settle();
@@ -338,7 +255,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task ChangingTheSettings_AppliesTheNewLimit()
     {
         StoragePool pool = Pool(10_000);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
         await store.WriteText("a.txt", Text(100, 'a'));
         await pool.Settle();
         Assert.Empty(Spilled("session"));
@@ -354,7 +271,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task ADisposedPool_RemovesItsFolder()
     {
         StoragePool pool = Pool(0);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
         await store.WriteText("a.txt", "one");
         await pool.Settle();
         Assert.True(Directory.Exists(Root));
@@ -371,7 +288,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
         Directory.CreateDirectory(System.IO.Path.Combine(Root, "session"));
         await File.WriteAllTextAsync(System.IO.Path.Combine(Root, "session", "old.bin"), "old");
         StoragePool pool = Pool(0);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         await store.WriteText("a.txt", "one");
         await pool.Settle();
@@ -383,7 +300,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task TheFolderOfALivePool_IsNotClearedByAnotherSession()
     {
         StoragePool pool = Pool(0);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
         await store.WriteText("a.txt", "one");
         await pool.Settle();
 
@@ -406,7 +323,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
         await File.WriteAllTextAsync(System.IO.Path.Combine(dead, "live"), string.Empty);
         Directory.CreateDirectory(System.IO.Path.Combine(other, "session"));
         StoragePool pool = Pool(0, root: alive);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
         await store.WriteText("a.txt", "one");
         await pool.Settle();
 
@@ -436,7 +353,7 @@ public sealed class TieredStoreTests : IAsyncLifetime
     public async Task ADiskFile_CanBeCopiedMovedAndDeletedIndependently()
     {
         StoragePool pool = Pool(0);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
         await store.WriteText("a.txt", "one");
         await pool.Settle();
 
@@ -449,30 +366,27 @@ public sealed class TieredStoreTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task AFileMovedBetweenStoresOfAPool_KeepsItsContent_AndTakesTheExpiryOfItsNewStore()
+    public async Task AFileMovedBetweenStoresOfAPool_KeepsItsContent()
     {
-        ManualTime time = new();
-        StoragePool pool = Pool(time: time, retention: TimeSpan.FromMinutes(1));
-        IStore cache = pool.Create("session", false);
-        IStore tmp = pool.Create("cache", true);
+        StoragePool pool = Pool();
+        IStore cache = pool.Create("session");
+        IStore tmp = pool.Create("temp");
         await tmp.WriteText("a.txt", "one");
         await cache.WriteText("b.txt", "two");
 
-        MountedStore mounted = new(null, new Dictionary<string, IStore> { [".liveai-session"] = cache, [".liveai-cache"] = tmp });
-        await mounted.Move(".liveai-cache/a.txt", ".liveai-session/a.txt");
-        await mounted.Move(".liveai-session/b.txt", ".liveai-cache/b.txt");
-        time.Advance(TimeSpan.FromMinutes(2));
-        await pool.Expire();
+        MountedStore mounted = new(null, new Dictionary<string, IStore> { [".liveai-session"] = cache, [".liveai-temp"] = tmp });
+        await mounted.Move(".liveai-temp/a.txt", ".liveai-session/a.txt");
+        await mounted.Move(".liveai-session/b.txt", ".liveai-temp/b.txt");
 
         Assert.Equal("one", await cache.ReadText("a.txt"));
-        Assert.False(await Has(tmp, "b.txt"));
+        Assert.Equal("two", await tmp.ReadText("b.txt"));
     }
 
     [Fact]
     public async Task ManyWritersAndReaders_NeverSeeTornOrLostFiles()
     {
         StoragePool pool = Pool(1000);
-        IStore store = pool.Create("session", false);
+        IStore store = pool.Create("session");
 
         Task[] workers = Enumerable.Range(0, 8).Select(worker => Task.Run(async () =>
         {

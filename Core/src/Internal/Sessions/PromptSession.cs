@@ -131,9 +131,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
     private IStore sessionStore;
 
-    private IStore cacheStore;
-
-    private IWorkspaceTemp? workspaceTemp;
+    private ISessionTemp temp;
 
     private bool ownsPool = true;
 
@@ -256,8 +254,8 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
         descriptors = Describe(record);
         pool = new StoragePool(Time, record.Storage, store.GetStorageFolder(record.Id), message => log.StorageProblem(Id, message));
         historyDue = record.Earlier.Count > 0;
-        sessionStore = pool.Create("session", false);
-        cacheStore = pool.Create("cache", true);
+        sessionStore = pool.Create("session");
+        temp = new SessionTemp(pool, () => current.WorkingFolder);
         Workspace = new CurrentStore(() => Files);
     }
 
@@ -280,7 +278,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
     public IStore Workspace { get; }
 
     /// <summary>
-    /// Gets the store the AI's file tools work on: the workspace, if there is one, with the session storage and the cache at their places in the top level.
+    /// Gets the store the AI's file tools work on: the workspace, if there is one, with the session storage and the temporary folder of the session at their places in the top level.
     /// </summary>
     internal IStore Files
     {
@@ -289,7 +287,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
             lock (gate)
             {
                 SyncWorkspace(!settings.IsSystemAccessAllowed);
-                return new MountedStore(new GrantedStore(new WorkspaceTempStore(workspaceStore, WorkspaceTempOf()), new DiskStore(workspaceStore.Folder, false), grants), new Dictionary<string, IStore> { [libraryTools.SessionName] = sessionStore, [libraryTools.CacheName] = cacheStore });
+                return new MountedStore(new GrantedStore(workspaceStore, new DiskStore(workspaceStore.Folder, false), grants), new Dictionary<string, IStore> { [libraryTools.SessionName] = sessionStore, [libraryTools.TempName] = new SessionTempStore(temp) });
             }
         }
     }
@@ -1660,14 +1658,13 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
     }
 
     /// <summary>
-    /// Makes this session the helper of another, which cannot hand tasks on and works in the session storage, the cache and the temporary folder of the other.
+    /// Makes this session the helper of another, which cannot hand tasks on and works in the session storage and the temporary folder of the other.
     /// </summary>
     /// <param name="sharedSession">The session storage of the session the helper works for, which the helper does not clear when it ends.</param>
-    /// <param name="sharedCache">The cache of that session.</param>
-    /// <param name="sharedWorkspaceTemp">The temporary folder in the workspace of that session.</param>
+    /// <param name="sharedTemp">The temporary folder of that session.</param>
     /// <param name="sharedGrants">The folders that session may read outside its workspace, which the helper may too, as they change.</param>
     /// <returns>A task that completes when the helper is set up.</returns>
-    internal async Task BecomeHelper(IStore sharedSession, IStore sharedCache, IWorkspaceTemp sharedWorkspaceTemp, ReadGrants sharedGrants)
+    internal async Task BecomeHelper(IStore sharedSession, ISessionTemp sharedTemp, ReadGrants sharedGrants)
     {
         IStoragePool unused;
 
@@ -1675,8 +1672,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
         {
             isHelper = true;
             sessionStore = sharedSession;
-            cacheStore = sharedCache;
-            workspaceTemp = sharedWorkspaceTemp;
+            temp = sharedTemp;
             grants = sharedGrants;
             ownsPool = false;
             unused = pool;
@@ -1763,19 +1759,17 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
                 }
 
                 IStore sharedSession;
-                IStore sharedCache;
-                IWorkspaceTemp shared;
+                ISessionTemp sharedTemp;
                 string asked;
 
                 lock (gate)
                 {
                     sharedSession = sessionStore;
-                    sharedCache = cacheStore;
-                    shared = WorkspaceTempOf();
+                    sharedTemp = temp;
                     asked = turnText ?? string.Empty;
                 }
 
-                await helper.BecomeHelper(sharedSession, sharedCache, shared, grants);
+                await helper.BecomeHelper(sharedSession, sharedTemp, grants);
                 string answer = await helper.Request(shareContext ? $"{sharedNote}\n\nThe request the other AI is working on now:\n{asked}\n\nYour task:\n{task}" : $"{delegatedNote}\n\n{task}", null, cancellation);
 
                 return answer.Length > 0 ? answer : "(the helper gave no answer)";
@@ -2681,7 +2675,6 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
         PromptTool? images;
         PromptTool? fetch;
         PromptTool? download;
-        bool usableTemp;
         PromptTool? search;
         PromptTool? generate;
         PromptTool? delegation;
@@ -2733,7 +2726,6 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
 
             fetch = snapshot.IsWebAllowed ? fetchTool ??= confined ? libraryTools.CreatePublicFetch() : libraryTools.CreateFetch() : null;
             download = snapshot.IsWebAllowed ? downloadTool ??= confined ? libraryTools.CreatePublicDownload(everything, () => settings.Storage.FileLimit) : libraryTools.CreateDownload(everything, () => settings.Storage.FileLimit) : null;
-            usableTemp = WorkspaceTempOf().IsUsable;
             PromptImageSetup? imageSetup = snapshot.IsImageGenerationAllowed ? imageSetups() : null;
 
             if (generateWith != imageSetup)
@@ -2773,12 +2765,13 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
             log.ToolServerStarted(Id, exposed.Length);
         }
 
-        return toolServer.Endpoint with
+        IPromptToolServer serving = toolServer;
+
+        return serving.Endpoint with
         {
             HasShell = hasShell,
             SessionName = libraryTools.SessionName,
-            CacheName = libraryTools.CacheName,
-            WorkspaceTempName = hasShell && usableTemp ? libraryTools.WorkspaceTempName : string.Empty,
+            TempName = libraryTools.TempName,
             DownloadName = download is not null ? libraryTools.DownloadName : string.Empty,
             FileLimit = snapshot.Storage.FileLimit,
             Retention = snapshot.Storage.Retention
@@ -2959,7 +2952,7 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
     private async Task ClosePool()
     {
         IStoragePool owned;
-        IWorkspaceTemp? ownedTemp;
+        ISessionTemp ownedTemp;
 
         lock (gate)
         {
@@ -2969,35 +2962,19 @@ internal sealed class PromptSession : IPromptSession, IPromptCollector, IPromptE
             }
 
             owned = pool;
-            ownedTemp = workspaceTemp;
+            ownedTemp = temp;
         }
 
-        ownedTemp?.Dispose();
+        ownedTemp.Dispose();
         await owned.DisposeAsync();
     }
 
-    private IDisposable BeginCommand()
+    private ICommandHold BeginCommand()
     {
         lock (gate)
         {
-            return WorkspaceTempOf().Command();
+            return temp.Command();
         }
-    }
-
-    private IWorkspaceTemp WorkspaceTempOf()
-    {
-        if (!ownsPool && workspaceTemp is not null)
-        {
-            return workspaceTemp;
-        }
-
-        if (workspaceTemp is null || workspaceTemp.Folder != Path.Combine(workspaceStore.Folder, libraryTools.WorkspaceTempName))
-        {
-            workspaceTemp?.Dispose();
-            workspaceTemp = new WorkspaceTemp(workspaceStore.Folder, libraryTools.WorkspaceTempName, current.Id.ToString("N"), pool);
-        }
-
-        return workspaceTemp;
     }
 
     // Writes the session's file in the background.

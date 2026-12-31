@@ -152,14 +152,23 @@ internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string
     }
 
     /// <inheritdoc />
-    public Task Copy(string from, string to, CancellationToken cancellation = default)
+    public async Task Copy(string from, string to, CancellationToken cancellation = default)
     {
-        if (Route(from) is { } source && Route(to) is { } target && source.Path.Length > 0 && target.Path.Length > 0 && source.Store == target.Store && !Contains(source.Path) && !Contains(target.Path))
+        if (Route(from) is { } source && Route(to) is { } target && source.Path.Length > 0 && target.Path.Length > 0 && !Contains(source.Path) && !Contains(target.Path))
         {
-            return source.Store.Copy(source.Path, target.Path, cancellation);
+            if (source.Store == target.Store)
+            {
+                await source.Store.Copy(source.Path, target.Path, cancellation);
+                return;
+            }
+
+            if (source.Store is IStoreTransfer transfer && await transfer.TryCopyTo(source.Path, target.Store, target.Path, cancellation))
+            {
+                return;
+            }
         }
 
-        return StoreExtensions.DefaultCopy(this, from, to, cancellation);
+        await StoreExtensions.DefaultCopy(this, from, to, cancellation);
     }
 
     /// <inheritdoc />

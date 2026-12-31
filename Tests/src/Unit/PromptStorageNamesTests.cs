@@ -8,9 +8,9 @@ public sealed class PromptStorageNamesTests
         await using FakePromptSession session = new();
 
         await session.Workspace.WriteText($"{PromptStorageNames.Session}/a.txt", "one");
-        await session.Workspace.WriteText($"{PromptStorageNames.Cache}/b.txt", "two");
+        await session.Workspace.WriteText($"{PromptStorageNames.Temp}/b.txt", "two");
 
         Assert.Equal("one", await session.Workspace.ReadText(".liveai-session/a.txt"));
-        Assert.Equal("two", await session.Workspace.ReadText(".liveai-cache/b.txt"));
+        Assert.Equal("two", await session.Workspace.ReadText(".liveai-temp/b.txt"));
     }
 }
