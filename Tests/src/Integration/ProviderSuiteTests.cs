@@ -180,9 +180,9 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await session.Send("mk-say-beta");
         Harness.Release();
         await Until(() => session.State == PromptSessionState.Waiting);
+        await recorder.Until(values => values.OfType<PromptMessageEvent>().Any(message => message.Text == "re:mk-say-beta"));
 
         Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
-        Assert.Contains("re:mk-say-beta", recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
         Assert.Equal(["mk-hold-alpha", "mk-say-beta"], Harness.Seen());
         Assert.Equal(["mk-hold-alpha", "mk-say-beta"], (await History(session)).Where(entry => entry.Event is PromptInputEvent).Reverse().Select(entry => Marker(entry.Text)));
     }

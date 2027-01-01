@@ -15,6 +15,8 @@ internal sealed class OpenCodeStandIn : ProviderHarness
 
     private int messages;
 
+    private readonly Lock writing = new();
+
     private IReadOnlyList<string> seen = [];
 
     public OpenCodeStandIn()
@@ -126,9 +128,13 @@ internal sealed class OpenCodeStandIn : ProviderHarness
 
     private void Input(string session, string text)
     {
-        int number = Interlocked.Increment(ref messages);
-        File.AppendAllText(Messages(session), $"{{\"id\":\"m{number}\",\"type\":\"user\",\"text\":{JsonSerializer.Serialize(text)},\"time\":{{\"created\":{number * 1000}}}}}\n");
-        seen = [.. File.ReadAllLines(Messages(session)).Where(line => line.Contains("\"type\":\"user\"", StringComparison.Ordinal)).SelectMany(line => Regex.Matches(line, "mk-[a-z]+-[a-z]+").Select(match => match.Value))];
+        // Requests are handled side by side, and two that add to the file at once overwrite each other.
+        lock (writing)
+        {
+            int number = Interlocked.Increment(ref messages);
+            File.AppendAllText(Messages(session), $"{{\"id\":\"m{number}\",\"type\":\"user\",\"text\":{JsonSerializer.Serialize(text)},\"time\":{{\"created\":{number * 1000}}}}}\n");
+            seen = [.. File.ReadAllLines(Messages(session)).Where(line => line.Contains("\"type\":\"user\"", StringComparison.Ordinal)).SelectMany(line => Regex.Matches(line, "mk-[a-z]+-[a-z]+").Select(match => match.Value))];
+        }
     }
 
     private IReadOnlyList<FakeOpenCodeServer.Step> Answer(string session, string text)
@@ -199,10 +205,11 @@ internal sealed class OpenCodeStandIn : ProviderHarness
 
         if (marker.StartsWith("mk-hold-", StringComparison.Ordinal))
         {
-            File.WriteAllText(Temp.Combine("busy"), string.Empty);
             return
             [
                 started,
+                // Said by a step, since only a prompt that plays takes input.
+                new FakeOpenCodeServer.Step { Act = () => File.WriteAllText(Temp.Combine("busy"), string.Empty) },
                 new FakeOpenCodeServer.Step
                 {
                     Held = async () =>

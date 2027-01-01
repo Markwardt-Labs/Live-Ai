@@ -24,13 +24,7 @@ public sealed class TempFolder : IDisposable
         string guard = name == "claude" && guarded ? "case \" $* \" in *\" --model \"*) ;; *\" --input-format \"*) exit 0 ;; esac\n" : string.Empty;
         // Reading the version of a tool is not a run of it, unless the script is written to answer that.
         string version = !guarded || body.Contains("--version", StringComparison.Ordinal) ? string.Empty : "if [ \"$1\" = \"--version\" ]; then exit 0; fi\n";
-        File.WriteAllText(path, $"#!/bin/sh\n{version}{guard}{body.Replace("$PWD", Path)}\n");
-
-        if (!OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
-
+        WriteProgram(path, $"#!/bin/sh\n{version}{guard}{body.Replace("$PWD", Path)}\n");
         return path;
     }
 
@@ -50,6 +44,36 @@ public sealed class TempFolder : IDisposable
         if (Directory.Exists(Path))
         {
             Directory.Delete(Path, true);
+        }
+    }
+
+    // A process that another test starts while this one has the file open for writing inherits it for a moment, and Linux then refuses to run the file. So another process writes it.
+    private void WriteProgram(string path, string content)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            File.WriteAllText(path, content);
+            return;
+        }
+
+        string source = System.IO.Path.GetTempFileName();
+
+        try
+        {
+            File.WriteAllText(source, content);
+            using Process copying = Process.Start("/bin/cp", [source, path]);
+            copying.WaitForExit();
+
+            if (copying.ExitCode != 0)
+            {
+                throw new IOException($"The script {path} could not be written.");
+            }
+
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        finally
+        {
+            File.Delete(source);
         }
     }
 }
