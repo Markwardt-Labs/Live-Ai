@@ -21,6 +21,8 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
 
     private TaskCompletionSource interrupt = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private readonly SemaphoreSlim emitting = new(1, 1);
+
     private TaskCompletionSource steer = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private int polls;
@@ -185,20 +187,30 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
             writers = [.. streams];
         }
 
-        foreach (StreamWriter writer in writers)
+        // A writer takes one event at a time.
+        await emitting.WaitAsync();
+
+        try
         {
-            try
+            foreach (StreamWriter writer in writers)
             {
-                await writer.WriteAsync(line);
-                await writer.FlushAsync();
-            }
-            catch (Exception exception) when (exception is IOException or ObjectDisposedException or HttpListenerException)
-            {
-                lock (gate)
+                try
                 {
-                    streams.Remove(writer);
+                    await writer.WriteAsync(line);
+                    await writer.FlushAsync();
+                }
+                catch (Exception exception) when (exception is IOException or ObjectDisposedException or HttpListenerException)
+                {
+                    lock (gate)
+                    {
+                        streams.Remove(writer);
+                    }
                 }
             }
+        }
+        finally
+        {
+            emitting.Release();
         }
     }
 
@@ -389,6 +401,8 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                 if (running && body.TryGetProperty("delivery", out JsonElement delivery) && delivery.GetString() == "steer" && takesSteered)
                 {
                     OnSteer?.Invoke(Speaking, body);
+                    // A note of the library does not end a hold, as input does.
+                    bool isNote = body.TryGetProperty("text", out JsonElement given) && given.GetString()!.Contains("A status update is due", StringComparison.Ordinal);
 
                     if (DeliversSteered)
                     {
@@ -397,12 +411,18 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                         {
                             await Task.Delay(TimeSpan.FromMilliseconds(50));
                             await Emit("session.inbox.delivered", new { inboxID = message });
-                            steer.TrySetResult();
+                            if (!isNote)
+                            {
+                                steer.TrySetResult();
+                            }
                         });
                     }
                     else
                     {
-                        steer.TrySetResult();
+                        if (!isNote)
+                        {
+                            steer.TrySetResult();
+                        }
                     }
                 }
                 else

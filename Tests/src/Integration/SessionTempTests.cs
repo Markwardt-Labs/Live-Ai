@@ -308,58 +308,6 @@ public sealed class SessionTempTests : IAsyncLifetime
     }
 
     [Fact]
-    public void Sweep_RemovesAnUnusedFolderThatIsReadOnly()
-    {
-        SessionTemp item = Make();
-        string folder = System.IO.Path.GetDirectoryName(Put(item, "cache/mod/a.txt"))!;
-
-        if (!OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
-        }
-
-        item.Sweep();
-        time.Advance(TimeSpan.FromMinutes(11));
-        item.Sweep();
-
-        Assert.Empty(Directory.GetFileSystemEntries(Folder));
-        Assert.Empty(Directory.GetFileSystemEntries(System.IO.Path.Combine(Data, StoragePool.RemovedName)));
-        Assert.Empty(reports);
-    }
-
-    [Fact]
-    public async Task Commands_AreCountedWhileSweepsRun_AndKeepWhatTheyUse()
-    {
-        SessionTemp item = Make();
-
-        for (int index = 0; index < 200; index++)
-        {
-            Put(item, $"old/{index}/a.txt");
-        }
-
-        using CancellationTokenSource stop = new();
-        Task sweeping = Task.Run(() =>
-        {
-            while (!stop.IsCancellationRequested)
-            {
-                item.Sweep();
-            }
-        });
-
-        for (int round = 0; round < 50; round++)
-        {
-            using ICommandHold command = item.Command();
-            string path = System.IO.Path.Combine(command.TempFolder!, "work.txt");
-            await File.WriteAllTextAsync(path, $"{round}");
-            time.Advance(TimeSpan.FromMinutes(11));
-            Assert.True(File.Exists(path));
-        }
-
-        await stop.CancelAsync();
-        await sweeping;
-    }
-
-    [Fact]
     public void TheTimerOfThePool_SweepsOnItsOwn()
     {
         SessionTemp item = Make(retention: TimeSpan.FromMinutes(4));

@@ -48,7 +48,7 @@ public sealed class PromptSessionStoreTests : IDisposable
         await new PromptSessionStore(temp.Path).Save(link, CancellationToken.None);
 
         JsonElement written = JsonDocument.Parse(await File.ReadAllTextAsync(Directory.GetFiles(Path.Combine(temp.Path, "Sessions")).Single())).RootElement;
-        Assert.Equal(["version", "id", "lastLoaded", "lastPrompted", "labels", "idleRelease", "provider", "workingFolder", "aiSessionId", "workspacePath", "isSystemAccessAllowed", "isWorkspaceWriteAllowed", "forkedFrom", "forkedAt", "options", "fromEnvironment", "isTemporary", "isShellAllowed", "isWebAllowed", "instructions", "storage", "delegation", "helpers", "isImageGenerationAllowed", "isTaskFollowUpAllowed", "tasks", "endedBecause", "unfinished", "capability", "effort", "model", "modelVersion", "effortLevel", "ranModel", "ranVersion", "earlier", "retired", "handover", "since", "received", "isMoved"], written.EnumerateObject().Select(property => property.Name));
+        Assert.Equal(["version", "id", "lastLoaded", "lastPrompted", "labels", "idleRelease", "provider", "workingFolder", "aiSessionId", "workspacePath", "isSystemAccessAllowed", "isWorkspaceWriteAllowed", "forkedFrom", "forkedAt", "options", "fromEnvironment", "isTemporary", "isShellAllowed", "isWebAllowed", "instructions", "storage", "delegation", "helpers", "isImageGenerationAllowed", "isTaskFollowUpAllowed", "statusInterval", "isReceiptConfirmed", "tasks", "endedBecause", "unfinished", "capability", "effort", "model", "modelVersion", "effortLevel", "ranModel", "ranVersion", "earlier", "retired", "handover", "since", "received", "isMoved"], written.EnumerateObject().Select(property => property.Name));
         Assert.Equal("codex", written.GetProperty("provider").GetString());
     }
 

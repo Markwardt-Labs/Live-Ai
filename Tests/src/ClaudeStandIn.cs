@@ -152,6 +152,7 @@ internal sealed class ClaudeStandIn : ProviderHarness
                   *'"type":"user"'*)
                     printf '%s\n' "$line" >> "$PWD/inputs.txt"
                     input "$line"
+                    case "$line" in *'A status update is due'*) continue;; esac
                     while [ ! -f "$PWD/release" ]; do sleep 0.02; done
                     answer; break;;
                   esac

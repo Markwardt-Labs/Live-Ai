@@ -56,6 +56,8 @@ internal interface IPromptSessionRules
     /// <exception cref="ArgumentOutOfRangeException">It is not positive, or longer than a timer takes.</exception>
     void CheckIdleRelease(TimeSpan? idle);
 
+    void CheckStatusInterval(TimeSpan? interval);
+
     /// <summary>
     /// Refuses an MCP server that cannot be used.
     /// </summary>
@@ -89,6 +91,7 @@ internal sealed class PromptSessionRules(IReadOnlyList<string> reservedToolNames
         CheckHelpers(options.Helpers ?? []);
         CheckLabels(options.Labels ?? new Dictionary<string, string>());
         CheckIdleRelease(options.IdleRelease);
+        CheckStatusInterval(options.StatusInterval);
 
         for (int index = 0; index < (options.Tools?.Count ?? 0); index++)
         {
@@ -171,6 +174,15 @@ internal sealed class PromptSessionRules(IReadOnlyList<string> reservedToolNames
         if (idle?.Limit is { } limit && (limit <= TimeSpan.Zero || limit > longestTimer))
         {
             throw new ArgumentOutOfRangeException(nameof(idle), limit, $"The time a session is idle before its process is ended has to be positive and at most {longestTimer.Days} days.");
+        }
+    }
+
+    /// <inheritdoc />
+    public void CheckStatusInterval(TimeSpan? interval)
+    {
+        if (interval?.Limit is { } limit && (limit <= TimeSpan.Zero || limit > longestTimer))
+        {
+            throw new ArgumentOutOfRangeException(nameof(interval), limit, $"The time between status updates has to be positive and at most {longestTimer.Days} days.");
         }
     }
 

@@ -128,7 +128,7 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
     /// <inheritdoc />
     public async Task<bool> Steer(PromptInput input, CancellationToken cancellation = default)
     {
-        if (await turn.Add(input.Id, work: input.Work, cancellation: cancellation) is not { } added)
+        if (await turn.Add(input.Id, work: input.Work, isDiscardable: input.IsDiscardable, cancellation: cancellation) is not { } added)
         {
             return false;
         }
@@ -339,9 +339,11 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
     // Copilot may still be busy with a turn that was left before its end.
     private void Finish()
     {
+        // The tool would go on with a note it still holds, and nothing would read that.
+        bool isHolding = turn.Waiting.Any(input => input.IsDiscardable);
         turn.End();
 
-        if (!turn.IsReusable)
+        if (isHolding || !turn.IsReusable)
         {
             Stop();
         }

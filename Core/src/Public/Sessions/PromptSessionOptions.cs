@@ -61,6 +61,16 @@ public sealed record PromptSessionOptions
     public bool? IsTaskFollowUpAllowed { get; init; }
 
     /// <summary>
+    /// Gets about how often the AI reports its progress (<see cref="IPromptSessionConfiguration.StatusInterval" />), where <see cref="Timeout.InfiniteTimeSpan" /> turns it off.
+    /// </summary>
+    public TimeSpan? StatusInterval { get; init; }
+
+    /// <summary>
+    /// Gets whether the AI first says what it understood (<see cref="IPromptSessionConfiguration.IsReceiptConfirmed" />).
+    /// </summary>
+    public bool? IsReceiptConfirmed { get; init; }
+
+    /// <summary>
     /// Gets how the session storage and the temporary folder behave (<see cref="IPromptSessionConfiguration.Storage" />).
     /// </summary>
     public PromptStorageSettings? Storage { get; init; }

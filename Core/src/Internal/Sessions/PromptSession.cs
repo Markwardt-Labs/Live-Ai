@@ -141,6 +141,11 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
 
     private volatile bool isHelper;
 
+    // Helpers and one-off requests make no reports of their own.
+    private readonly PromptSessionOptions unassisted = new() { StatusInterval = Timeout.InfiniteTimeSpan, IsReceiptConfirmed = false };
+
+    private readonly string statusNote = "A status update is due. Say in a sentence or two what you have done and what comes next, then carry on with your work. This is not a new request and needs no other reply.";
+
     private volatile bool isReading;
 
     private volatile bool hasWritten;
@@ -487,6 +492,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
 
             if (start is not null)
             {
+                using ITimer? reminding = Remind(start.Record.StatusInterval);
                 bool delivered = false;
                 // The tool is asked in the prompt for a schema it would refuse.
                 bool isPrompted = run.Schema is not null && start.Schema is null;
@@ -559,6 +565,12 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
                             if (output.Kind == PromptEngineEventKind.Failed && TurnInterrupted)
                             {
                                 continue;
+                            }
+
+                            // The time until a note counts from the last the AI said.
+                            if (start.Record.StatusInterval is { } quiet && (output.Kind == PromptEngineEventKind.Reply || output.Event is PromptDeltaEvent))
+                            {
+                                reminding?.Change(quiet, quiet);
                             }
 
                             if (output.Kind == PromptEngineEventKind.Reply)
@@ -1711,6 +1723,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         // The copy of the conversation may speak of the history file, which a session that was just loaded has yet to write.
         await WriteHistory(cancellation);
         PromptSession fork = Own(await Branch(null, cancellation, false, temporary: true));
+        fork.settings.Apply(unassisted);
 
         try
         {
@@ -1857,6 +1870,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
             {
                 // A helper does not delegate, so it has no use for the choices and their keys.
                 helper.settings.Helpers = [];
+                helper.settings.Apply(unassisted);
 
                 if (isReadOnly)
                 {
@@ -1978,6 +1992,9 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
             return null;
         }
     }
+
+    private ITimer? Remind(TimeSpan? interval)
+        => interval is { } every ? Time.CreateTimer(_ => _ = inputs.Remind(statusNote), null, every, every) : null;
 
     // Ends what was started while the workspace could be changed, before a prompt that is not to change it.
     private async Task<IReadOnlyList<string>> Settle(PromptSessionSettingsSnapshot snapshot)

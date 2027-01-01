@@ -171,7 +171,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
                 ["role"] = "user",
                 ["content"] = input.Attachments.Count == 0 && input.Notes.Count == 0
                     ? input.Text
-                    : new JsonArray([.. input.Notes.Select(note => new JsonObject { ["type"] = "text", ["text"] = hosted.Format(note) }), .. input.Attachments.Select(Block), new JsonObject { ["type"] = "text", ["text"] = input.Text }])
+                    : new JsonArray([.. input.Notes.Select(note => new JsonObject { ["type"] = "text", ["text"] = hosted.Format(note) }), .. input.Attachments.Select(Block), .. input.Text.Length == 0 ? Array.Empty<JsonObject>() : [new JsonObject { ["type"] = "text", ["text"] = input.Text }]])
             }
         };
 

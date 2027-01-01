@@ -26,6 +26,11 @@ internal interface IPromptEngine
     bool KeepsInstructions => false;
 
     /// <summary>
+    /// Gets a value indicating whether the process reports, with a <see cref="PromptEngineEventKind.Read" /> event, that the tool has recorded discardable input.
+    /// </summary>
+    bool ReadsReminders => true;
+
+    /// <summary>
     /// Gets a value indicating whether the schema of the answer is given with each prompt, so that a process is not tied to one.
     /// </summary>
     bool SchemaPerTurn => false;

@@ -82,6 +82,9 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     public bool KeepsInstructions => true;
 
     /// <inheritdoc />
+    public bool ReadsReminders => false;
+
+    /// <inheritdoc />
     public bool SchemaPerTurn => true;
 
     /// <inheritdoc />

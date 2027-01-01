@@ -114,20 +114,6 @@ internal abstract class ProviderHarness : IAsyncDisposable
         => Task.CompletedTask;
 
     /// <summary>
-    /// Makes the next compaction get nowhere until <see cref="ResumeCompaction" />.
-    /// </summary>
-    /// <returns>Tells whether the compaction is under way.</returns>
-    public virtual Func<bool> HoldCompaction()
-    {
-        Freeze();
-        return () => true;
-    }
-
-    public virtual void ResumeCompaction()
-    {
-    }
-
-    /// <summary>
     /// Makes the compactions from now on fail.
     /// </summary>
     public virtual void BreakCompaction()

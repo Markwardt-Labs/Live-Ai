@@ -135,5 +135,5 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 | --- | --- |
 | `IPrompter` | `Accounts`, `Tools`, `Reconfigure`, `Ask`, `LoadOrCreate`, `Read`, `Prune`, `ListModels(PromptImageSetup)`, `GetStatus`, `GetWindows`, `DisposeAsync`; for 2.2 also `ListModels(PromptSetup)` and `Resolve` |
 | `IPromptSession` | `Model`, `Unfinished`, `Apply`, `Watch`, `Events`, `Start`, `Continue`, `Stop`, `Finish`, `Switch` |
-| `IPromptSessionConfiguration` | `Delegation`, `Helpers`, `IsTaskFollowUpAllowed`, `IsWorkspaceWriteAllowed`, `Labels`, `IdleRelease` |
+| `IPromptSessionConfiguration` | `Delegation`, `Helpers`, `IsTaskFollowUpAllowed`, `IsWorkspaceWriteAllowed`, `Labels`, `IdleRelease`, `StatusInterval`, `IsReceiptConfirmed` |
 | `IPromptSessionTransientConfiguration` | `Search`, `ApplicationInstructions`, `IsDetailReported`, `TempFolder`, `SessionStorageFolder` |

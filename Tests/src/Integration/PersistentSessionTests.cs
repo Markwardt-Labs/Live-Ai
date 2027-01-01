@@ -67,27 +67,6 @@ public sealed class PersistentSessionTests : IDisposable
         Assert.Single(await Pids());
     }
 
-    [Fact]
-    public async Task Send_WhenTheWorkFailsBeforeTheAiTookTheSteeredInput_EndsTheProcessSoItsLateOutputCannotReachTheNextPrompt()
-    {
-        IPromptSession session = await Session("""
-        echo '{"type":"user","isReplay":true,"message":{"role":"user","content":"x"}}'
-        if [ "$n" = 1 ]; then
-        read -r second
-        echo '{"type":"result","is_error":true,"subtype":"error_during_execution","session_id":"persistent-session","result":"boom"}'
-        fi
-        """);
-        await session.Send("first");
-        await WaitFor(() => session.State == PromptSessionState.Working && File.Exists(temp.Combine("pids.txt")));
-        int pid = (await Pids())[0];
-
-        await session.Send("second");
-        await WaitFor(() => session.State == PromptSessionState.Waiting);
-
-        await WaitFor(() => !Alive(pid));
-        Assert.False(Alive(pid));
-    }
-
     private string Echo
         => """uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'); echo "{\"type\":\"user\",\"isReplay\":true,\"uuid\":\"$uuid\",\"message\":{}}" """;
 

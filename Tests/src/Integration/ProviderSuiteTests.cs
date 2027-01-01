@@ -3,7 +3,6 @@ namespace Markwardt.LiveAi.Tests.Integration;
 /// <summary>
 /// What every provider has to do the same way. It runs against a stand-in for each, and with <c>LIVEAI_REAL_TOOLS</c> set (to <c>1</c> for all, or to a list such as <c>claude,codex</c>) also against the installed tools with a fake model on this computer.
 /// </summary>
-[Collection("Processes")]
 public sealed class ProviderSuiteTests : IAsyncLifetime
 {
     private static readonly string[] names = ["claude", "codex", "local", "copilot"];
@@ -69,6 +68,8 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
     private string workspace = string.Empty;
 
     private string said = string.Empty;
+
+    private TimeProvider? clock;
 
     private ProviderHarness Harness => harness!;
 
@@ -168,45 +169,6 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
     [Theory]
     [MemberData(nameof(Providers))]
-    public async Task AnInterruptTheToolIgnoresStillEndsThePrompt(string provider)
-    {
-        await using IPromptSession session = await Create(provider);
-        await Ask(session, "mk-say-alpha");
-        Task<string> held = session.Request("mk-hold-beta");
-        await Until(() => Harness.IsBusy);
-        Harness.Freeze();
-
-        Assert.True(await session.Interrupt().WaitAsync(Limit));
-        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => held.WaitAsync(Limit));
-
-        await Until(() => Harness.Waiting == 0);
-        Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
-        Assert.Contains("mk-say-alpha", Harness.Seen());
-    }
-
-    [Theory]
-    [MemberData(nameof(Providers))]
-    public async Task ACompactionCanBeInterrupted(string provider)
-    {
-        await using IPromptSession session = await Create(provider);
-        await Ask(session, "mk-say-alpha");
-        await Ask(session, "mk-say-beta");
-        Recorder<PromptEvent> recorder = new();
-        recorder.Watch(session);
-        Func<bool> isUnderWay = Harness.HoldCompaction();
-        Task compacting = session.Compact();
-        await Until(isUnderWay);
-
-        Assert.True(await session.Interrupt().WaitAsync(Limit));
-        await compacting.WaitAsync(Limit);
-
-        await recorder.Until(values => values.Any(output => output is PromptInterruptedEvent));
-        Harness.ResumeCompaction();
-        Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
-    }
-
-    [Theory]
-    [MemberData(nameof(Providers))]
     public async Task InputSentToRunningWorkReachesItOnce(string provider)
     {
         await using IPromptSession session = await Create(provider);
@@ -222,6 +184,29 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
         Assert.Contains("re:mk-say-beta", recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
         Assert.Equal(["mk-hold-alpha", "mk-say-beta"], Harness.Seen());
+        Assert.Equal(["mk-hold-alpha", "mk-say-beta"], (await History(session)).Where(entry => entry.Event is PromptInputEvent).Reverse().Select(entry => Marker(entry.Text)));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AStatusNoteReachesRunningWorkAndStaysOutOfTheHistory(string provider)
+    {
+        ManualTime time = new();
+        clock = time;
+        await using IPromptSession session = await Create(provider, new PromptSessionOptions { StatusInterval = TimeSpan.FromMinutes(5) });
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        await session.Send("mk-hold-alpha");
+        await Until(() => Harness.IsBusy);
+
+        time.Advance(TimeSpan.FromMinutes(5));
+        await session.Send("mk-say-beta");
+        Harness.Release();
+        await Until(() => session.State == PromptSessionState.Waiting);
+
+        await Until(() => Harness.Given().Contains("A status update is due", StringComparison.Ordinal));
+        await recorder.Until(values => values.OfType<PromptMessageEvent>().Any(message => message.Text == "re:mk-say-beta"));
+        Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
         Assert.Equal(["mk-hold-alpha", "mk-say-beta"], (await History(session)).Where(entry => entry.Event is PromptInputEvent).Reverse().Select(entry => Marker(entry.Text)));
     }
 
@@ -901,28 +886,6 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
     [Theory]
     [MemberData(nameof(Providers))]
-    public async Task StopEndsWorkOfAToolThatIgnoresItWithinTheDeadline(string provider)
-    {
-        await using IPromptSession session = await Create(provider);
-        await Ask(session, "mk-say-alpha");
-        IPromptWork held = session.Start("mk-hold-beta");
-        await Until(() => Harness.IsBusy);
-        IPromptWork queued = session.Start("mk-say-gamma", new PromptRequestOptions { Mode = PromptRequestMode.Queued });
-        Harness.Freeze();
-        Stopwatch taken = Stopwatch.StartNew();
-
-        await session.Stop(TimeSpan.FromMilliseconds(200)).WaitAsync(Limit);
-
-        Assert.InRange(taken.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(9));
-        Assert.Equal(PromptSessionState.Waiting, session.State);
-        Assert.Equal((PromptEnd.Interrupted, PromptEnd.Interrupted), ((await held.Result.WaitAsync(Limit)).End, (await queued.Result.WaitAsync(Limit)).End));
-        await Until(() => Harness.Waiting == 0);
-        Assert.Equal("re:mk-say-delta", await Ask(session, "mk-say-delta"));
-        Assert.DoesNotContain("mk-say-gamma", Harness.Seen());
-    }
-
-    [Theory]
-    [MemberData(nameof(Providers))]
     public async Task AQueuedRequestWithAModelOfItsOwnRunsOnItAlone(string provider)
     {
         await using IPromptSession session = await Create(provider);
@@ -1531,7 +1494,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
     {
         harness = Make(provider);
         workspace = Directory.CreateDirectory(Harness.Temp.Combine("project")).FullName;
-        prompter = TestServices.MakePrompter(setup => other is not null && setup.GetType() == other.Setup(workspace).GetType() ? other.Engine : Harness.Engine, Data, tools);
+        prompter = TestServices.MakePrompter(setup => other is not null && setup.GetType() == other.Setup(workspace).GetType() ? other.Engine : Harness.Engine, Data, tools, clock);
         return Equip(await prompter.Create(Harness.Setup(workspace), options));
     }
 

@@ -81,15 +81,16 @@ internal sealed record PromptSessionRecord
     public bool IsDetailReported { get; init; } = true;
 
     /// <summary>
-    /// Gets the instructions of the application and of the user as the AI is told them, or <see langword="null" /> when there are none.
+    /// Gets the instructions of the application and of the user as the AI is told them, with what the library asks for the settings that are on, or <see langword="null" /> when there are none.
     /// </summary>
-    public string? AllInstructions => (string.IsNullOrWhiteSpace(ApplicationInstructions), string.IsNullOrWhiteSpace(Instructions)) switch
+    public string? AllInstructions => string.Join("\n\n", new[]
     {
-        (true, true) => null,
-        (false, true) => $"Instructions from the application:\n{ApplicationInstructions}",
-        (true, false) => $"Instructions from the user:\n{Instructions}",
-        _ => $"Instructions from the application:\n{ApplicationInstructions}\n\nInstructions from the user:\n{Instructions}"
-    };
+        string.IsNullOrWhiteSpace(ApplicationInstructions) ? null : $"Instructions from the application:\n{ApplicationInstructions}",
+        string.IsNullOrWhiteSpace(Instructions) ? null : $"Instructions from the user:\n{Instructions}",
+        IsReceiptConfirmed ? "Before you start on a request, first write a message of a sentence or two that says what you understand you are asked to do, then start without waiting for an answer to it." : null,
+        StatusInterval is { } every ? $"While you work, write a short message about every {(every.Ticks % TimeSpan.TicksPerMinute == 0 ? $"{every.Ticks / TimeSpan.TicksPerMinute} minute(s)" : $"{Math.Ceiling(every.TotalSeconds).ToString(CultureInfo.InvariantCulture)} second(s)")} that says what you have done and what comes next, then carry on." : null,
+        IsReceiptConfirmed || StatusInterval is not null ? "Such messages are ordinary ones: keep them out of an answer that has to follow a schema, and out of files." : null
+    }.OfType<string>()) is { Length: > 0 } all ? all : null;
 
     /// <summary>
     /// Gets how the session storage and the temporary folder of the session behave, which is stored.
@@ -134,6 +135,12 @@ internal sealed record PromptSessionRecord
 
     /// <inheritdoc cref="PromptSessionLink.IsTaskFollowUpAllowed" />
     public bool IsTaskFollowUpAllowed { get; init; }
+
+    /// <inheritdoc cref="PromptSessionLink.StatusInterval" />
+    public TimeSpan? StatusInterval { get; init; }
+
+    /// <inheritdoc cref="PromptSessionLink.IsReceiptConfirmed" />
+    public bool IsReceiptConfirmed { get; init; }
 
     /// <inheritdoc cref="PromptSessionLink.Tasks" />
     public IReadOnlyList<PromptStoredTask> Tasks { get; init; } = [];
@@ -243,7 +250,7 @@ internal sealed record PromptSessionRecord
     /// </summary>
     /// <returns>The link.</returns>
     public PromptSessionLink ToLink()
-        => new() { Id = Id, LastLoaded = LastLoaded, LastPrompted = LastPrompted, Labels = Labels, IdleRelease = IdleRelease, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, FromEnvironment = FromEnvironment, IsTemporary = IsTemporary, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, Delegation = Delegation, Helpers = Helpers, IsImageGenerationAllowed = IsImageGenerationAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion, Earlier = Earlier, Retired = Retired, Handover = Handover, Since = Since, Received = Received, IsMoved = IsMoved, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, Tasks = Tasks, EndedBecause = EndedBecause, Unfinished = Unfinished };
+        => new() { Id = Id, LastLoaded = LastLoaded, LastPrompted = LastPrompted, Labels = Labels, IdleRelease = IdleRelease, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, FromEnvironment = FromEnvironment, IsTemporary = IsTemporary, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, Delegation = Delegation, Helpers = Helpers, IsImageGenerationAllowed = IsImageGenerationAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion, Earlier = Earlier, Retired = Retired, Handover = Handover, Since = Since, Received = Received, IsMoved = IsMoved, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, StatusInterval = StatusInterval, IsReceiptConfirmed = IsReceiptConfirmed, Tasks = Tasks, EndedBecause = EndedBecause, Unfinished = Unfinished };
 
     /// <summary>
     /// Describes the session as one whose current conversation is that of a segment. On another provider the model is still to be chosen.

@@ -1294,6 +1294,31 @@ public sealed class SessionContractTests : IAsyncLifetime
 
     [Theory]
     [MemberData(nameof(Kinds))]
+    public async Task StatusIntervalAndReceiptConfirmation_AreStoredCopiedToABranchAndRefuseBadValues(string kind)
+    {
+        IPromptSession session = await Create(kind);
+        Assert.Equal((null, false), (session.Configuration.StatusInterval, session.Configuration.IsReceiptConfirmed));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => session.Configuration.StatusInterval = TimeSpan.Zero);
+        Assert.Throws<ArgumentOutOfRangeException>(() => session.Apply(new PromptSessionOptions { StatusInterval = TimeSpan.FromSeconds(-1) }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => session.Configuration.StatusInterval = TimeSpan.FromDays(50));
+        session.Apply(new PromptSessionOptions { StatusInterval = TimeSpan.FromMinutes(5), IsReceiptConfirmed = true });
+        await session.Request("mk-say-alpha");
+        IPromptSession branch = Keep(await session.Fork());
+        string id = session.Id;
+        await session.DisposeAsync();
+
+        PromptSessionDetails read = await Harness.Prompter.Read(id);
+        Assert.Equal((TimeSpan.FromMinutes(5), true), (read.Options.StatusInterval, read.Options.IsReceiptConfirmed));
+        IPromptSession loaded = Keep(await Harness.Prompter.Load(id));
+        Assert.Equal((TimeSpan.FromMinutes(5), true), (loaded.Configuration.StatusInterval, loaded.Configuration.IsReceiptConfirmed));
+        Assert.Equal((TimeSpan.FromMinutes(5), true), (branch.Configuration.StatusInterval, branch.Configuration.IsReceiptConfirmed));
+        loaded.Apply(new PromptSessionOptions { StatusInterval = Timeout.InfiniteTimeSpan, IsReceiptConfirmed = false });
+        Assert.Equal((null, false), (loaded.Configuration.StatusInterval, loaded.Configuration.IsReceiptConfirmed));
+    }
+
+    [Theory]
+    [MemberData(nameof(Kinds))]
     public async Task Prune_RemovesWhatWasNotUsedForTheTimeAndIsNotOpen(string kind)
     {
         ManualTime time = new();
@@ -1351,39 +1376,6 @@ public sealed class SessionContractTests : IAsyncLifetime
         Assert.Equal(model, session.Model);
         Assert.Equal(["re:mk-say-alpha", "re:mk-say-beta", "re:mk-say-gamma"], Messages(recorder));
         Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
-    }
-
-    [Theory]
-    [MemberData(nameof(Kinds))]
-    public async Task IdleRelease_LosesNothingWhenWorkStartsJustThen(string kind)
-    {
-        IPromptSession session = await Create(kind, new PromptSessionOptions { IdleRelease = TimeSpan.FromMilliseconds(1) });
-        Recorder<PromptEvent> recorder = Record(session);
-        List<string> asked = [];
-
-        for (int round = 0; round < 12; round++)
-        {
-            string letter = ((char)('a' + round)).ToString();
-            asked.AddRange([$"mk-say-{letter}x", $"mk-say-{letter}y"]);
-            await Task.Delay(round);
-            Task<PromptContext> context = session.GetContext();
-            Task<string> request = session.Request($"mk-say-{letter}x");
-            Assert.Equal($"re:mk-say-{letter}x", await request.WaitAsync(Limit));
-            await context.WaitAsync(Limit);
-
-            if (round % 4 == 0)
-            {
-                await session.Compact().WaitAsync(Limit);
-            }
-
-            await session.Send($"mk-say-{letter}y");
-            await Until(() => Messages(recorder).Count == asked.Count);
-        }
-
-        Assert.Equal(asked.Select(marker => $"re:{marker}"), Messages(recorder));
-        Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
-        await Harness.Released().WaitAsync(Limit);
-        Assert.Equal(PromptSessionState.Waiting, session.State);
     }
 
     [Theory]

@@ -336,6 +336,41 @@ public sealed class PromptInputQueueTests
         await Stop();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Remind_NeverQueuesTheNoteAndSendsNoneWhileOneWaits(bool taken)
+    {
+        List<PromptInput> sent = [];
+        engine.SetupGet(mock => mock.ReadsReminders).Returns(true);
+        Steers(input =>
+        {
+            sent.Add(input);
+            return Task.FromResult(taken);
+        });
+        await queue.Remind("nothing runs");
+        await queue.Deliver(Input("one"));
+        (PromptRun run, TaskCompletionSource<Exception?> end) = await Next();
+        queue.Attach(process.Object, engine.Object, Prompt(run.Text));
+
+        await queue.Remind("due");
+        await queue.Remind("again");
+
+        Assert.Equal(taken ? 1 : 2, sent.Count);
+        queue.Recorded(sent[0].Id!);
+        await queue.Remind("later");
+        Assert.Equal(taken ? 2 : 3, sent.Count);
+        Assert.All(sent, input => Assert.True(input.IsDiscardable));
+
+        queue.Detach();
+        queue.EndWork();
+        end.SetResult(null);
+        await queue.Idle().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(works.Reader.TryRead(out _));
+        Assert.Empty(queue.TakeNotes());
+        await Stop();
+    }
+
     [Fact]
     public async Task Close_DropsWhatWaitsAndFailsTheRequestsWithoutAnAnswer()
     {

@@ -107,7 +107,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
     /// <inheritdoc />
     public async Task<bool> Steer(PromptInput input, CancellationToken cancellation = default)
     {
-        if (await turn.Add(input.Id, work: input.Work, cancellation: cancellation) is not { } added)
+        if (await turn.Add(input.Id, work: input.Work, isDiscardable: input.IsDiscardable, cancellation: cancellation) is not { } added)
         {
             return false;
         }
@@ -347,11 +347,13 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
                     }
 
                     // Input that came as the execution ended starts another, which belongs to this work.
-                    if (held.Count > 0)
+                    if (held.Count > 0 && turn.Waiting.Any(input => !input.IsDiscardable))
                     {
                         isLate = true;
                         break;
                     }
+
+                    await Release(held, cancellation);
 
                     turn.Complete();
 

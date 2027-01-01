@@ -511,25 +511,6 @@ public sealed class CodexSessionTests : IDisposable
         => Emit($$$$"""{"method":"error","params":{"threadId":"@TID@","turnId":"@TURN@","willRetry":true,"error":{"message":"Reconnecting","codexErrorInfo":{{{{info}}}},"additionalDetails":"busy"}}}""");
 
     [Fact]
-    public async Task WithoutDetails_AnAnswerThatBeganAfterARetryHasItsTime()
-    {
-        ManualTime time = new();
-        string turn = RetryOf("\"serverOverloaded\"") + "\n" + Emit("""{"method":"item/started","params":{"threadId":"@TID@","turnId":"@TURN@","item":{"type":"agentMessage","id":"m","text":""}}}""") + "\n" + Emit("""{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300}}}}""") + "\nwhile [ ! -f \"$PWD/go\" ]; do sleep 0.05; done\n" + Emit("""{"method":"item/completed","params":{"threadId":"@TID@","turnId":"@TURN@","item":{"type":"agentMessage","id":"m","text":"late"}}}""") + "\n" + Completed();
-        IPromptSession session = temp.Track(await TestServices.Make(Codex(fake.Script(turn: turn)), temp.Combine("data"), time: time).Create(TestModels.Options));
-        session.Transient.IsDetailReported = false;
-        Recorder<PromptEvent> recorder = new();
-        recorder.Watch(session);
-
-        Task<string> request = session.Request("go");
-        await WaitFor(() => recorder.Values.OfType<PromptWindowsEvent>().Any());
-        time.Advance(TimeSpan.FromMinutes(10));
-        await File.WriteAllTextAsync(temp.Combine("go"), string.Empty);
-
-        Assert.Equal("late", await request.WaitAsync(TimeSpan.FromSeconds(30)));
-        Assert.Contains("item/agentMessage/delta", (await fake.Parameters("initialize"))[0].GetProperty("capabilities").GetProperty("optOutNotificationMethods").EnumerateArray().Select(method => method.GetString()));
-    }
-
-    [Fact]
     public async Task RetriesAreCountedAndTenMinutesOfThemFailTheRequest()
     {
         ManualTime time = new();

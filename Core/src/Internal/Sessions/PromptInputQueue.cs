@@ -45,6 +45,14 @@ internal interface IPromptInputQueue
     Task Deliver(PromptQueuedInput input, CancellationToken cancellation = default);
 
     /// <summary>
+    /// Sends the running work a note of the library's own, when it takes input and no earlier note waits. It is best effort: the note is never queued or given again.
+    /// </summary>
+    /// <param name="note">The note.</param>
+    /// <param name="cancellation">A token to cancel the sending.</param>
+    /// <returns>A task that completes when the note was sent or left out.</returns>
+    Task Remind(string note, CancellationToken cancellation = default);
+
+    /// <summary>
     /// Starts work with what the AI did not hear of its background tasks, when nothing runs.
     /// </summary>
     void FollowUp();
@@ -157,6 +165,8 @@ internal sealed class PromptInputQueue(IPromptAnswers answers, Action<PromptSess
     private PromptSessionState state = PromptSessionState.Waiting;
 
     private Target? target;
+
+    private string? reminder;
 
     private Task pumping = Task.CompletedTask;
 
@@ -334,6 +344,43 @@ internal sealed class PromptInputQueue(IPromptAnswers answers, Action<PromptSess
     }
 
     /// <inheritdoc />
+    public async Task Remind(string note, CancellationToken cancellation = default)
+    {
+        Target running;
+        string id;
+
+        lock (gate)
+        {
+            if (isClosed || halts > 0 || reminder is not null || target is not { } open)
+            {
+                return;
+            }
+
+            running = open;
+            id = reminder = Guid.NewGuid().ToString();
+        }
+
+        bool taken = false;
+
+        try
+        {
+            taken = await running.Process.Steer(new PromptInput { Id = id, Work = running.Work, Text = string.Empty, Model = running.Model, Settings = running.Settings, Notes = [note], IsDiscardable = true }, cancellation);
+        }
+        catch (Exception)
+        {
+            // A note that cannot be sent is left out: the run of the work reports what is wrong with its process.
+        }
+
+        lock (gate)
+        {
+            if (reminder == id && (!taken || !running.Engine.ReadsReminders))
+            {
+                reminder = null;
+            }
+        }
+    }
+
+    /// <inheritdoc />
     public void FollowUp()
     {
         lock (gate)
@@ -400,6 +447,7 @@ internal sealed class PromptInputQueue(IPromptAnswers answers, Action<PromptSess
         lock (gate)
         {
             target = null;
+            reminder = null;
         }
     }
 
@@ -409,6 +457,7 @@ internal sealed class PromptInputQueue(IPromptAnswers answers, Action<PromptSess
         lock (gate)
         {
             unread.RemoveAll(given => given.Id == id);
+            reminder = reminder == id ? null : reminder;
         }
     }
 

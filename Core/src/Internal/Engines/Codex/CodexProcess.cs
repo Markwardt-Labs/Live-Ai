@@ -181,9 +181,17 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
     /// <inheritdoc />
     public async Task<bool> Steer(PromptInput input, CancellationToken cancellation = default)
     {
-        if (await turn.Add(input.Id, input.Id, input.Work, cancellation) is not { } added)
+        if (await turn.Add(input.Id, input.Id, input.Work, input.IsDiscardable, cancellation) is not { } added)
         {
             return false;
+        }
+
+        // A note alone is only added to the conversation, which starts no turn when this one has ended.
+        if (input.IsDiscardable)
+        {
+            turn.Drop(added);
+            await Inject(input.Notes, cancellation);
+            return true;
         }
 
         // An answer before the input was sent means that the turn is over, and that another may have begun.
@@ -220,20 +228,7 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
             steers.TryRemove(id, out _);
         }
 
-        foreach (string note in input.Notes)
-        {
-            await Write(new JsonObject
-            {
-                ["id"] = Interlocked.Increment(ref requests),
-                ["method"] = "thread/inject_items",
-                ["params"] = new JsonObject
-                {
-                    ["threadId"] = thread,
-                    ["items"] = new JsonArray(new JsonObject { ["type"] = "message", ["role"] = "developer", ["content"] = new JsonArray(new JsonObject { ["type"] = "input_text", ["text"] = note }) })
-                }
-            }.ToJsonString(), cancellation);
-        }
-
+        await Inject(input.Notes, cancellation);
         return true;
     }
 
@@ -353,6 +348,23 @@ internal sealed class CodexProcess(CodexEngine engine, Process process, PromptEn
     /// <inheritdoc />
     public ValueTask DisposeAsync()
         => host.DisposeAsync();
+
+    private async Task Inject(IReadOnlyList<string> notes, CancellationToken cancellation = default)
+    {
+        foreach (string note in notes)
+        {
+            await Write(new JsonObject
+            {
+                ["id"] = Interlocked.Increment(ref requests),
+                ["method"] = "thread/inject_items",
+                ["params"] = new JsonObject
+                {
+                    ["threadId"] = thread,
+                    ["items"] = new JsonArray(new JsonObject { ["type"] = "message", ["role"] = "developer", ["content"] = new JsonArray(new JsonObject { ["type"] = "input_text", ["text"] = note }) })
+                }
+            }.ToJsonString(), cancellation);
+        }
+    }
 
     // Codex may still be busy with a turn that was left before its end.
     private void Finish()

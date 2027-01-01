@@ -49,4 +49,9 @@ internal sealed record PromptInput
     /// Gets the notes to put in front of the prompt, which are for the AI and not part of what the user said.
     /// </summary>
     public IReadOnlyList<string> Notes { get; init; } = [];
+
+    /// <summary>
+    /// Gets a value indicating whether this is steered input of the library's own that holds notes only: work does not go on for it, and it is dropped when the tool does not get to it.
+    /// </summary>
+    public bool IsDiscardable { get; init; }
 }

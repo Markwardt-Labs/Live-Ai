@@ -27,8 +27,6 @@ internal sealed class ScriptedModel : IAsyncDisposable
 
     private TaskCompletionSource? holding;
 
-    private volatile bool isHeld;
-
     private volatile bool isPartWritten;
 
     private int calls;
@@ -132,26 +130,15 @@ internal sealed class ScriptedModel : IAsyncDisposable
     }
 
     /// <summary>
-    /// Gets a value indicating whether a request is being held back.
-    /// </summary>
-    public bool IsHeld => isHeld;
-
-    /// <summary>
     /// Gets a value indicating whether an answer that stays open was written as far as it goes.
     /// </summary>
     public bool IsPartWritten => isPartWritten;
 
     /// <summary>
-    /// Leaves every request unanswered until <see cref="Resume" />.
+    /// Leaves every request from now on unanswered.
     /// </summary>
     public void Hold()
         => holding = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    public void Resume()
-    {
-        holding?.TrySetResult();
-        holding = null;
-    }
 
     public async ValueTask DisposeAsync()
     {
@@ -189,7 +176,6 @@ internal sealed class ScriptedModel : IAsyncDisposable
 
             if (context.Request.HttpMethod == "POST" && path is "/v1/messages" or "/v1/responses" or "/v1/chat/completions" && holding is { } held)
             {
-                isHeld = true;
                 await Task.WhenAny(held.Task, closing.Task);
             }
 

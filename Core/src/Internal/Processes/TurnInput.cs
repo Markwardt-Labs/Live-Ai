@@ -14,6 +14,11 @@ internal sealed class TurnInput(string? id)
     public string? Id { get; } = id;
 
     /// <summary>
+    /// Gets a value indicating whether work does not go on for the input (<see cref="PromptInput.IsDiscardable" />).
+    /// </summary>
+    public bool IsDiscardable { get; init; }
+
+    /// <summary>
     /// Gets or sets what the tool calls the input when it records it, or <see langword="null" /> while that is not known.
     /// </summary>
     public string? Name { get; set; }

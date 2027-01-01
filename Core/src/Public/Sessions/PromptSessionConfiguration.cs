@@ -67,6 +67,17 @@ public interface IPromptSessionConfiguration
     bool IsTaskFollowUpAllowed { get; set; }
 
     /// <summary>
+    /// Gets or sets about how often the AI reports what it has done and what comes next while it works, or <see langword="null" />, the default, for no such reports. This is best effort: the AI is asked for them, and when the interval passes during a prompt without a message from it, a note is sent into the running work, which the tool takes only between its steps. The reports are ordinary messages. Helpers and one-off requests in a fork make none. It is stored with the session and applies from the next prompt.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Assigning a time that is not positive, or longer than 49 days.</exception>
+    TimeSpan? StatusInterval { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the AI is asked to say in a sentence or two what it understood before it starts on a request. It is <see langword="false" /> by default. This is best effort, and a model that thinks before it writes thinks before it confirms. The confirmation is an ordinary message. Helpers and one-off requests in a fork give none. It is stored with the session and applies from the next prompt.
+    /// </summary>
+    bool IsReceiptConfirmed { get; set; }
+
+    /// <summary>
     /// Gets or sets the helpers the AI can choose by name, none by default. Assign the whole list; show the user what is in it and leave out what is switched off, since the list is the only limit. It is stored with the session, with the API keys in its setups in plain text like the session's own, and branches keep it. A change applies from the next prompt, ending a kept process if needed.
     /// </summary>
     /// <exception cref="ArgumentNullException">Assigning <see langword="null" />.</exception>

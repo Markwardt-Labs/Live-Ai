@@ -290,4 +290,16 @@ public sealed class TurnTrackerTests
 
         Assert.Equal(completed, turn.IsReusable);
     }
+
+    [Fact]
+    public async Task Complete_DoesNotWaitForDiscardableInput()
+    {
+        turn.Begin();
+        turn.Send("prompt");
+        turn.Start();
+        TurnInput? note = await turn.Add("note", isDiscardable: true);
+
+        Assert.True(turn.Complete(true));
+        Assert.Equal(note, Assert.Single(turn.Waiting));
+    }
 }

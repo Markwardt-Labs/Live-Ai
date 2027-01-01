@@ -56,9 +56,10 @@ internal interface ITurnTracker
     /// <param name="id">The identifier the library reports the input by, or <see langword="null" /> when no report is wanted.</param>
     /// <param name="name">What the tool calls the input when it records it, when that is known already.</param>
     /// <param name="work">The identifier of the prompt whose work the input is meant for, or <see langword="null" /> for whatever runs.</param>
+    /// <param name="isDiscardable">Whether work does not go on for the input (<see cref="PromptInput.IsDiscardable" />).</param>
     /// <param name="cancellation">Cancels the wait.</param>
     /// <returns>The input, or <see langword="null" /> when that work takes none or is over.</returns>
-    Task<TurnInput?> Add(string? id, string? name = null, string? work = null, CancellationToken cancellation = default);
+    Task<TurnInput?> Add(string? id, string? name = null, string? work = null, bool isDiscardable = false, CancellationToken cancellation = default);
 
     /// <summary>
     /// Notes that the tool has accepted input.
@@ -235,7 +236,7 @@ internal sealed class TurnTracker : ITurnTracker
     }
 
     /// <inheritdoc />
-    public async Task<TurnInput?> Add(string? id, string? name = null, string? work = null, CancellationToken cancellation = default)
+    public async Task<TurnInput?> Add(string? id, string? name = null, string? work = null, bool isDiscardable = false, CancellationToken cancellation = default)
     {
         Task taken;
 
@@ -243,7 +244,7 @@ internal sealed class TurnTracker : ITurnTracker
         {
             if (state != TurnState.Sending || !takesInput)
             {
-                return Take(id, name, work);
+                return Take(id, name, work, isDiscardable);
             }
 
             taken = sending.Task;
@@ -253,7 +254,7 @@ internal sealed class TurnTracker : ITurnTracker
 
         lock (gate)
         {
-            return Take(id, name, work);
+            return Take(id, name, work, isDiscardable);
         }
     }
 
@@ -331,7 +332,7 @@ internal sealed class TurnTracker : ITurnTracker
     {
         lock (gate)
         {
-            if (awaitsInput && added.Count > 0 && (alsoInterrupted || state != TurnState.Interrupted))
+            if (awaitsInput && added.Exists(input => !input.IsDiscardable) && (alsoInterrupted || state != TurnState.Interrupted))
             {
                 return false;
             }
@@ -354,14 +355,14 @@ internal sealed class TurnTracker : ITurnTracker
         }
     }
 
-    private TurnInput? Take(string? id, string? name, string? work)
+    private TurnInput? Take(string? id, string? name, string? work, bool isDiscardable)
     {
         if (state != TurnState.Running || !takesInput || (work is not null && work != promptId))
         {
             return null;
         }
 
-        TurnInput input = new(id) { Name = name };
+        TurnInput input = new(id) { Name = name, IsDiscardable = isDiscardable };
         added.Add(input);
         return input;
     }

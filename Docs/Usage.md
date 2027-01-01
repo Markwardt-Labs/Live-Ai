@@ -924,6 +924,15 @@ string reply = await session.Request("Stop. Only change project/src/Parser.cs.")
 
 `Interrupt()` stops the running prompt (its request throws as `Interrupted`, with what the AI had written as `Output`, and the event stream has a `PromptInterruptedEvent`), and the next request runs in the same conversation once the session is waiting again. Running tool calls are cancelled (the handler of a tool of yours should honor its token), and input sent with `Send` that the AI had not taken yet runs next. A tool that has not stopped after 10 seconds has its process ended, and the next request continues in a new one (the cut off turn may be missing from the history). To change course without stopping the AI, give it more input with `Send`, which it takes into the work it is doing.
 
+## Status updates and confirming the request
+
+```csharp
+session.Configuration.IsReceiptConfirmed = true;
+session.Configuration.StatusInterval = TimeSpan.FromMinutes(5);
+```
+
+The AI first says in a sentence or two what it understood, and reports about every five minutes what it has done and what comes next. Both are off by default and best effort: the AI is asked to, and nothing guarantees it. The messages arrive as ordinary `PromptMessageEvent`s, so nothing new is needed to show them. A model that thinks before it writes still thinks before it confirms, and a long tool call or long thinking delays an update. Helpers and one-off requests in a fork do neither.
+
 ## Stopping everything
 
 ```csharp

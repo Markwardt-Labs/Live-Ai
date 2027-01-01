@@ -197,15 +197,6 @@ internal sealed class InstalledTool : ProviderHarness
         Assert.Equal((false, """{"chosen":["Blue"]}"""), (result.IsError, result.Output));
     }
 
-    public override Func<bool> HoldCompaction()
-    {
-        model.Hold();
-        return () => model.IsHeld;
-    }
-
-    public override void ResumeCompaction()
-        => model.Resume();
-
     public override void BreakCompaction()
         => model.IsBroken = true;
 

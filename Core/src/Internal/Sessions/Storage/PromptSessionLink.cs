@@ -140,6 +140,16 @@ internal sealed record PromptSessionLink
     public bool IsTaskFollowUpAllowed { get; init; }
 
     /// <summary>
+    /// Gets about how often the AI is asked to report its progress, or <see langword="null" /> for not at all.
+    /// </summary>
+    public TimeSpan? StatusInterval { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the AI is asked to say what it understood before it starts.
+    /// </summary>
+    public bool IsReceiptConfirmed { get; init; }
+
+    /// <summary>
     /// Gets the background tasks that run, and those the AI is yet to be told are gone.
     /// </summary>
     public IReadOnlyList<PromptStoredTask> Tasks { get => tasks; init => tasks = new PromptStoredList<PromptStoredTask>(value ?? []); }
@@ -245,6 +255,8 @@ internal sealed record PromptSessionLink
             IsWebAllowed = options.IsWebAllowed ?? IsWebAllowed,
             IsImageGenerationAllowed = options.IsImageGenerationAllowed ?? IsImageGenerationAllowed,
             IsTaskFollowUpAllowed = options.IsTaskFollowUpAllowed ?? IsTaskFollowUpAllowed,
+            StatusInterval = options.StatusInterval is { } status ? status.Limit : StatusInterval,
+            IsReceiptConfirmed = options.IsReceiptConfirmed ?? IsReceiptConfirmed,
             Storage = options.Storage ?? Storage,
             Delegation = options.Delegation ?? Delegation,
             Helpers = options.Helpers ?? Helpers,
@@ -279,6 +291,8 @@ internal sealed record PromptSessionLink
                 IsWebAllowed = IsWebAllowed,
                 IsImageGenerationAllowed = IsImageGenerationAllowed,
                 IsTaskFollowUpAllowed = IsTaskFollowUpAllowed,
+                StatusInterval = StatusInterval ?? Timeout.InfiniteTimeSpan,
+                IsReceiptConfirmed = IsReceiptConfirmed,
                 Storage = Storage,
                 Delegation = Delegation,
                 Helpers = Helpers,
@@ -319,6 +333,8 @@ internal sealed record PromptSessionLink
             Helpers = Helpers,
             IsImageGenerationAllowed = IsImageGenerationAllowed,
             IsTaskFollowUpAllowed = IsTaskFollowUpAllowed,
+            StatusInterval = StatusInterval,
+            IsReceiptConfirmed = IsReceiptConfirmed,
             Tasks = Tasks,
             EndedBecause = EndedBecause,
             Unfinished = Unfinished,

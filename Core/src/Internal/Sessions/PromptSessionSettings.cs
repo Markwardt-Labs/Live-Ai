@@ -21,6 +21,8 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         isWebAllowed = record.IsWebAllowed;
         isImageGenerationAllowed = record.IsImageGenerationAllowed;
         isTaskFollowUpAllowed = record.IsTaskFollowUpAllowed;
+        statusInterval = record.StatusInterval;
+        isReceiptConfirmed = record.IsReceiptConfirmed;
         instructions = record.Instructions;
         storage = record.Storage;
         delegation = record.Delegation;
@@ -50,6 +52,10 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     private bool isImageGenerationAllowed;
 
     private bool isTaskFollowUpAllowed;
+
+    private TimeSpan? statusInterval;
+
+    private bool isReceiptConfirmed;
 
     private PromptStorageSettings storage;
 
@@ -230,6 +236,38 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         }
 
         set => Set(() => isTaskFollowUpAllowed = value);
+    }
+
+    /// <inheritdoc />
+    public TimeSpan? StatusInterval
+    {
+        get
+        {
+            lock (gate)
+            {
+                return statusInterval;
+            }
+        }
+
+        set
+        {
+            rules.CheckStatusInterval(value);
+            Set(() => statusInterval = value?.Limit);
+        }
+    }
+
+    /// <inheritdoc />
+    public bool IsReceiptConfirmed
+    {
+        get
+        {
+            lock (gate)
+            {
+                return isReceiptConfirmed;
+            }
+        }
+
+        set => Set(() => isReceiptConfirmed = value);
     }
 
     /// <inheritdoc />
@@ -430,6 +468,8 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
                 IsWebAllowed = isWebAllowed,
                 IsImageGenerationAllowed = isImageGenerationAllowed,
                 IsTaskFollowUpAllowed = isTaskFollowUpAllowed,
+                StatusInterval = statusInterval,
+                IsReceiptConfirmed = isReceiptConfirmed,
                 Asker = asker,
                 Search = search,
                 Instructions = instructions,
@@ -487,6 +527,8 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
             isWebAllowed = options.IsWebAllowed ?? isWebAllowed;
             isImageGenerationAllowed = options.IsImageGenerationAllowed ?? isImageGenerationAllowed;
             isTaskFollowUpAllowed = options.IsTaskFollowUpAllowed ?? isTaskFollowUpAllowed;
+            statusInterval = options.StatusInterval is { } status ? status.Limit : statusInterval;
+            isReceiptConfirmed = options.IsReceiptConfirmed ?? isReceiptConfirmed;
             storage = options.Storage ?? storage;
             delegation = options.Delegation ?? delegation;
             helpers = options.Helpers is null ? helpers : new PromptHelperList(options.Helpers);

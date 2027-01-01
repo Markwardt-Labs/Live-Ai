@@ -70,7 +70,7 @@ internal sealed class ClaudeProcess(ClaudeEngine engine, Process process, Prompt
     {
         string id = input.Id ?? Guid.NewGuid().ToString();
 
-        if (await turn.Add(id, id, input.Work, cancellation) is not { } added)
+        if (await turn.Add(id, id, input.Work, input.IsDiscardable, cancellation) is not { } added)
         {
             return false;
         }

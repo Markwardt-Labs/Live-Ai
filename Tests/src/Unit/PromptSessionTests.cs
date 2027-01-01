@@ -42,10 +42,10 @@ public sealed class PromptSessionTests
             });
     }
 
-    private PromptSession Session(PromptSessionRecord record, string? apiKey = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, PromptImageSetup? images = null, IToolProcessStarter? starter = null, IPromptSessionLock? hold = null)
+    private PromptSession Session(PromptSessionRecord record, string? apiKey = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, PromptImageSetup? images = null, IToolProcessStarter? starter = null, IPromptSessionLock? hold = null, TimeProvider? time = null)
     {
         engine.Setup(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.ApiKey == apiKey))).Returns(new ProcessStartInfo("tool"));
-        return new PromptSession(record, apiKey, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, generators: generators, environment: new PromptEnvironment { ImageGeneration = images, ToolProcesses = starter }, hold: hold);
+        return new PromptSession(record, apiKey, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, generators: generators, time: time, environment: new PromptEnvironment { ImageGeneration = images, ToolProcesses = starter }, hold: hold);
     }
 
     private async IAsyncEnumerable<PromptEngineEvent> Failing()
@@ -214,6 +214,91 @@ public sealed class PromptSessionTests
         process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Reply, "kept"), Event(PromptEngineEventKind.Finished)));
         PromptSession session = Session(record ?? Record());
         return session;
+    }
+
+    // A kept process whose work the test says one event at a time, and that takes what is steered into it.
+    private (PromptSession Session, Channel<PromptEngineEvent> Work, ConcurrentQueue<PromptInput> Sent, ConcurrentQueue<PromptInput> Steered) Working(ManualTime time, TimeSpan? interval)
+    {
+        Channel<PromptEngineEvent> work = Channel.CreateUnbounded<PromptEngineEvent>();
+        ConcurrentQueue<PromptInput> sent = new();
+        ConcurrentQueue<PromptInput> steered = new();
+        _ = Persistent();
+        engine.SetupGet(mock => mock.ReadsReminders).Returns(true);
+        process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns((PromptInput input, CancellationToken cancellation) =>
+        {
+            sent.Enqueue(input);
+            return work.Reader.ReadAllAsync(cancellation);
+        });
+        process.Setup(mock => mock.Steer(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).ReturnsAsync((PromptInput input, CancellationToken _) =>
+        {
+            steered.Enqueue(input);
+            return true;
+        });
+        PromptSession session = Session(Record() with { StatusInterval = interval }, time: time);
+        return (session, work, sent, steered);
+    }
+
+    private async Task Until(Func<bool> condition)
+    {
+        for (int attempt = 0; attempt < 1000 && !condition(); attempt++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.True(condition());
+    }
+
+    [Fact]
+    public async Task Send_WhenNothingIsSaidForTheStatusInterval_SendsANoteThatCountsAgainFromEveryMessage()
+    {
+        ManualTime time = new();
+        (PromptSession session, Channel<PromptEngineEvent> work, ConcurrentQueue<PromptInput> sent, ConcurrentQueue<PromptInput> steered) = Working(time, TimeSpan.FromMinutes(5));
+        ConcurrentQueue<PromptEvent> seen = new();
+        using IDisposable watching = session.Watch(seen.Enqueue);
+        await session.Send("hi");
+        await Until(() => !sent.IsEmpty);
+
+        time.Advance(TimeSpan.FromMinutes(4));
+        work.Writer.TryWrite(Event(PromptEngineEventKind.Reply, "halfway"));
+        await Until(() => seen.OfType<PromptMessageEvent>().Any());
+        time.Advance(TimeSpan.FromMinutes(4));
+        Assert.Empty(steered);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await Until(() => !steered.IsEmpty);
+        time.Advance(TimeSpan.FromMinutes(20));
+
+        PromptInput note = Assert.Single(steered);
+        Assert.True(note.IsDiscardable);
+        Assert.Empty(note.Text);
+        Assert.Contains("status update", Assert.Single(note.Notes), StringComparison.Ordinal);
+
+        work.Writer.TryWrite(Event(PromptEngineEventKind.Read, note.Id!));
+        work.Writer.TryWrite(Event(PromptEngineEventKind.Reply, "nearly"));
+        await Until(() => seen.OfType<PromptMessageEvent>().Count() == 2);
+        time.Advance(TimeSpan.FromMinutes(5));
+        await Until(() => steered.Count == 2);
+
+        work.Writer.TryWrite(Event(PromptEngineEventKind.Finished));
+        work.Writer.Complete();
+        await Idle(session);
+        time.Advance(TimeSpan.FromHours(1));
+        Assert.Equal(2, steered.Count);
+    }
+
+    [Fact]
+    public async Task Send_WithoutAStatusInterval_SendsNoNote()
+    {
+        ManualTime time = new();
+        (PromptSession session, Channel<PromptEngineEvent> work, ConcurrentQueue<PromptInput> sent, ConcurrentQueue<PromptInput> steered) = Working(time, null);
+        await session.Send("hi");
+        await Until(() => !sent.IsEmpty);
+
+        time.Advance(TimeSpan.FromHours(1));
+
+        Assert.Empty(steered);
+        work.Writer.TryWrite(Event(PromptEngineEventKind.Finished));
+        work.Writer.Complete();
+        await Idle(session);
     }
 
     private async Task Idle(PromptSession session)

@@ -257,6 +257,12 @@ internal sealed class CopilotStandInServer(string folder)
 
         File.WriteAllText(Path.Combine(folder, "model.txt"), model);
 
+        // A note of the library leaves the turn waiting as it was.
+        if (steering && prompt.StartsWith("Note from the host application: A status update", StringComparison.Ordinal))
+        {
+            return;
+        }
+
         // Input that comes after the end of a turn starts another.
         if (steering && isRunning)
         {

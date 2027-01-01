@@ -17,8 +17,6 @@ internal sealed class OpenCodeStandIn : ProviderHarness
 
     private IReadOnlyList<string> seen = [];
 
-    private bool holdsCompaction;
-
     public OpenCodeStandIn()
     {
         File.WriteAllText(Temp.Combine("models.json"), """{"data":[{"providerID":"fake","modelID":"model","id":"model","limit":{"context":32000,"output":4000},"variants":[{"id":"low"},{"id":"high"}]},{"providerID":"fake","modelID":"big","id":"big","limit":{"context":32000,"output":4000},"variants":[{"id":"low"},{"id":"high"}]}]}""");
@@ -105,12 +103,6 @@ internal sealed class OpenCodeStandIn : ProviderHarness
         Assert.Equal("-opencode.tool.skill", Assert.Single(config.RootElement.GetProperty("plugins").EnumerateArray()).GetString());
     }
 
-    public override Func<bool> HoldCompaction()
-    {
-        holdsCompaction = true;
-        return base.HoldCompaction();
-    }
-
     public override void RefuseInput()
         => server.RefusesSteered = true;
 
@@ -165,7 +157,7 @@ internal sealed class OpenCodeStandIn : ProviderHarness
         {
             return File.Exists(Temp.Combine("broken"))
                 ? [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.compaction.failed", new { error = new { message = "no summary" } })]
-                : holdsCompaction ? [] : [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), Compacted(session), FakeOpenCodeServer.Step.Event("session.execution.succeeded", new { })];
+                : [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), Compacted(session), FakeOpenCodeServer.Step.Event("session.execution.succeeded", new { })];
         }
 
         if (body.GetProperty("text").GetString()!.Contains("Your answer does not follow", StringComparison.Ordinal))

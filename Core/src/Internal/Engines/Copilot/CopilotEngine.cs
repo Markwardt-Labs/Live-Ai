@@ -661,7 +661,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
 
             PromptEvent? happened = Text(root, "type") switch
             {
-                "user.message" when Text(data, "source") is null or "user" => new PromptInputEvent { Text = Text(data, "content") ?? string.Empty },
+                "user.message" when Text(data, "source") is null or "user" && !IsReminder(data) => new PromptInputEvent { Text = Text(data, "content") ?? string.Empty },
                 "assistant.message" when !string.IsNullOrWhiteSpace(Text(data, "content")) => new PromptMessageEvent { Text = Text(data, "content")! },
                 "tool.execution_start" => ToolCall(data).Unified(),
                 "tool.execution_complete" => ToolResult(data),
@@ -702,6 +702,10 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
         string output = Text(result, "content") ?? Text(Member(data, "error"), "message") ?? string.Empty;
         return new PromptToolResultEvent { Id = Text(data, "toolCallId") ?? string.Empty, Output = output, IsError = failed };
     }
+
+    // A note sent into running work alone shows nothing of the user's.
+    private bool IsReminder(JsonElement data)
+        => Text(data, "delivery") == "steering" && (Text(data, "content") is not { } content || content.StartsWith("Note from the host application: ", StringComparison.Ordinal));
 
     private JsonElement Member(JsonElement element, string name)
         => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) ? value : default;
