@@ -17,8 +17,9 @@ internal interface IImageTools
     /// </summary>
     /// <param name="store">Where the images are saved, with the session storage and the temporary folder at their names in its top level.</param>
     /// <param name="generator">Makes the images, and decides what the tool offers.</param>
+    /// <param name="isEditing">Whether the session allows images to be edited, which the generator has to be able to do as well.</param>
     /// <returns>The tool.</returns>
-    PromptTool CreateGenerate(IStore store, IPromptImageGenerator generator);
+    PromptTool CreateGenerate(IStore store, IPromptImageGenerator generator, bool isEditing = false);
 }
 
 /// <inheritdoc />
@@ -34,6 +35,8 @@ internal sealed class ImageTools(IPathLocks? locks = null, IBoundedReader? reade
 
     private readonly int generateMaxCount = 4;
 
+    private readonly int referenceMaxCount = 16;
+
     private readonly string[] imageExtensions = [".png", ".jpg", ".webp", ".gif"];
 
     /// <inheritdoc />
@@ -41,7 +44,7 @@ internal sealed class ImageTools(IPathLocks? locks = null, IBoundedReader? reade
         => PromptTool.Create(LibraryToolNames.Image, $"Shows you an image file (PNG, JPEG, GIF or WebP, up to 5 MB) that you can read with the file tools, such as a screenshot or a picture in the project, with the same paths as the file tools (relative to the workspace, or starting with {PromptStorageNames.Session} or {PromptStorageNames.Temp}). The file tools only read text, so they cannot show you an image.", ToolJson.Default.ImageInput, null, (input, cancellation) => ViewImage(store, input, cancellation));
 
     /// <inheritdoc />
-    public PromptTool CreateGenerate(IStore store, IPromptImageGenerator generator)
+    public PromptTool CreateGenerate(IStore store, IPromptImageGenerator generator, bool isEditing = false)
     {
         PromptImageFeatures features = generator.Features;
         JsonObject properties = new()
@@ -54,9 +57,27 @@ internal sealed class ImageTools(IPathLocks? locks = null, IBoundedReader? reade
             ["count"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = generateMaxCount, ["description"] = "How many images to make; each is a different version." }
         };
 
+        bool canEdit = isEditing && features.HasFlag(PromptImageFeatures.Editing);
+
+        if (canEdit)
+        {
+            bool takesReferences = features.HasFlag(PromptImageFeatures.References);
+            properties["images"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["minItems"] = 1, ["maxItems"] = takesReferences ? referenceMaxCount : 1, ["description"] = $"Existing PNG, JPEG or WebP files to edit (up to 5 MB each), with the same paths as the file tools{(takesReferences ? ": the one to edit first, then any to take things from" : ": one image")}. Leave it out to make a new image." };
+
+            if (features.HasFlag(PromptImageFeatures.Mask))
+            {
+                properties["mask"] = new JsonObject { ["type"] = "string", ["description"] = "An image file of the same size as the first of images that marks what of it to change." };
+            }
+
+            if (features.HasFlag(PromptImageFeatures.Strength))
+            {
+                properties["strength"] = new JsonObject { ["type"] = "number", ["minimum"] = 0, ["maximum"] = 1, ["description"] = "How far an edit may move from the original: near 0 keeps it almost as it is, 1 all but ignores it. Default 0.75." };
+            }
+        }
+
         if (features.HasFlag(PromptImageFeatures.Capability))
         {
-            properties["capability"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("fast", "balanced", "strong", "max"), ["description"] = "How capable the image model should be, chosen for the task: fast is cheapest and quickest, for sketches and many variants; balanced is the usual choice; strong and max are the best quality and cost the most, for a final image or hard detail such as text. Default balanced." };
+            properties["capability"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("fast", "strong"), ["description"] = $"Which image model to use: fast is the everyday one, for most images, final ones included; strong is for fine detail such as dense text{(canEdit ? " and for precise edits" : string.Empty)}. Default fast." };
         }
 
         if (features.HasFlag(PromptImageFeatures.Transparency))
@@ -75,9 +96,9 @@ internal sealed class ImageTools(IPathLocks? locks = null, IBoundedReader? reade
         }
 
         JsonObject schema = new() { ["type"] = "object", ["properties"] = properties, ["required"] = new JsonArray("prompt", "path") };
-        string description = $"Makes an image from a description and saves it as a file (PNG, JPEG, GIF or WebP, as the generator makes it). It can take from seconds to minutes and may cost money, so ask for what you need and no more; use quality draft to try an idea first. It does not show you the image: use view_image where it is offered to look at the result.{(generator.PromptGuide is { Length: > 0 } guide ? " " + guide : string.Empty)}";
+        string description = $"Makes an image from a description{(canEdit ? ", or edits existing images," : string.Empty)} and saves it as a {(canEdit ? "new " : string.Empty)}file (PNG, JPEG, GIF or WebP, as the generator makes it). It can take from seconds to minutes and may cost money, so ask for what you need and no more; use quality draft to try an idea first. It does not show you the image: use view_image where it is offered to look at the result.{(generator.PromptGuide is { Length: > 0 } guide ? " " + guide : string.Empty)}";
 
-        return new PromptTool { Name = LibraryToolNames.GenerateImage, Description = description, InputSchema = PromptJson.Element(schema), Handler = async (call, cancellation) => await GenerateImage(store, generator, call.Arguments, cancellation) };
+        return new PromptTool { Name = LibraryToolNames.GenerateImage, Description = description, InputSchema = PromptJson.Element(schema), Handler = async (call, cancellation) => await GenerateImage(store, generator, canEdit, call.Arguments, cancellation) };
     }
 
     private async Task<PromptToolResult> ViewImage(IStore store, ImageInput input, CancellationToken cancellation = default)
@@ -109,7 +130,7 @@ internal sealed class ImageTools(IPathLocks? locks = null, IBoundedReader? reade
         return new PromptToolResult { Text = $"The image {path}:", Files = [new PromptAttachment { Name = Path.GetFileName(path), MediaType = shown, Content = content }] };
     }
 
-    private async Task<string> GenerateImage(IStore store, IPromptImageGenerator generator, JsonElement arguments, CancellationToken cancellation)
+    private async Task<string> GenerateImage(IStore store, IPromptImageGenerator generator, bool canEdit, JsonElement arguments, CancellationToken cancellation)
     {
         string prompt = Text(arguments, "prompt")?.Trim() ?? string.Empty;
         string path = (Text(arguments, "path") ?? string.Empty).Cleaned();
@@ -121,8 +142,12 @@ internal sealed class ImageTools(IPathLocks? locks = null, IBoundedReader? reade
 
         PromptImageFeatures features = generator.Features;
         int count = Number(arguments, "count") is { } asked ? (int)Math.Clamp(asked, 1, generateMaxCount) : 1;
+        (IReadOnlyList<ReadOnlyMemory<byte>> inputs, ReadOnlyMemory<byte>? mask) = await ReadInputs(store, features, canEdit, arguments, cancellation);
         PromptImageRequest request = new()
         {
+            Images = inputs,
+            Mask = mask,
+            Strength = inputs.Count > 0 && features.HasFlag(PromptImageFeatures.Strength) && arguments.TryGetProperty("strength", out JsonElement strength) && strength.ValueKind == JsonValueKind.Number ? Math.Clamp(strength.GetDouble(), 0, 1) : null,
             Prompt = prompt,
             Width = Number(arguments, "width") is { } width ? (int)Math.Clamp(width, 64, 4096) : null,
             Height = Number(arguments, "height") is { } height ? (int)Math.Clamp(height, 64, 4096) : null,
@@ -131,7 +156,7 @@ internal sealed class ImageTools(IPathLocks? locks = null, IBoundedReader? reade
             Transparent = features.HasFlag(PromptImageFeatures.Transparency) && arguments.TryGetProperty("transparent", out JsonElement transparent) && transparent.ValueKind == JsonValueKind.True,
             NegativePrompt = features.HasFlag(PromptImageFeatures.NegativePrompt) ? Text(arguments, "negative_prompt") : null,
             Seed = features.HasFlag(PromptImageFeatures.Seed) ? Number(arguments, "seed") : null,
-            Capability = features.HasFlag(PromptImageFeatures.Capability) ? Text(arguments, "capability")?.ToLowerInvariant() switch { "fast" => PromptCapability.Fast, "strong" => PromptCapability.Strong, "max" => PromptCapability.Max, "balanced" => PromptCapability.Balanced, _ => null } : null
+            Capability = features.HasFlag(PromptImageFeatures.Capability) ? Text(arguments, "capability")?.ToLowerInvariant() switch { "fast" => PromptImageCapability.Fast, "strong" => PromptImageCapability.Strong, _ => null } : null
         };
 
         string stem = Path.GetExtension(path) is { Length: > 0 } known && known.ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" ? path[..^Path.GetExtension(path).Length] : path;
@@ -186,6 +211,56 @@ internal sealed class ImageTools(IPathLocks? locks = null, IBoundedReader? reade
         }
 
         return text.ToString().TrimEnd();
+    }
+
+    private async Task<(IReadOnlyList<ReadOnlyMemory<byte>> Images, ReadOnlyMemory<byte>? Mask)> ReadInputs(IStore store, PromptImageFeatures features, bool canEdit, JsonElement arguments, CancellationToken cancellation)
+    {
+        JsonElement given = default;
+        bool hasImages = arguments.ValueKind == JsonValueKind.Object && arguments.TryGetProperty("images", out given) && given.ValueKind != JsonValueKind.Null;
+        string[] paths = !hasImages ? [] : given.ValueKind == JsonValueKind.Array ? [.. given.EnumerateArray().Select(item => item.ValueKind == JsonValueKind.String ? item.GetString()!.Cleaned() : string.Empty)] : [string.Empty];
+        string mask = (Text(arguments, "mask") ?? string.Empty).Cleaned();
+
+        if (paths.Any(path => path.Length == 0))
+        {
+            throw new InvalidOperationException("Give images as a list of paths.");
+        }
+
+        if (paths.Length > 0 && !canEdit)
+        {
+            throw new InvalidOperationException("Images cannot be edited here.");
+        }
+
+        if (paths.Length == 0 && (mask.Length > 0 || Number(arguments, "strength") is not null || (arguments.ValueKind == JsonValueKind.Object && arguments.TryGetProperty("strength", out JsonElement strength) && strength.ValueKind == JsonValueKind.Number)))
+        {
+            throw new InvalidOperationException("A mask or a strength goes with images to edit; give images, or leave them out.");
+        }
+
+        int limit = features.HasFlag(PromptImageFeatures.References) ? referenceMaxCount : 1;
+
+        if (paths.Length > limit)
+        {
+            throw new InvalidOperationException(limit == 1 ? "Only one image can be edited at a time." : $"Give at most {limit} images.");
+        }
+
+        if (mask.Length > 0 && !features.HasFlag(PromptImageFeatures.Mask))
+        {
+            throw new InvalidOperationException("A mask cannot be used here.");
+        }
+
+        List<ReadOnlyMemory<byte>> images = [];
+
+        foreach (string path in paths)
+        {
+            images.Add(await ReadInput(store, path, cancellation));
+        }
+
+        return (images, mask.Length > 0 ? await ReadInput(store, mask, cancellation) : null);
+    }
+
+    private async Task<ReadOnlyMemory<byte>> ReadInput(IStore store, string path, CancellationToken cancellation)
+    {
+        ReadOnlyMemory<byte> content = await reader.ReadBytes(store, path, imageLimit, "image", cancellation);
+        return content.ToImageMediaType() is "image/png" or "image/jpeg" or "image/webp" ? content : throw new InvalidOperationException($"'{path}' is not a PNG, JPEG or WebP image, whatever its name says.");
     }
 
     private IEnumerable<string> Candidates(string stem, int count)

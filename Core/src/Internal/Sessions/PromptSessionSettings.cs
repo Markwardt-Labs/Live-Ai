@@ -20,6 +20,7 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         isWorkspaceWriteAllowed = record.IsWorkspaceWriteAllowed;
         isWebAllowed = record.IsWebAllowed;
         isImageGenerationAllowed = record.IsImageGenerationAllowed;
+        isImageEditingAllowed = record.IsImageEditingAllowed;
         isTaskFollowUpAllowed = record.IsTaskFollowUpAllowed;
         statusInterval = record.StatusInterval;
         isReceiptConfirmed = record.IsReceiptConfirmed;
@@ -51,6 +52,8 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
     private bool isImageGenerationAllowed;
 
+    private bool isImageEditingAllowed;
+
     private bool isTaskFollowUpAllowed;
 
     private TimeSpan? statusInterval;
@@ -70,6 +73,8 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     private PromptAsker? asker;
 
     private IPromptSearch? search;
+
+    private PromptImageSetup? imageGeneration;
 
     private string? instructions;
 
@@ -225,6 +230,20 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     }
 
     /// <inheritdoc />
+    public bool IsImageEditingAllowed
+    {
+        get
+        {
+            lock (gate)
+            {
+                return isImageEditingAllowed;
+            }
+        }
+
+        set => Set(() => isImageEditingAllowed = value);
+    }
+
+    /// <inheritdoc />
     public bool IsTaskFollowUpAllowed
     {
         get
@@ -315,6 +334,20 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         }
 
         set => Set(() => search = value);
+    }
+
+    /// <inheritdoc />
+    public PromptImageSetup? ImageGeneration
+    {
+        get
+        {
+            lock (gate)
+            {
+                return imageGeneration;
+            }
+        }
+
+        set => Set(() => imageGeneration = value);
     }
 
     /// <inheritdoc />
@@ -467,11 +500,13 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
                 IsWorkspaceWriteAllowed = isWorkspaceWriteAllowed,
                 IsWebAllowed = isWebAllowed,
                 IsImageGenerationAllowed = isImageGenerationAllowed,
+                IsImageEditingAllowed = isImageEditingAllowed,
                 IsTaskFollowUpAllowed = isTaskFollowUpAllowed,
                 StatusInterval = statusInterval,
                 IsReceiptConfirmed = isReceiptConfirmed,
                 Asker = asker,
                 Search = search,
+                ImageGeneration = imageGeneration,
                 Instructions = instructions,
                 ApplicationInstructions = applicationInstructions,
                 IsDetailReported = isDetailReported,
@@ -526,6 +561,7 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
             isWorkspaceWriteAllowed = options.IsWorkspaceWriteAllowed ?? isWorkspaceWriteAllowed;
             isWebAllowed = options.IsWebAllowed ?? isWebAllowed;
             isImageGenerationAllowed = options.IsImageGenerationAllowed ?? isImageGenerationAllowed;
+            isImageEditingAllowed = options.IsImageEditingAllowed ?? isImageEditingAllowed;
             isTaskFollowUpAllowed = options.IsTaskFollowUpAllowed ?? isTaskFollowUpAllowed;
             statusInterval = options.StatusInterval is { } status ? status.Limit : statusInterval;
             isReceiptConfirmed = options.IsReceiptConfirmed ?? isReceiptConfirmed;
@@ -536,6 +572,7 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
             idleRelease = options.IdleRelease is { } idle ? idle.Limit : idleRelease;
             asker = options.Asker ?? asker;
             search = options.Search ?? search;
+            imageGeneration = options.ImageGeneration ?? imageGeneration;
 
             if (options.Tools is not null)
             {

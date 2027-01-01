@@ -424,7 +424,7 @@ Each end of a task is a `PromptTaskEvent` (identifier, what it ran, how it ended
 ```csharp
 prompter.Reconfigure(prompter.Environment with { ImageGeneration = new OpenAiImageSetup { ApiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY") } });
 // or a Stable Diffusion server on this machine (AUTOMATIC1111 or Forge, started with its API on):
-// prompter.Reconfigure(prompter.Environment with { ImageGeneration = new LocalImageSetup { Server = new Uri("http://localhost:7860"), Models = new PromptCapabilityModels { Fast = "turbo.safetensors", Balanced = "base.safetensors", Strong = "base.safetensors", Max = "refined.safetensors" } } });
+// prompter.Reconfigure(prompter.Environment with { ImageGeneration = new LocalImageSetup { Server = new Uri("http://localhost:7860"), Models = new PromptImageModels { Fast = "turbo.safetensors", Strong = "refined.safetensors" } } });
 
 IPromptSession session = await prompter.Create(new ClaudeSetup());
 session.Configuration.IsImageGenerationAllowed = true;
@@ -433,7 +433,13 @@ await session.Request("Make three draft icons of a lighthouse, 256x256, save the
 
 While the session allows it and the environment has an `ImageGeneration` setup, the AI has a `generate_image` tool. It gives a description and a path, and optionally a size, a quality (`draft`, `standard` or `high`) and a count of 1 to 4; the image is saved as a file where the AI says, with the extension of what was made, numbered when there are several, and a file that is there is never replaced. What else the AI can ask for depends on the service: OpenAI can make a transparent background (not with `gpt-image-2`, which the API refuses it for, so the tool does not offer it there); Stable Diffusion takes a negative prompt and a seed and reports the seed it used. The tool does not show the AI the image: the AI can look at it with `view_image`.
 
-The AI chooses how capable the image model is, for each task, with the `capability` argument of `generate_image`: with OpenAI `fast` is the mini model, `balanced` the flare model and `strong` or `max` the sunburst model, the newest of that kind the key can use (a fixed model of each kind when the service cannot be asked), and with Stable Diffusion it is the checkpoint you mapped to that capability in `Models` (`Models` is required; give one checkpoint for all capabilities with `PromptCapabilityModels.All(...)` and the AI is not offered the choice). Models differ in price and in what they can do, so the AI uses a fast one for sketches and many variants and a strong one for a final image. Only the switch is stored with the session; the service and its key come from the environment of the prompter when the session is created or loaded.
+The AI chooses how capable the image model is, for each task, with the `capability` argument of `generate_image`: `fast`, the everyday one, final images included, or `strong`, for fine detail such as dense text and for precise edits. With OpenAI they are the newest Flare and Sunburst models the key can use (`gpt-image-2.6-flare` and `gpt-image-2.6-sunburst` when the service cannot be asked), unless you name your own, one or both:
+
+```csharp
+prompter.Reconfigure(prompter.Environment with { ImageGeneration = new OpenAiImageSetup { ApiKey = apiKey, Models = new PromptImageModels { Strong = "gpt-image-2.6-sunburst" }, BaseUrl = new Uri("https://proxy.example/v1") } });
+```
+
+A named model is used as it is, and what the service says when it refuses it is what you get. With Stable Diffusion they are the checkpoints of `Models`, which needs both. With one model for both (`PromptImageModels.All(...)`) the AI is not offered the choice. Only the switches are stored with the session; the service and its key come from the environment of the prompter when the session is created or loaded, or from `session.Transient.ImageGeneration`, which takes its place for that session, its helpers and its branches, and like `Search` is given again at each load.
 
 An image costs money or a graphics card for a while. The key is given by your code (read it from where you keep secrets), lives in the environment and is not stored with sessions, and is never logged. The setup only says how to reach the service. What to draw, the size, the quality, the count, a negative prompt and a seed are for the AI to ask for through the tool, and the generator can also be used without a session. For Stable Diffusion the quality becomes a number of steps the library chooses (8, 20 and 35), so a turbo model that wants fewer is not tuned for. A checkpoint is named by the title the server lists, which `prompter.ListModels(new LocalImageSetup { Server = server })` returns (it fails as `Connection` when the server does not answer); for an `OpenAiImageSetup` it returns the image models the key can use.
 
@@ -444,6 +450,23 @@ IPromptImageGenerator generator = new IPromptImageGenerator.Factory().Create(new
 IReadOnlyList<PromptImageResult> images = await generator.Generate(new PromptImageRequest { Prompt = "A lighthouse at night", Quality = PromptImageQuality.Draft });
 await File.WriteAllBytesAsync("lighthouse.png", images[0].Content);
 ```
+
+### Editing images
+
+```csharp
+session.Configuration.IsImageGenerationAllowed = true;
+session.Configuration.IsImageEditingAllowed = true;
+await session.Request("Put a red hat on the fox in this picture.", new PromptRequestOptions { Attachments = [await PromptAttachment.FromFile("fox.png")] });
+```
+
+Editing is off by default, since it sends files to the image service. While it is on, `generate_image` also takes `images`, existing PNG, JPEG or WebP files (up to 5 MB each) that the AI's file tools can read, and where the service can, a `mask` and a `strength`. The result is always a new file, and the original stays.
+
+- **OpenAI** follows an instruction, takes up to 16 images (the one to edit first, then others to take things from) and treats a mask, a PNG whose transparent areas mark what to change, as guidance.
+- **Stable Diffusion** takes one image and repaints it from a description of the result, not an instruction. In a mask white areas are repainted, and `strength` (0.75 when left out) says how far it may move from the original.
+
+Images you attach to a prompt or send into running work are also saved in the session storage, under `.liveai-session/attachments/`, and the AI is told where, so it can edit what you gave it. The session storage is lost with the session, so after a load an image has to be attached again to be edited.
+
+A generator of your own is offered images only when its `Features` say `Editing`. One that wraps the library's has to pass on `Images`, `Mask`, `Strength`, `Features` and `PromptGuide`.
 
 ## Sending images and files with a prompt
 
@@ -527,7 +550,17 @@ await foreach (PromptEvent happened in events)
 }
 ```
 
-`session.Usage` adds up the tokens; no cost in money is reported.
+`session.Usage` adds up the tokens; no cost in money is reported. It includes what helpers used, which `PromptUsageEvent`s and `PromptResult.Usage` do not. To count that against the helper's provider and account, read `PromptHelperEvent`, which also carries the usage windows and failures of helpers:
+
+```csharp
+session.Watch(happened =>
+{
+    if (happened is PromptHelperEvent { Happened: PromptUsageEvent used } helper)
+    {
+        Console.WriteLine($"{helper.Helper} ({helper.Provider}): {used.Usage.OutputTokens} tokens written");   // Helper is the name you configured, or null for the session's own model
+    }
+});
+```
 
 An application that shows only the messages turns the rest off, which also saves work where the tool can leave it out:
 

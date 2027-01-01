@@ -15,11 +15,37 @@ internal sealed class RecordingToolHost : IPromptToolHost
 
     public IReadOnlyList<IReadOnlyList<PromptTool>> Started => [.. started];
 
+    /// <summary>
+    /// Gets the tools offered last, which a server that was kept was given in place of those it started with.
+    /// </summary>
+    public IReadOnlyList<PromptTool> Offered { get; private set; } = [];
+
     public IPromptToolServer Start(IReadOnlyList<PromptTool> tools, IPromptToolCalls? calls = null)
     {
         started.Enqueue(tools);
-        IPromptToolServer server = host.Start(tools, calls);
+        Offered = tools;
+        IPromptToolServer server = new Server(host.Start(tools, calls), replaced => Offered = replaced);
         servers.Enqueue(server);
         return server;
+    }
+
+    private sealed class Server(IPromptToolServer server, Action<IReadOnlyList<PromptTool>> replaced) : IPromptToolServer
+    {
+        public ToolEndpoint Endpoint => server.Endpoint;
+
+        public void Interrupt()
+            => server.Interrupt();
+
+        public Task Finish()
+            => server.Finish();
+
+        public void Replace(IReadOnlyList<PromptTool> tools)
+        {
+            replaced(tools);
+            server.Replace(tools);
+        }
+
+        public ValueTask DisposeAsync()
+            => server.DisposeAsync();
     }
 }

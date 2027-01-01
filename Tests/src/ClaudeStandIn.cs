@@ -54,7 +54,7 @@ internal sealed class ClaudeStandIn : ProviderHarness
               next
               record assistant "a$n" "[{\"type\":\"text\",\"text\":\"re:$text\"}]"
               echo "{\"type\":\"assistant\",\"session_id\":\"$sid\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"re:$text\"}]}}"
-              echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$sid\"}"
+              echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$sid\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}"
             }
             # The names of the servers of the tests say how they do.
             servers() {
@@ -136,6 +136,7 @@ internal sealed class ClaudeStandIn : ProviderHarness
                     echo "{\"type\":\"result\",\"is_error\":true,\"subtype\":\"error_during_execution\",\"session_id\":\"$sid\"}"; break;;
                   esac
                 done;;
+              mk-window-*) echo "{\"type\":\"rate_limit_event\",\"session_id\":\"$sid\",\"rate_limit_info\":{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"utilization\":0.5,\"resetsAt\":1900000000}}"; answer;;
               mk-flaky-*) retry 429 rate_limit; answer;;
               mk-fail-*) echo "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"$sid\",\"result\":\"the model failed\"}";;
               mk-json-*) structured "\"$text\"";;

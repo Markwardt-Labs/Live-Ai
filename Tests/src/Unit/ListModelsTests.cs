@@ -120,6 +120,6 @@ public sealed class ListModelsTests
 
         string title = Assert.Single(await new Prompter().ListModels(new LocalImageSetup { Server = new Uri(server.Root) }));
 
-        new LocalImageSetup { Models = PromptCapabilityModels.All(title) }.Validate();
+        new LocalImageSetup { Models = PromptImageModels.All(title) }.Validate();
     }
 }

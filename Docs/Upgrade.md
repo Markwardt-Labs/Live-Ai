@@ -1,17 +1,30 @@
 # Upgrading
 
-What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is kept beside its replacement, so the compiler finds what is under "What no longer compiles". It finds nothing of the rest, so read that.
+What an application has to change for a new major version. Nothing old is kept beside its replacement.
 
-## Before the first run
+## From 3.0 to 4.0
+
+- **Capability of an image request:** `PromptImageRequest.Capability` is a `PromptImageCapability?`, `Fast` or `Strong`, not a `PromptCapability?`. Use `Fast` where you had `Fast` or `Balanced`, and `Strong` where you had `Strong` or `Max`. Without one a generator now uses the fast model.
+- **Stable Diffusion models:** `LocalImageSetup.Models` is a `PromptImageModels`, with `Fast` and `Strong` in place of four names. In JSON, `models` has `fast` and `strong`; drop `balanced` and `max`.
+- **OpenAI models:** `Fast` is the newest Flare model, not the discontinued mini one. `OpenAiImageSetup` can name `Models` and a `BaseUrl`.
+- **Own implementations of the interfaces:** `IPromptSessionConfiguration.IsImageEditingAllowed` and `IPromptSessionTransientConfiguration.ImageGeneration` are new.
+- **Own image generators:** they keep working without editing. To be offered images, report `PromptImageFeatures.Editing` and read `PromptImageRequest.Images`.
+- **Events:** helpers are now reported with `PromptHelperEvent`. A `switch` over the events gets a case it did not have.
+
+## From 2.2 or 2.3 to 3.0
+
+The compiler finds what is under "What no longer compiles". It finds nothing of the rest, so read that.
+
+### Before the first run
 
 - **No way back:** sessions stored by any 2.x load, and are rewritten when they do. Older versions of the library cannot read them afterwards. The file as it was stays beside it in the `Sessions` folder, ending in `.v<n>.bak`.
 - **Keys in environment variables** of the application (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK` and the like) no longer reach the tools, which then run on their own sign-in. Give them as `ApiKey` and `BaseUrl` of the setup, or as `ClaudeApiKey`, `ClaudeBaseUrl`, `CodexApiKey` and `CodexBaseUrl` of the environment. Commands of the AI still have them.
 - **Older tools are refused** (`ToolMissing`, code `unsupported_version`): Claude Code needs 2.1.355, Codex 0.147.0 and OpenCode 2.2.5.
 - **Local sessions** stored without a model of their own, which the environment named, fail to load (`missing_setup`), and ones without a server of their own now run on `LocalSetup.DefaultServer`. Open both with `prompter.LoadOrCreate(id, new LocalSetup { Server = ..., Model = ... })`.
 
-## What no longer compiles
+### What no longer compiles
 
-### Prompter and environment
+#### Prompter and environment
 
 `PromptEnvironment` holds facts of the machine only. What new sessions start with is given to each `Create`, so keep one `PromptSessionOptions` for it where the environment was set once.
 
@@ -28,7 +41,7 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 | `LocalImageSetup.ListModels(server)` | `prompter.ListModels(new LocalImageSetup { Server = server })` |
 | `LocalImageSetup.Models` | can be `null` |
 
-### Session
+#### Session
 
 | Before | Now |
 | --- | --- |
@@ -44,7 +57,7 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 | `GetHistory(cancellation)` | `GetHistory(cancellation: cancellation)` |
 | `PromptStorageNames.Cache` (`.liveai-cache`) | `PromptStorageNames.Session`, or `Temp` for what may go after `Storage.Retention` |
 
-### Tools and questions
+#### Tools and questions
 
 | Before | Now |
 | --- | --- |
@@ -52,7 +65,7 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 | `PromptTool.Handler` as `(JsonElement, CancellationToken) => Task<string>` | `(PromptToolCall, CancellationToken) => Task<PromptToolResult>`: the arguments are `call.Arguments`, and a string converts to a result. `PromptTool.Create<TInput, TOutput>` is unchanged |
 | `IToolProcessStarter.Start(workspaceFolder, workingFolder, command)` | `Start(PromptToolCommand command)` with the three as `WorkspaceFolder`, `WorkingFolder` and `Command`. Set `LIVEAI_TEMP` for the command to where it finds `TempFolder`, and the `Variables` (`null` removes one) |
 
-### Events and results
+#### Events and results
 
 | Before | Now |
 | --- | --- |
@@ -66,7 +79,7 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 | `(long position, int index) = point` | a third value, `Part` |
 | `StoreExtensions.ReadAttachment(store, path)` | `store.ReadAttachment(path)` |
 
-## Exceptions
+### Exceptions
 
 `PromptException` replaces every exception type of the library, and the .NET ones below, of which **the compiler finds no `catch`**. Write `catch (PromptException e) when (e.Failure.Kind == PromptFailureKind.NotFound)`. Wrong arguments of the call itself are still an `ArgumentException`, a cancelled token of the caller an `OperationCanceledException`, and the files of `session.Workspace` throw what .NET's file functions do.
 
@@ -85,9 +98,9 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 | `InvalidOperationException` of `LocalImageSetup.ListModels` | `Connection`, or what the service answered |
 | `IOException`, `UnauthorizedAccessException` of the data folder | `Unknown`, with the error as `InnerException` |
 
-## What changes without an error
+### What changes without an error
 
-### Requests and closing
+#### Requests and closing
 
 - An interrupted `Request` throws (`Interrupted`), where it returned the text written until then, which is `Output` of the exception now.
 - `DisposeAsync`, and so `await using`, stops a running prompt, as well as requests in forks and helpers, where it let the prompt end. Call `await session.Finish()` first to let it.
@@ -99,7 +112,7 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 - Work fails at once when the tool retries for a used up limit or a failed sign-in, and after 10 minutes of other retries.
 - Prompts of local sessions on one server run one at a time. `PromptEnvironment.LocalPrompts` allows more.
 
-### Environment and setups
+#### Environment and setups
 
 - A key that came from the environment is not stored with a new session but read from it at each load, which fails without one (`missing_environment`). Sessions of 2.x keep the key they were stored with.
 - An open session keeps the environment it was created or loaded with, where a changed `ImageGeneration` or `ToolProcesses` reached it.
@@ -108,7 +121,7 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 - Programs are looked up on `PATH` only, never in the current folder.
 - A blank `ApiKey` in a setup is refused (`Configuration`). Leave it `null` for the sign-in or the key of the environment.
 
-### Files and commands
+#### Files and commands
 
 - `.liveai-cache` is an ordinary folder of the workspace now, so look for the name in paths, prompts and instructions. What the AI downloads goes to `.liveai-temp/downloads`.
 - `.liveai-temp` is no longer in the workspace folder. Commands find it as `$LIVEAI_TEMP`, file tools and `session.Workspace` by its old name. Where commands run elsewhere and cannot see a folder of this machine, give `PromptSessionOptions.TempFolder` an empty one they can.
@@ -117,19 +130,19 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 - A stream opened with `StoreOpenMode.Replace` changes the file when it is disposed, not while it is written.
 - Deleting or moving a link does so with the link, not with what it leads to.
 
-### Tools, events and history
+#### Tools, events and history
 
 - Arguments that do not fit the schema of a tool never reach its handler; the AI is told. `Tools.Add` refuses a schema that cannot be checked (`ArgumentException`).
 - `[Description]` on types, properties and parameters reaches the AI.
 - A web search is the call `search_web` of the server `liveai` with every tool, where Claude Code's was `WebSearch` and Codex's `web_search`, without a server.
 - The history leaves out notes of the application and what a tool writes in the name of the user, such as the summary of a compaction.
 
-## Tests with the fakes
+### Tests with the fakes
 
 - `new FakePrompter { Environment = ... }` is `new FakePrompter(environment)`, and `FakePrompt.Capability` (2.2) is `FakePrompt.Model.Capability`.
 - `FakePrompter` refuses what `Prompter` does: a `WorkspacePath` that does not exist, a `LocalSetup` without a model, and `Load` of a session that is still open.
 
-## Own implementations of the interfaces
+### Own implementations of the interfaces
 
 | Interface | New members, besides the changed ones above |
 | --- | --- |

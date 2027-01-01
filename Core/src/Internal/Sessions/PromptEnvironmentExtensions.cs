@@ -36,12 +36,13 @@ internal static class PromptEnvironmentExtensions
         /// Refuses an image generation setup that cannot be used by a session that may use it.
         /// </summary>
         /// <param name="allowed">Whether the session allows image generation.</param>
+        /// <param name="own">The setup of the session itself, used in place of the environment's, or <see langword="null" />.</param>
         /// <exception cref="PromptException">The setup is not valid.</exception>
-        public void CheckImages(bool allowed)
+        public void CheckImages(bool allowed, PromptImageSetup? own = null)
         {
             if (allowed)
             {
-                environment.ImageGeneration?.Validate();
+                (own ?? environment.ImageGeneration)?.Validate();
             }
         }
     }

@@ -36,6 +36,11 @@ public interface IPromptSessionTransientConfiguration
     IPromptSearch? Search { get; set; }
 
     /// <summary>
+    /// Gets or sets the service that makes the images of this session, used in place of the environment's (<see cref="PromptEnvironment.ImageGeneration" />), or <see langword="null" />, which is the default, for the environment's. <see cref="IPromptSessionConfiguration.IsImageGenerationAllowed" /> still decides whether the AI gets the tool, and a setup that is not valid is refused like the environment's. Helpers and branches use the same one, and a change applies from the next prompt.
+    /// </summary>
+    PromptImageSetup? ImageGeneration { get; set; }
+
+    /// <summary>
     /// Gets or sets instructions of the application's own for the AI, <see langword="null" /> by default, such as how its tools are to be used or how answers are shown; blank instructions mean none. They come before those of the user (<see cref="IPromptSessionConfiguration.Instructions" />), from which they are kept apart, so that a user who sees and edits theirs does not see these. They are followed like those: from the next prompt on, and by helpers and branches too.
     /// </summary>
     string? ApplicationInstructions { get; set; }

@@ -52,7 +52,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         tasks = new PromptTasks(Time, files.BeginCommand, starter, record.Tasks.Select(task => int.TryParse(task.Id.AsSpan(task.Id.IndexOf('-') + 1), NumberStyles.None, CultureInfo.InvariantCulture, out int number) ? number : 0).DefaultIfEmpty().Max(), calls.BeginTask, this.environment.CommandVariables);
         PromptToolHandlers handlers = new() { Respond = answers.Tool, Ask = Ask, Delegate = Delegate, FileLimit = () => settings.Storage.FileLimit, Place = () => Place };
         tools = new PromptToolSet(toolHost, libraryTools, tasks, handlers, calls, count => log.ToolServerStarted(Id, count), generators ?? (setup => setup.CreateGenerator()), () => this.environment.ImageGeneration, starter);
-        inputs = new PromptInputQueue(answers, OnStateEntered, taken => log.Steered(Id, taken), TaskResults, Work);
+        inputs = new PromptInputQueue(answers, OnStateEntered, taken => log.Steered(Id, taken), TaskResults, Work, SaveImages);
         idle = new IdleClock(Time, () => settings.IdleRelease, Tidy);
         settings.Changed += OnSettingsChanged;
         tasks.Started += OnTaskStarted;
@@ -104,6 +104,10 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
     private readonly IPromptToolCalls calls;
 
     private readonly IPromptToolSet tools;
+
+    private readonly IPromptImageAttachments imageAttachments = new PromptImageAttachments();
+
+    private readonly IProviderDefinition.IFactory definitions = new IProviderDefinition.Factory();
 
     private readonly IPromptAnswers answers = new PromptAnswers();
 
@@ -1828,11 +1832,32 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
     private async Task<string> Help(string task, bool shareContext, PromptHelper? choice, CancellationToken cancellation = default)
     {
         bool isReadOnly = isReading;
+        (string Id, Action<PromptEvent>? Aside)? work;
+
+        // Read before anything is waited for, as a helper in the background can start or end after the work that asked for it.
+        lock (gate)
+        {
+            work = turnWork;
+        }
+
+        string run = Guid.NewGuid().ToString("N");
+        PromptProvider provider = Engine.Provider;
+        bool isFailureTold = false;
+
+        void Tell(PromptEvent happened)
+        {
+            isFailureTold |= happened is PromptFailureEvent;
+            Publish(new PromptHelperEvent { Id = run, Helper = choice?.Name, Provider = provider, Happened = happened with { Work = work?.Id }, Work = work?.Id }, work?.Aside);
+        }
+
         await delegating.WaitAsync(cancellation);
 
         try
         {
             (PromptSessionRecord source, PromptRoute now) = links.Read(record => (record, route.Current));
+            provider = now.Engine.Provider;
+            // Of the setup, and read first, since the route of one that cannot be used may lead nowhere.
+            provider = choice is null ? provider : definitions.Create(choice.Setup, environment).Provider;
             PromptHelperRoute? chosen = choice is null ? null : now.Service.Route(choice.Setup);
 
             // A helper of another provider or account cannot continue the conversation itself, so it is handed over to it.
@@ -1866,8 +1891,18 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
                 }
             }
 
+            IDisposable? watching = null;
+
             try
             {
+                watching = helper.Watch(happened =>
+                {
+                    if (happened is PromptUsageEvent or PromptWindowsEvent or PromptFailureEvent)
+                    {
+                        Tell(happened);
+                    }
+                });
+
                 // A helper does not delegate, so it has no use for the choices and their keys.
                 helper.settings.Helpers = [];
                 helper.settings.Apply(unassisted);
@@ -1899,13 +1934,23 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
             }
             finally
             {
+                // Everything it reported is told before its answer is given to the AI.
+                await helper.output.Delivered();
+
                 lock (gate)
                 {
                     usage = usage.Plus(helper.Usage);
                 }
 
                 await Discard(helper, owner);
+                watching?.Dispose();
             }
+        }
+        catch (Exception exception) when (!isFailureTold && !cancellation.IsCancellationRequested && exception is not (OperationCanceledException or PromptException { Failure.Kind: PromptFailureKind.Interrupted or PromptFailureKind.Disposed }))
+        {
+            // One that could not be started has no session to report it.
+            Tell(new PromptFailureEvent { Failure = (exception as PromptException)?.Failure ?? new PromptFailure { Kind = PromptFailureKind.Unknown, Message = exception.Message }, Exception = exception });
+            throw;
         }
         finally
         {
@@ -1983,6 +2028,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
             }
 
             ToolEndpoint endpoint = await Serve(snapshot, effective, running);
+            given.AddRange(await SaveImages(run.Attachments, running));
             await WriteHistory(running);
             string? handed = await HandOver(effective, run, running);
             return new TurnStart(effective, run.Schema is { } formatted ? engine.FormatSchema(formatted) : null, endpoint, given, handed);
@@ -1992,6 +2038,10 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
             return null;
         }
     }
+
+    // Only while the AI is offered editing is an image it is given of use as a file.
+    private async Task<IReadOnlyList<string>> SaveImages(IReadOnlyList<PromptAttachment> attachments, CancellationToken cancellation = default)
+        => attachments.Count > 0 && tools.IsEditingImages ? await imageAttachments.Save(files.Session, storageName, attachments, cancellation) : [];
 
     private ITimer? Remind(TimeSpan? interval)
         => interval is { } every ? Time.CreateTimer(_ => _ = inputs.Remind(statusNote), null, every, every) : null;

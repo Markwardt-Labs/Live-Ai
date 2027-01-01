@@ -461,7 +461,7 @@ public sealed class Prompter : IPrompter
         PromptEnvironment environment = Environment;
         IProviderDefinition definition = definitions.Create(setup, environment);
         definition.Check();
-        environment.CheckImages(options?.IsImageGenerationAllowed == true);
+        environment.CheckImages(options?.IsImageGenerationAllowed == true, options?.ImageGeneration);
         definition.CheckAccountFolder();
         SweepTemporary();
         PromptHelperRoute route = Route(definition, setup, definition.Taken, environment);
@@ -486,7 +486,7 @@ public sealed class Prompter : IPrompter
         PromptEnvironment environment = Environment;
         IProviderDefinition definition = definitions.Create(setup, environment);
         definition.Check();
-        environment.CheckImages(options?.IsImageGenerationAllowed ?? link.IsImageGenerationAllowed);
+        environment.CheckImages(options?.IsImageGenerationAllowed ?? link.IsImageGenerationAllowed, options?.ImageGeneration);
         SweepTemporary();
         PromptHelperRoute route = Route(definition, setup, link.FromEnvironment, environment);
         return route.Problem is { } problem ? throw new PromptException(problem) : await route.Service.Load(id, new PromptToolServiceOptions { ApiKey = route.ApiKey, Environment = environment, Given = options }, cancellation);
@@ -528,7 +528,7 @@ public sealed class Prompter : IPrompter
         PromptEnvironment environment = Environment;
         IProviderDefinition definition = definitions.Create(setup, environment);
         definition.Check();
-        environment.CheckImages(options?.IsImageGenerationAllowed ?? link.IsImageGenerationAllowed);
+        environment.CheckImages(options?.IsImageGenerationAllowed ?? link.IsImageGenerationAllowed, options?.ImageGeneration);
         definition.CheckAccountFolder();
         opener.Check(options, link);
         string? workspace = setup.WorkspaceOtherThan(link.WorkingFolder);

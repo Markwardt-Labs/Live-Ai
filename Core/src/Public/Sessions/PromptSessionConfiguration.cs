@@ -45,6 +45,11 @@ public interface IPromptSessionConfiguration
     bool IsImageGenerationAllowed { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether the AI can edit images, which sends files to the image service. It is <see langword="false" /> by default. It does nothing without <see cref="IsImageGenerationAllowed" />, an image generation setup and a generator that can edit (<see cref="PromptImageFeatures.Editing" />). While it does, <c>generate_image</c> takes existing images to edit, each edit saved as a new file, and an image attached to a prompt or sent into running work is also saved in the session storage, under <c>.liveai-session/attachments/</c>, so that the AI can edit it. Only this switch is stored. A change applies from the next prompt, and holds for helpers and branches too.
+    /// </summary>
+    bool IsImageEditingAllowed { get; set; }
+
+    /// <summary>
     /// Gets or sets custom instructions for the AI, added to the library's own guidance for every prompt of the session, or <see langword="null" /> for none; blank instructions mean none. They can be changed at any time and the next prompt follows the current ones: Claude Code renders its system prompt again when it resumes, and for Codex, which keeps the instructions a conversation started with, the library adds the new ones to the conversation as a developer message with the next prompt.
     /// </summary>
     string? Instructions { get; set; }

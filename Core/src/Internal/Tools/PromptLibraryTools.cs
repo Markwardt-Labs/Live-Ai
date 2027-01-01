@@ -150,8 +150,9 @@ internal interface IPromptLibraryTools
     /// </summary>
     /// <param name="store">Where the images are saved, with the session storage and the temporary folder at their names in its top level.</param>
     /// <param name="generator">Makes the images, and decides what the tool offers.</param>
+    /// <param name="isEditing">Whether the session allows images to be edited, which the generator has to be able to do as well.</param>
     /// <returns>The tool.</returns>
-    PromptTool CreateGenerateImage(IStore store, IPromptImageGenerator generator);
+    PromptTool CreateGenerateImage(IStore store, IPromptImageGenerator generator, bool isEditing = false);
 
     /// <summary>
     /// Builds the tool that finds out which tools the AI has.
@@ -280,8 +281,8 @@ internal sealed class PromptLibraryTools(IFileTools files, IWebTools web, IImage
         => everyday.CreateTime();
 
     /// <inheritdoc />
-    public PromptTool CreateGenerateImage(IStore store, IPromptImageGenerator generator)
-        => images.CreateGenerate(store, generator);
+    public PromptTool CreateGenerateImage(IStore store, IPromptImageGenerator generator, bool isEditing = false)
+        => images.CreateGenerate(store, generator, isEditing);
 
     /// <inheritdoc />
     public PromptTool CreateToolSearch(Func<IReadOnlyList<PromptTool>> tools)

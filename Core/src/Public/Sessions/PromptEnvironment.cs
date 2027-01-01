@@ -91,7 +91,7 @@ public sealed record PromptEnvironment
     public IReadOnlyDictionary<string, string?> CommandVariables { get; init; } = FrozenDictionary<string, string?>.Empty;
 
     /// <summary>
-    /// Gets the service that makes the images the AI asks for and how it is reached (an <see cref="OpenAiImageSetup" /> or a <see cref="LocalImageSetup" />, with its API key if it has one), or <see langword="null" /> for none, which is the default. Only the sessions that allow it (<see cref="IPromptSessionConfiguration.IsImageGenerationAllowed" />) are offered the <c>generate_image</c> tool. The key lives in the environment and is not stored with the sessions. A setup that is not valid (an empty API key, say) only fails the sessions that allow image generation.
+    /// Gets the service that makes the images the AI asks for and how it is reached (an <see cref="OpenAiImageSetup" />, a <see cref="LocalImageSetup" /> or a <see cref="CustomImageSetup" /> with a generator of the application's own, with its API key if it has one), or <see langword="null" /> for none, which is the default, used by every session that has none of its own (<see cref="IPromptSessionTransientConfiguration.ImageGeneration" />). Only the sessions that allow it (<see cref="IPromptSessionConfiguration.IsImageGenerationAllowed" />) are offered the <c>generate_image</c> tool. The key lives in the environment and is not stored with the sessions. A setup that is not valid (an empty API key, say) only fails the sessions that allow image generation.
     /// </summary>
     public PromptImageSetup? ImageGeneration { get; init; }
 

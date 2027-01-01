@@ -176,5 +176,5 @@ public sealed class OpenAiImageGeneratorTests
     [InlineData("gpt-image-1-mini", (int)PromptImageFeatures.Transparency)]
     [InlineData("some-other-model", (int)PromptImageFeatures.Transparency)]
     public void Features_OfferTransparencyExceptWhereTheApiRefusesIt(string model, int expected)
-        => Assert.Equal((PromptImageFeatures)expected, Generator(model: model).Features);
+        => Assert.Equal((PromptImageFeatures)expected | PromptImageFeatures.Editing | PromptImageFeatures.Mask | PromptImageFeatures.References, Generator(model: model).Features);
 }

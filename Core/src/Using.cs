@@ -1,3 +1,4 @@
+global using System.Buffers.Binary;
 global using System.Buffers.Text;
 global using System.Collections;
 global using System.Collections.Concurrent;

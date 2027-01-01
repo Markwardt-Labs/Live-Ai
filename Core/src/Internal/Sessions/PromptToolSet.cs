@@ -11,6 +11,11 @@ internal interface IPromptToolSet : IAsyncDisposable
     IReadOnlyList<PromptTool> Offered { get; }
 
     /// <summary>
+    /// Gets a value indicating whether the tools offered now let the AI edit images.
+    /// </summary>
+    bool IsEditingImages { get; }
+
+    /// <summary>
     /// Offers the tools of a prompt. The server is kept while what the AI is shown of them stays the same, and so is each tool while what it was made from does.
     /// </summary>
     /// <param name="offer">What decides the tools.</param>
@@ -39,7 +44,7 @@ internal interface IPromptToolSet : IAsyncDisposable
 /// <param name="calls">Ties the calls to what the AI's tool reports of them.</param>
 /// <param name="started">Is told how many tools a server that was started offers.</param>
 /// <param name="generators">Makes the generator for an image setup.</param>
-/// <param name="images">Gives the image generation setup of the environment as it is now, or <see langword="null" /> for none.</param>
+/// <param name="images">Gives the image generation setup of the environment as it is now, or <see langword="null" /> for none, which the session can have one of its own in place of.</param>
 /// <param name="starter">Gives the starter that runs the commands of the session elsewhere, or <see langword="null" /> to run them here.</param>
 internal sealed class PromptToolSet(IPromptToolHost host, IPromptLibraryTools library, IPromptTasks tasks, PromptToolHandlers handlers, IPromptToolCalls calls, Action<int> started, Func<PromptImageSetup, IPromptImageGenerator> generators, Func<PromptImageSetup?> images, Func<IToolProcessStarter?>? starter = null) : IPromptToolSet
 {
@@ -53,6 +58,8 @@ internal sealed class PromptToolSet(IPromptToolHost host, IPromptLibraryTools li
 
     private PromptSessionSettingsSnapshot? current;
 
+    private bool isEditingImages;
+
     /// <inheritdoc />
     public IReadOnlyList<PromptTool> Offered
     {
@@ -61,6 +68,18 @@ internal sealed class PromptToolSet(IPromptToolHost host, IPromptLibraryTools li
             lock (gate)
             {
                 return offered;
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public bool IsEditingImages
+    {
+        get
+        {
+            lock (gate)
+            {
+                return isEditingImages;
             }
         }
     }
@@ -177,10 +196,18 @@ internal sealed class PromptToolSet(IPromptToolHost host, IPromptLibraryTools li
             }
         }
 
-        if (settings.IsImageGenerationAllowed && images() is { } setup)
+        bool isEditing = false;
+
+        if (settings.IsImageGenerationAllowed && (settings.ImageGeneration ?? images()) is { } setup)
         {
-            IPromptImageGenerator generator = Keep("generator", setup, () => Generator(setup));
-            tools.Add(Keep("generate", (view, generator), () => library.CreateGenerateImage(view.Files, generator)));
+            IPromptImageGenerator generator = Keep("generator", setup, () => Generator(setup, settings.ImageGeneration is null ? "environment" : "session"));
+            isEditing = settings.IsImageEditingAllowed && generator.Features.HasFlag(PromptImageFeatures.Editing);
+            tools.Add(Keep("generate", (view, generator, isEditing), () => library.CreateGenerateImage(view.Files, generator, isEditing)));
+        }
+
+        lock (gate)
+        {
+            isEditingImages = isEditing;
         }
 
         tools.Add(Keep("time", null, library.CreateTime));
@@ -231,7 +258,7 @@ internal sealed class PromptToolSet(IPromptToolHost host, IPromptLibraryTools li
         return fresh;
     }
 
-    private IPromptImageGenerator Generator(PromptImageSetup setup)
+    private IPromptImageGenerator Generator(PromptImageSetup setup, string source)
     {
         try
         {
@@ -239,7 +266,7 @@ internal sealed class PromptToolSet(IPromptToolHost host, IPromptLibraryTools li
         }
         catch (PromptException exception)
         {
-            throw new PromptException(exception.Failure with { Message = $"The session allows image generation, but the image generation of the environment cannot be used: {exception.Message}" }, null, exception);
+            throw new PromptException(exception.Failure with { Message = $"The session allows image generation, but the image generation of the {source} cannot be used: {exception.Message}" }, null, exception);
         }
 
         return generators(setup);

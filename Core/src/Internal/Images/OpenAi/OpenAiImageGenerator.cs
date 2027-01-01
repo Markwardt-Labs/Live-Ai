@@ -11,10 +11,10 @@ internal sealed class OpenAiImageGenerator(string apiKey, string model, Uri base
 {
     private readonly IOpenAiImageCatalog catalog = new OpenAiImageCatalog(apiKey, baseUrl, http);
 
-    private readonly string endpoint = baseUrl.ToString().TrimEnd('/') + "/images/generations";
+    private readonly string address = baseUrl.ToString().TrimEnd('/') + "/images/";
 
     /// <inheritdoc />
-    public PromptImageFeatures Features => catalog.GetFeatures(model);
+    public PromptImageFeatures Features => catalog.GetFeatures(model) | PromptImageFeatures.Editing | PromptImageFeatures.Mask | PromptImageFeatures.References;
 
     /// <inheritdoc />
     public string? PromptGuide => null;
@@ -27,9 +27,24 @@ internal sealed class OpenAiImageGenerator(string apiKey, string model, Uri base
             ["model"] = model,
             ["prompt"] = request.Prompt,
             ["n"] = Math.Clamp(request.Count, 1, 4),
-            ["size"] = Size(request.Width, request.Height),
+            ["size"] = request.Images.Count > 0 && (request.Width is not > 0 || request.Height is not > 0) ? SizeOf(request.Images[0]) : Size(request.Width, request.Height),
             ["quality"] = request.Quality switch { PromptImageQuality.Draft => "low", PromptImageQuality.High => "high", _ => "medium" }
         };
+
+        if (request.Images.Count > 0)
+        {
+            if (request.Images.Count > 16)
+            {
+                throw new PromptException(PromptFailureKind.InvalidRequest, "The image service takes up to 16 images.");
+            }
+
+            body["images"] = new JsonArray([.. request.Images.Select(image => (JsonNode)Reference(image))]);
+
+            if (request.Mask is { } mask)
+            {
+                body["mask"] = Reference(mask);
+            }
+        }
 
         if (request.Transparent)
         {
@@ -37,7 +52,7 @@ internal sealed class OpenAiImageGenerator(string apiKey, string model, Uri base
             body["output_format"] = "png";
         }
 
-        using HttpRequestMessage message = new(HttpMethod.Post, endpoint) { Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"), Headers = { Authorization = new AuthenticationHeaderValue("Bearer", apiKey) } };
+        using HttpRequestMessage message = new(HttpMethod.Post, address + (request.Images.Count > 0 ? "edits" : "generations")) { Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"), Headers = { Authorization = new AuthenticationHeaderValue("Bearer", apiKey) } };
 
         try
         {
@@ -55,6 +70,23 @@ internal sealed class OpenAiImageGenerator(string apiKey, string model, Uri base
         {
             throw exception.Unanswered($"The image service could not be used: {exception.Message}");
         }
+    }
+
+    private JsonObject Reference(ReadOnlyMemory<byte> image)
+        => new() { ["image_url"] = $"data:{image.ToImageMediaType()};base64,{Convert.ToBase64String(image.Span)}" };
+
+    // The 2.x models make any size within these rules, so an edit can keep the shape and size of its original.
+    private string SizeOf(ReadOnlyMemory<byte> original)
+    {
+        if (!model.StartsWith("gpt-image-2", StringComparison.OrdinalIgnoreCase) || original.ReadImageSize() is not { } size)
+        {
+            return "auto";
+        }
+
+        int width = (int)Math.Round(size.Width / 16.0) * 16;
+        int height = (int)Math.Round(size.Height / 16.0) * 16;
+        bool isMade = width <= 3840 && height <= 3840 && (long)width * height is >= 655_360 and <= 8_294_400 && width <= height * 3 && height <= width * 3;
+        return isMade ? string.Create(CultureInfo.InvariantCulture, $"{width}x{height}") : "auto";
     }
 
     private string Size(int? width, int? height)

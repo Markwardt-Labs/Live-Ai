@@ -120,6 +120,10 @@ The handover is written by `PromptHandover` from the history of the segments the
 
 A helper of another provider that is given the conversation is a new session whose chain is the parent's, so its first prompt carries the same handover.
 
+What a helper reports reaches its parent through a watcher of the helper's session, which wraps its usage, usage window and failure events in `PromptHelperEvent`s with the work that was running when the helper was asked for, and publishes them as the parent's own. The parent waits for the watcher to be called with everything before it gives the helper's answer to the AI, so the events come before the result and before the end of a background task. A helper that could not be started has no session to report it, so the parent says it failed itself. In a one-off request the fork is the parent, so the events go with the request's.
+
+Attached images are saved for editing by the session once the tools are served, which is when it knows that editing is offered, and for input sent into running work by the input queue before it writes to the process. An image that is already there with the same content keeps its path, so input that was not taken and is given again is not saved twice.
+
 ## Deleting
 
 `Prompter.List` reads every stored link, the most recently loaded first; the store finds a link by its identifier. `Delete` works from the link: the prompter reads the stored setup and its environment to pick the provider of the tool (the models of local sessions are not needed for it), which refuses a link stored for another tool, the engines delete its conversations (every copy a move made; they are kept when some other stored session cannot be read, since it may need them), the automatic workspace folder is deleted only when the link has no workspace path and its working folder is the one the store names for the session, and the link goes last, so a conversation that cannot be deleted leaves a session that can be deleted again. A file that stays in the folder does not: with the conversation gone the session is of no use, so it is only logged. None of it needs the key of the session.

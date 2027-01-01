@@ -48,5 +48,20 @@ public sealed record PromptImageRequest
     /// <summary>
     /// Gets how capable the model that makes the image should be, or <see langword="null" /> for the generator's usual one. Only a generator with <see cref="PromptImageFeatures.Capability" /> takes it.
     /// </summary>
-    public PromptCapability? Capability { get; init; }
+    public PromptImageCapability? Capability { get; init; }
+
+    /// <summary>
+    /// Gets the content of the images to edit, the one edited first, and none to make a new image. Only a generator with <see cref="PromptImageFeatures.Editing" /> is given any, and more than one only with <see cref="PromptImageFeatures.References" />.
+    /// </summary>
+    public IReadOnlyList<ReadOnlyMemory<byte>> Images { get; init; } = [];
+
+    /// <summary>
+    /// Gets the image that marks what of the first of <see cref="Images" /> to change, or <see langword="null" /> for none. Only a generator with <see cref="PromptImageFeatures.Mask" /> is given this.
+    /// </summary>
+    public ReadOnlyMemory<byte>? Mask { get; init; }
+
+    /// <summary>
+    /// Gets how far an edit may move from the original, from 0 to 1, or <see langword="null" /> for the generator's usual. Only a generator with <see cref="PromptImageFeatures.Strength" /> is given this.
+    /// </summary>
+    public double? Strength { get; init; }
 }

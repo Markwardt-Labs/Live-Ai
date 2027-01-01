@@ -141,7 +141,8 @@ internal interface IPromptInputQueue
 /// <param name="steered">Is told whether a process took the input it was given.</param>
 /// <param name="followUp">Takes what the AI did not hear of its background tasks, or gives <see langword="null" /> when there is nothing or it is not to be told.</param>
 /// <param name="work">Runs a prompt and gives what the requests in it that were not answered fail with (its failure, or that it was interrupted), or <see langword="null" />. It does not throw.</param>
-internal sealed class PromptInputQueue(IPromptAnswers answers, Action<PromptSessionState> entered, Action<bool> steered, Func<PromptQueuedInput?> followUp, Func<PromptRun, Task<Exception?>> work) : IPromptInputQueue
+/// <param name="images">Saves the images among the attachments of input sent into running work and gives the notes about them, or <see langword="null" /> to save none.</param>
+internal sealed class PromptInputQueue(IPromptAnswers answers, Action<PromptSessionState> entered, Action<bool> steered, Func<PromptQueuedInput?> followUp, Func<PromptRun, Task<Exception?>> work, Func<IReadOnlyList<PromptAttachment>, CancellationToken, Task<IReadOnlyList<string>>>? images = null) : IPromptInputQueue
 {
     private readonly object gate = new();
 
@@ -296,7 +297,8 @@ internal sealed class PromptInputQueue(IPromptAnswers answers, Action<PromptSess
         try
         {
             (string text, IReadOnlyList<PromptAttachment> binary) = input.Attachments.Count == 0 ? (input.Text, input.Attachments) : input.Attachments.Prepare(input.Text, running.Engine);
-            taken = await running.Process.Steer(new PromptInput { Id = given.Id, Work = running.Work, Text = text, Attachments = binary, Model = running.Model, Settings = running.Settings, Notes = [.. given.Told, .. input.Notes] }, cancellation);
+            IReadOnlyList<string> saved = images is null || binary.Count == 0 ? [] : await images(binary, cancellation);
+            taken = await running.Process.Steer(new PromptInput { Id = given.Id, Work = running.Work, Text = text, Attachments = binary, Model = running.Model, Settings = running.Settings, Notes = [.. given.Told, .. input.Notes, .. saved] }, cancellation);
         }
         catch (Exception)
         {

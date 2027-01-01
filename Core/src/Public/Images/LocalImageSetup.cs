@@ -11,7 +11,7 @@ public sealed record LocalImageSetup : PromptImageSetup
     public Uri Server { get; init; } = new("http://localhost:7860");
 
     /// <summary>
-    /// Gets the checkpoint to load for each capability the AI asks for when it makes an image, by the title the server lists (see <see cref="IPrompter.ListModels(PromptImageSetup, CancellationToken)" />, which needs only the server): one checkpoint for all of them (<see cref="PromptCapabilityModels.All" />) or a different one for each, so the AI can use a fast checkpoint for sketches and a strong one for a final image. To make images it has to be given, because which checkpoint draws them is not something the library can know about a server.
+    /// Gets the checkpoint to load for each capability the AI asks for when it makes an image, by the title the server lists (see <see cref="IPrompter.ListModels(PromptImageSetup, CancellationToken)" />, which needs only the server): one checkpoint for both (<see cref="PromptImageModels.All" />) or a different one for each. To make images both have to be given, because which checkpoint draws them is not something the library can know about a server.
     /// </summary>
-    public PromptCapabilityModels? Models { get; init; }
+    public PromptImageModels? Models { get; init; }
 }

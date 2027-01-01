@@ -225,7 +225,7 @@ public sealed class FakePromptSession : IPromptSession
     /// <summary>
     /// Gets the configuration as it would be stored.
     /// </summary>
-    internal PromptSessionOptions Stored => settings.Snapshot().ToOptions() with { Tools = null, McpServers = null, Asker = null, Search = null };
+    internal PromptSessionOptions Stored => settings.Snapshot().ToOptions() with { Tools = null, McpServers = null, Asker = null, Search = null, ImageGeneration = null };
 
     /// <summary>
     /// Gets a task that completes when the session was disposed and its work has ended.
@@ -442,7 +442,7 @@ public sealed class FakePromptSession : IPromptSession
         => Reply(PromptJson.Serialize(reply, type));
 
     /// <summary>
-    /// Scripts the events of the next prompt that has none scripted yet, in order: messages, tool calls, usage and so on.
+    /// Scripts the events of the next prompt that has none scripted yet, in order: messages, tool calls, usage and so on. A helper's run is played with <see cref="PromptHelperEvent"/>s, whose usage counts into <see cref="Usage"/> as a real helper's does.
     /// </summary>
     /// <param name="events">The events.</param>
     /// <returns>This session, for chaining.</returns>
@@ -1030,6 +1030,7 @@ public sealed class FakePromptSession : IPromptSession
             resumed.Transient.McpServers.Clear();
             resumed.Transient.Asker = null;
             resumed.Transient.Search = null;
+            resumed.Transient.ImageGeneration = null;
             resumed.Transient.ApplicationInstructions = null;
             resumed.Transient.IsDetailReported = true;
             return resumed;
@@ -1482,7 +1483,7 @@ public sealed class FakePromptSession : IPromptSession
                     throw told;
                 }
 
-                PromptEvent happened = events.Current with { Work = run.Id };
+                PromptEvent happened = Stamped(events.Current, run.Id);
                 output.Publish(happened);
                 yield return happened;
             }
@@ -1639,9 +1640,13 @@ public sealed class FakePromptSession : IPromptSession
         return true;
     }
 
+    // The event a helper's event wraps belongs to the same piece of work.
+    private PromptEvent Stamped(PromptEvent happened, string work)
+        => happened is PromptHelperEvent helper ? helper with { Work = work, Happened = helper.Happened with { Work = work } } : happened with { Work = work };
+
     private void Publish(PromptEvent happened, PromptRun run)
     {
-        PromptEvent told = happened with { Work = run.Id };
+        PromptEvent told = Stamped(happened, run.Id);
         run.Aside?.Invoke(told);
         output.Publish(told);
     }
@@ -1743,7 +1748,7 @@ public sealed class FakePromptSession : IPromptSession
                 await foreach (PromptEvent next in Turn(run, closing.Token))
                 {
                     produced.Add(next);
-                    output.Publish(next with { Work = run.Id });
+                    output.Publish(Stamped(next, run.Id));
                 }
             }
             catch (OperationCanceledException exception)
@@ -2003,7 +2008,8 @@ public sealed class FakePromptSession : IPromptSession
         {
             exchange.Events.Add(output);
 
-            if (output is PromptUsageEvent used)
+            // A helper's is part of the session's total, and not of what the session itself used.
+            if ((output is PromptHelperEvent helper ? helper.Happened : output) is PromptUsageEvent used)
             {
                 usage = usage.Plus(used.Usage);
             }

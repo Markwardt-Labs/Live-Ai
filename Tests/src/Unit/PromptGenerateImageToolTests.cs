@@ -91,11 +91,9 @@ public sealed class PromptGenerateImageToolTests
     }
 
     [Theory]
-    [InlineData("fast", PromptCapability.Fast)]
-    [InlineData("balanced", PromptCapability.Balanced)]
-    [InlineData("STRONG", PromptCapability.Strong)]
-    [InlineData("max", PromptCapability.Max)]
-    public async Task Run_PassesTheCapabilityTheAiChoseForTheTask(string asked, PromptCapability expected)
+    [InlineData("fast", PromptImageCapability.Fast)]
+    [InlineData("STRONG", PromptImageCapability.Strong)]
+    public async Task Run_PassesTheCapabilityTheAiChoseForTheTask(string asked, PromptImageCapability expected)
     {
         generator.Features = PromptImageFeatures.Capability;
 
@@ -118,7 +116,7 @@ public sealed class PromptGenerateImageToolTests
     [Fact]
     public async Task Run_IgnoresACapabilityWhenTheGeneratorHasOnlyOneModel()
     {
-        await Run("""{"prompt":"x","path":"a.png","capability":"max"}""");
+        await Run("""{"prompt":"x","path":"a.png","capability":"strong"}""");
 
         Assert.Null(generator.Requests.Single().Capability);
     }
@@ -130,8 +128,12 @@ public sealed class PromptGenerateImageToolTests
 
         JsonElement capability = Tool().InputSchema.GetProperty("properties").GetProperty("capability");
 
-        Assert.Equal(["fast", "balanced", "strong", "max"], capability.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
-        Assert.Contains("final image", capability.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Equal(["fast", "strong"], capability.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
+        string description = capability.GetProperty("description").GetString()!;
+        Assert.Contains("final ones included", description, StringComparison.Ordinal);
+        Assert.Contains("dense text", description, StringComparison.Ordinal);
+        Assert.DoesNotContain("cheap", description, StringComparison.Ordinal);
+        Assert.DoesNotContain("edits", description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -267,4 +269,119 @@ public sealed class PromptGenerateImageToolTests
 
         Assert.Equal("The service refused the prompt.", exception.Message);
     }
+
+    private PromptTool Editor(PromptImageFeatures features = PromptImageFeatures.Editing | PromptImageFeatures.Mask | PromptImageFeatures.References | PromptImageFeatures.Strength | PromptImageFeatures.Capability, IStore? files = null)
+    {
+        generator.Features = features;
+        return new ImageTools().CreateGenerate(files ?? store, generator, true);
+    }
+
+    private async Task Put(string path, byte[] content)
+    {
+        await using Stream stream = await store.Open(path, StoreOpenMode.Replace);
+        await stream.WriteAsync(content);
+    }
+
+    private IEnumerable<string> Arguments(PromptTool tool)
+        => tool.InputSchema.GetProperty("properties").EnumerateObject().Select(property => property.Name);
+
+    [Theory]
+    [InlineData((int)PromptImageFeatures.Editing, new[] { "images" })]
+    [InlineData((int)(PromptImageFeatures.Editing | PromptImageFeatures.Mask), new[] { "images", "mask" })]
+    [InlineData((int)(PromptImageFeatures.Editing | PromptImageFeatures.Strength), new[] { "images", "strength" })]
+    [InlineData((int)(PromptImageFeatures.Mask | PromptImageFeatures.Strength), new string[0])]
+    public void Create_ForEditing_OffersWhatTheGeneratorCanDoWithImages(int features, string[] expected)
+        => Assert.Equal(expected, Arguments(Editor((PromptImageFeatures)features)).Where(name => name is "images" or "mask" or "strength"));
+
+    [Fact]
+    public void Create_WhenEditingIsNotAllowed_OffersNoImagesAlsoForAGeneratorThatEdits()
+    {
+        generator.Features = PromptImageFeatures.Editing | PromptImageFeatures.Mask | PromptImageFeatures.Strength;
+
+        Assert.DoesNotContain(Arguments(Tool()), name => name is "images" or "mask" or "strength");
+        Assert.DoesNotContain("edits existing", Tool().Description, StringComparison.Ordinal);
+        Assert.Contains("edits existing", Editor().Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Create_ForEditing_TellsThatTheStrongModelIsForPreciseEdits()
+        => Assert.Contains("precise edits", Editor().InputSchema.GetProperty("properties").GetProperty("capability").GetProperty("description").GetString(), StringComparison.Ordinal);
+
+    [Fact]
+    public async Task Run_WithImages_GivesTheGeneratorTheirContentsAndSavesANewFileLeavingTheOriginal()
+    {
+        byte[] original = TestImages.Png(8, 8);
+        byte[] mask = TestImages.Png(8, 8);
+        mask[^1] = 1;
+        await Put("cat.png", original);
+        await Put("hat.jpg", FakeImageGenerator.Jpeg);
+        await Put("mask.png", mask);
+
+        await Run("""{"prompt":"add the hat","path":"cat-2","images":["cat.png","hat.jpg"],"mask":"mask.png","strength":7}""", Editor());
+
+        PromptImageRequest request = generator.Requests.Single();
+        Assert.Equal([original, FakeImageGenerator.Jpeg], request.Images.Select(image => image.ToArray()));
+        Assert.Equal(mask, request.Mask!.Value.ToArray());
+        Assert.Equal(1.0, request.Strength);
+        Assert.Equal(original, await store.ReadBytes("cat.png"));
+        Assert.True(await Has("cat-2.png"));
+    }
+
+    [Fact]
+    public async Task Run_AnEditOverItsOriginal_IsRefused()
+    {
+        await Put("cat.png", FakeImageGenerator.Png);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => Run("""{"prompt":"x","path":"cat.png","images":["cat.png"]}""", Editor()));
+
+        Assert.Empty(generator.Requests);
+    }
+
+    [Theory]
+    [InlineData("""{"prompt":"x","path":"b","mask":"cat.png"}""", "goes with images")]
+    [InlineData("""{"prompt":"x","path":"b","strength":0.5}""", "goes with images")]
+    [InlineData("""{"prompt":"x","path":"b","images":["notes.png"]}""", "not a PNG, JPEG or WebP")]
+    [InlineData("""{"prompt":"x","path":"b","images":["moving.gif"]}""", "not a PNG, JPEG or WebP")]
+    [InlineData("""{"prompt":"x","path":"b","images":["huge.png"]}""", "huge.png")]
+    [InlineData("""{"prompt":"x","path":"b","images":["missing.png"]}""", "missing.png")]
+    public async Task Run_WithInputThatCannotBeUsed_IsRefused(string arguments, string expected)
+    {
+        await Put("cat.png", FakeImageGenerator.Png);
+        await Put("notes.png", "just text"u8.ToArray());
+        await Put("moving.gif", "GIF89a......"u8.ToArray());
+        await Put("huge.png", [.. FakeImageGenerator.Png, .. new byte[5 * 1024 * 1024]]);
+
+        Exception refused = await Assert.ThrowsAnyAsync<Exception>(() => Run(arguments, Editor()));
+
+        Assert.Contains(expected, refused.Message, StringComparison.Ordinal);
+        Assert.Empty(generator.Requests);
+    }
+
+    [Theory]
+    [InlineData((int)PromptImageFeatures.Editing, """{"prompt":"x","path":"b","images":["cat.png","cat.png"]}""", "one image")]
+    [InlineData((int)PromptImageFeatures.Editing, """{"prompt":"x","path":"b","images":["cat.png"],"mask":"cat.png"}""", "mask cannot")]
+    [InlineData((int)PromptImageFeatures.None, """{"prompt":"x","path":"b","images":["cat.png"]}""", "cannot be edited")]
+    public async Task Run_WithWhatTheGeneratorCannotDo_IsRefused(int features, string arguments, string expected)
+    {
+        await Put("cat.png", FakeImageGenerator.Png);
+
+        Exception refused = await Assert.ThrowsAnyAsync<Exception>(() => Run(arguments, Editor((PromptImageFeatures)features)));
+
+        Assert.Contains(expected, refused.Message, StringComparison.Ordinal);
+        Assert.Empty(generator.Requests);
+    }
+
+    [Fact]
+    public async Task Run_ReadsImagesThroughTheStoreOfTheSessionSoItsLimitsApply()
+    {
+        using TempFolder temp = new();
+        string outside = temp.Combine("outside.png");
+        await File.WriteAllBytesAsync(outside, FakeImageGenerator.Png);
+        IStore confined = new DiskStore(Directory.CreateDirectory(temp.Combine("project")).FullName, true);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => Run($$"""{"prompt":"x","path":"b","images":["{{outside}}"]}""", Editor(files: confined)));
+
+        Assert.Empty(generator.Requests);
+    }
+
 }

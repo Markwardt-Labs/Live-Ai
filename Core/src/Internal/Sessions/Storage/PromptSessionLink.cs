@@ -134,6 +134,9 @@ internal sealed record PromptSessionLink
     /// </summary>
     public bool IsImageGenerationAllowed { get; init; }
 
+    /// <inheritdoc cref="IPromptSessionConfiguration.IsImageEditingAllowed" />
+    public bool IsImageEditingAllowed { get; init; }
+
     /// <summary>
     /// Gets a value indicating whether the end of a background task the AI did not hear of starts a turn.
     /// </summary>
@@ -254,6 +257,7 @@ internal sealed record PromptSessionLink
             IsWorkspaceWriteAllowed = options.IsWorkspaceWriteAllowed ?? IsWorkspaceWriteAllowed,
             IsWebAllowed = options.IsWebAllowed ?? IsWebAllowed,
             IsImageGenerationAllowed = options.IsImageGenerationAllowed ?? IsImageGenerationAllowed,
+            IsImageEditingAllowed = options.IsImageEditingAllowed ?? IsImageEditingAllowed,
             IsTaskFollowUpAllowed = options.IsTaskFollowUpAllowed ?? IsTaskFollowUpAllowed,
             StatusInterval = options.StatusInterval is { } status ? status.Limit : StatusInterval,
             IsReceiptConfirmed = options.IsReceiptConfirmed ?? IsReceiptConfirmed,
@@ -290,6 +294,7 @@ internal sealed record PromptSessionLink
                 IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed,
                 IsWebAllowed = IsWebAllowed,
                 IsImageGenerationAllowed = IsImageGenerationAllowed,
+                IsImageEditingAllowed = IsImageEditingAllowed,
                 IsTaskFollowUpAllowed = IsTaskFollowUpAllowed,
                 StatusInterval = StatusInterval ?? Timeout.InfiniteTimeSpan,
                 IsReceiptConfirmed = IsReceiptConfirmed,
@@ -332,6 +337,7 @@ internal sealed record PromptSessionLink
             Delegation = Delegation,
             Helpers = Helpers,
             IsImageGenerationAllowed = IsImageGenerationAllowed,
+            IsImageEditingAllowed = IsImageEditingAllowed,
             IsTaskFollowUpAllowed = IsTaskFollowUpAllowed,
             StatusInterval = StatusInterval,
             IsReceiptConfirmed = IsReceiptConfirmed,

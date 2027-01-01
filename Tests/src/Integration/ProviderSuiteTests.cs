@@ -1014,6 +1014,229 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task WhatEachHelperUsesAndFailsWithIsToldOnItsOwnAndTheTotalsStayAsTheyAre(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        Choose(session, provider);
+        await Ask(session, "mk-say-alpha");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        PromptUsage before = session.Usage;
+
+        await Delegate("""{"task":"mk-say-beta","helper":"other"}""");
+        await Delegate("""{"task":"mk-say-gamma","helper":"same","share_context":true}""");
+        await Delegate("""{"task":"mk-say-delta"}""");
+        await Assert.ThrowsAsync<PromptException>(() => Delegate("""{"task":"mk-fail-epsilon","helper":"other"}"""));
+        await recorder.Until(values => values.OfType<PromptHelperEvent>().Any(told => told.Happened is PromptFailureEvent));
+
+        List<PromptHelperEvent> told = [.. recorder.Values.OfType<PromptHelperEvent>()];
+        List<IGrouping<string, PromptHelperEvent>> runs = [.. told.GroupBy(happened => happened.Id)];
+        Assert.Equal(["other", "same", null, "other"], runs.Select(run => run.First().Helper));
+        Assert.Equal([other!.Engine.Provider, session.Provider, session.Provider, other.Engine.Provider], runs.Select(run => run.First().Provider));
+        Assert.All(runs.Take(3), run => Assert.Contains(run, happened => happened.Happened is PromptUsageEvent));
+        Assert.Empty(recorder.Values.OfType<PromptUsageEvent>());
+        Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
+
+        if (provider == "claude")
+        {
+            await Delegate("""{"task":"mk-window-zeta","helper":"same"}""");
+            await recorder.Until(values => values.OfType<PromptHelperEvent>().Any(happened => happened.Happened is PromptWindowsEvent));
+            Assert.Empty(recorder.Values.OfType<PromptWindowsEvent>());
+            told = [.. recorder.Values.OfType<PromptHelperEvent>()];
+        }
+
+        Assert.Equal(told.Select(happened => happened.Happened).OfType<PromptUsageEvent>().Aggregate(before, (total, used) => total.Plus(used.Usage)), session.Usage);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AttachedImagesAreSavedForTheAiToEditAlsoWhenSentIntoRunningWork(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        AllowEditing(session, true);
+        await session.Request("mk-say-alpha", new PromptRequestOptions { Attachments = [Picture(8)] }).WaitAsync(Limit);
+        await session.Request("mk-say-beta", new PromptRequestOptions { Attachments = [Picture(9)] }).WaitAsync(Limit);
+
+        await session.Send("mk-hold-gamma");
+        await Until(() => Harness.IsBusy);
+        await session.Send("mk-say-delta", new PromptSendOptions { Attachments = [Picture(10)] });
+        // Where input with files waits for the work to end, as with Codex, more input is what lets the work go on.
+        await session.Send("mk-say-epsilon");
+        Harness.Release();
+        await Until(() => session.State == PromptSessionState.Waiting);
+
+        foreach ((string path, int size) in ((string, int)[])[("shot.png", 8), ("shot-2.png", 9), ("shot-3.png", 10)])
+        {
+            Assert.Equal(TestPicture.Png(size).Length, await session.Workspace.GetSize($".liveai-session/attachments/{path}"));
+            Assert.Contains($".liveai-session/attachments/{path}", Harness.Given(), StringComparison.Ordinal);
+        }
+
+        Assert.True(tools.Offered.Single(tool => tool.Name == "generate_image").InputSchema.GetProperty("properties").TryGetProperty("images", out _));
+        Assert.DoesNotContain(await History(session), entry => entry.Text.Contains("attachments/", StringComparison.Ordinal));
+        Assert.Empty(Directory.EnumerateDirectories(workspace, "attachments", SearchOption.AllDirectories));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task WithoutEditingAnAttachedImageIsOnlyShown(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        AllowEditing(session, false);
+
+        await session.Request("mk-say-alpha", new PromptRequestOptions { Attachments = [Picture(8)] }).WaitAsync(Limit);
+
+        Assert.False(await session.Workspace.IsFolder(".liveai-session/attachments"));
+        Assert.DoesNotContain("attachments/", Harness.Given(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AnAttachedImageThatCannotBeSavedIsStillShownAndSaidNotToBeEditable(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        AllowEditing(session, true);
+        session.Configuration.Storage = session.Configuration.Storage with { FileLimit = 16 };
+
+        Assert.Equal("re:mk-say-alpha", await session.Request("mk-say-alpha", new PromptRequestOptions { Attachments = [Picture(8)] }).WaitAsync(Limit));
+
+        Assert.Contains("cannot be edited", Harness.Given(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task WhatAHelperReportsCarriesTheWorkThatStartedIt(string provider)
+        => await CheckHelperEventsOfAWork(provider, PromptRequestMode.Direct);
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task WhatAHelperOfAOneOffRequestReportsComesWithItsEvents(string provider)
+        => await CheckHelperEventsOfAWork(provider, PromptRequestMode.Fork);
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task WhatABackgroundHelperUsesIsToldBeforeTheEndOfItsTask(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        Choose(session, provider);
+        session.Configuration.IsTaskFollowUpAllowed = false;
+        await Ask(session, "mk-say-alpha");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+
+        await Delegate("""{"task":"mk-say-beta","helper":"other","background":true}""");
+        await Until(() => recorder.Values.OfType<PromptTaskEvent>().Any());
+
+        List<PromptEvent> events = [.. recorder.Values];
+        int ended = events.FindIndex(happened => happened is PromptTaskEvent);
+        Assert.Contains(events.Take(ended), happened => happened is PromptHelperEvent { Happened: PromptUsageEvent });
+        Assert.DoesNotContain(events.Skip(ended), happened => happened is PromptHelperEvent);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AStoppedHelperIsNotReportedAsAFailure(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        Choose(session, provider);
+        await Ask(session, "mk-say-alpha");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        using CancellationTokenSource cancellation = new();
+        PromptTool tool = tools.Started.Last(started => started.Any(tool => tool.Name == "delegate")).Single(tool => tool.Name == "delegate");
+        using JsonDocument arguments = JsonDocument.Parse("""{"task":"mk-hold-beta","helper":"other"}""");
+
+        Task<PromptToolResult> running = tool.Handler(new PromptToolCall { Arguments = arguments.RootElement }, cancellation.Token);
+        // The installed tools wait in the gate tool, which a helper has from the session.
+        await Until(() => other!.IsBusy || Harness.IsBusy);
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(Limit));
+
+        Assert.DoesNotContain(recorder.Values, happened => happened is PromptHelperEvent { Happened: PromptFailureEvent });
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AHelperThatCannotBeStartedIsReportedAsFailed(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        session.Configuration.Helpers = [new() { Name = "lost", Description = "An account that is not there", Setup = new ClaudeSetup { Account = Harness.Temp.Combine("no-such-account") } }];
+        await Ask(session, "mk-say-alpha");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => Delegate("""{"task":"mk-say-beta","helper":"lost"}"""));
+        await recorder.Until(values => values.OfType<PromptHelperEvent>().Any());
+
+        PromptHelperEvent told = Assert.Single(recorder.Values.OfType<PromptHelperEvent>());
+        Assert.Equal(("lost", PromptProvider.Claude), (told.Helper, told.Provider));
+        Assert.NotNull(told.Id);
+        Assert.IsType<PromptFailureEvent>(told.Happened);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task TheImageSetupOfASessionTakesThePlaceOfTheEnvironmentsForItsHelpersAndBranchesAndEditingIsKept(string provider)
+    {
+        CustomImageSetup shared = new() { Generator = new FakeImageGenerator { Features = PromptImageFeatures.Transparency | PromptImageFeatures.Editing } };
+        CustomImageSetup own = new() { Generator = new FakeImageGenerator { Features = PromptImageFeatures.NegativePrompt | PromptImageFeatures.Editing } };
+        await using IPromptSession created = await Create(provider);
+        // A session keeps the environment it was made or loaded in.
+        prompter!.Reconfigure(prompter.Environment with { ImageGeneration = shared });
+        await Ask(created, "mk-say-first");
+        await using IPromptSession session = await Restore(created);
+        Assert.False(session.Configuration.IsImageEditingAllowed);
+        session.Configuration.IsImageEditingAllowed = true;
+        await Ask(session, "mk-say-alpha");
+        Assert.DoesNotContain(tools.Offered, tool => tool.Name == "generate_image");
+
+        session.Configuration.IsImageGenerationAllowed = true;
+        session.Configuration.IsImageEditingAllowed = false;
+        await Ask(session, "mk-say-beta");
+        Assert.Equal((false, true, false), Offered());
+
+        session.Transient.ImageGeneration = own;
+        session.Configuration.IsImageEditingAllowed = true;
+        await Ask(session, "mk-say-gamma");
+        Assert.Equal((true, false, true), Offered());
+
+        await Delegate("""{"task":"mk-say-delta"}""");
+        Assert.DoesNotContain(tools.Offered, tool => tool.Name == "delegate");
+        Assert.Equal((true, false, true), Offered());
+
+        await using (IPromptSession branch = await Fork(session.Fork()))
+        {
+            Assert.Same(own, branch.Transient.ImageGeneration);
+            Assert.True(branch.Configuration.IsImageEditingAllowed);
+            await Ask(branch, "mk-say-epsilon");
+            Assert.Equal((true, false, true), Offered());
+        }
+
+        await session.DisposeAsync();
+        await using IPromptSession loaded = await Load(session.Id);
+        Assert.Null(loaded.Transient.ImageGeneration);
+        Assert.True(loaded.Configuration.IsImageEditingAllowed);
+        await Ask(loaded, "mk-say-zeta");
+        Assert.Equal((false, true, true), Offered());
+        await loaded.DisposeAsync();
+
+        await using IPromptSession given = Equip(await prompter.Load(session.Id, new PromptSessionOptions { ImageGeneration = own }));
+        await Ask(given, "mk-say-eta");
+        Assert.Equal((true, false, true), Offered());
+
+        given.Transient.ImageGeneration = new OpenAiImageSetup { ApiKey = " " };
+        PromptException refused = await Assert.ThrowsAsync<PromptException>(() => Ask(given, "mk-say-theta"));
+        Assert.Contains("of the session", refused.Message, StringComparison.Ordinal);
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Create(Harness.Setup(workspace), new PromptSessionOptions { IsImageGenerationAllowed = true, ImageGeneration = new OpenAiImageSetup { ApiKey = " " } }));
+
+        (bool Negative, bool Transparent, bool Images) Offered()
+        {
+            JsonElement properties = tools.Offered.Single(tool => tool.Name == "generate_image").InputSchema.GetProperty("properties");
+            return (properties.TryGetProperty("negative_prompt", out _), properties.TryGetProperty("transparent", out _), properties.TryGetProperty("images", out _));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task TheDelegationSettingDecidesWhatCanBeHandedOn(string provider)
     {
         await using IPromptSession session = await Create(provider);
@@ -1465,6 +1688,39 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
             new() { Name = "other", Description = "Another provider", Setup = other!.Setup("/ignored"), Effort = PromptEffort.Low }
         ];
     }
+
+    private async Task CheckHelperEventsOfAWork(string provider, PromptRequestMode mode)
+    {
+        await using IPromptSession session = await Create(provider);
+        Choose(session, provider);
+        await Ask(session, "mk-say-alpha");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+
+        IPromptWork work = session.Start("mk-hold-beta", new PromptRequestOptions { Mode = mode });
+        await Until(() => Harness.IsBusy);
+        await Delegate("""{"task":"mk-say-gamma","helper":"other"}""");
+        work.Cancel();
+        await work.Result.WaitAsync(Limit);
+
+        List<PromptHelperEvent> told = await work.Events().OfType<PromptHelperEvent>().ToListAsync();
+        Assert.Contains(told, happened => happened.Happened is PromptUsageEvent);
+        Assert.All(told, happened => Assert.Equal((work.Id, work.Id), (happened.Work, happened.Happened.Work)));
+
+        // Those of a one-off request are its own, and not the session's.
+        await Until(() => session.State == PromptSessionState.Waiting);
+        Assert.Equal(mode == PromptRequestMode.Direct, recorder.Values.OfType<PromptHelperEvent>().Any());
+    }
+
+    private void AllowEditing(IPromptSession session, bool isEditing)
+    {
+        session.Transient.ImageGeneration = new CustomImageSetup { Generator = new FakeImageGenerator { Features = PromptImageFeatures.Editing } };
+        session.Configuration.IsImageGenerationAllowed = true;
+        session.Configuration.IsImageEditingAllowed = isEditing;
+    }
+
+    private PromptAttachment Picture(int size)
+        => new() { Name = "shot.png", MediaType = "image/png", Content = TestPicture.Png(size) };
 
     private async Task<string> Delegate(string arguments)
     {

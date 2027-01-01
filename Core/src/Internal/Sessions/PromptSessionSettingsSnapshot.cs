@@ -40,6 +40,9 @@ internal sealed record PromptSessionSettingsSnapshot
     /// </summary>
     public required bool IsImageGenerationAllowed { get; init; }
 
+    /// <inheritdoc cref="IPromptSessionConfiguration.IsImageEditingAllowed" />
+    public required bool IsImageEditingAllowed { get; init; }
+
     /// <summary>
     /// Gets a value indicating whether the end of a background task the AI did not hear of starts a turn.
     /// </summary>
@@ -60,6 +63,9 @@ internal sealed record PromptSessionSettingsSnapshot
     /// Gets the application's own web search, or <see langword="null" /> for the provider's.
     /// </summary>
     public IPromptSearch? Search { get; init; }
+
+    /// <inheritdoc cref="IPromptSessionTransientConfiguration.ImageGeneration" />
+    public PromptImageSetup? ImageGeneration { get; init; }
 
     /// <summary>
     /// Gets the custom instructions, or <see langword="null" /> for none.
@@ -117,7 +123,7 @@ internal sealed record PromptSessionSettingsSnapshot
     /// <param name="record">The record.</param>
     /// <returns>The record with these settings.</returns>
     public PromptSessionRecord ApplyTo(PromptSessionRecord record)
-        => record with { Capability = Model.Capability, Effort = Effort.Effort ?? PromptEffort.High, ModelChoice = Model.Name, ModelVersion = Model.Version, EffortLevel = Effort.Level, IsShellAllowed = IsShellAllowed, IsSystemAccessAllowed = IsSystemAccessAllowed, IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed, IsWebAllowed = IsWebAllowed, IsImageGenerationAllowed = IsImageGenerationAllowed, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, StatusInterval = StatusInterval, IsReceiptConfirmed = IsReceiptConfirmed, Instructions = Instructions, ApplicationInstructions = ApplicationInstructions, IsDetailReported = IsDetailReported, Storage = Storage, Delegation = Delegation, Helpers = Helpers, Labels = Labels, IdleRelease = IdleRelease, NativeSearch = IsWebAllowed && Search is null && record.Engine.NativeSearch, McpServers = new Dictionary<string, PromptMcpServer>(McpServers) };
+        => record with { Capability = Model.Capability, Effort = Effort.Effort ?? PromptEffort.High, ModelChoice = Model.Name, ModelVersion = Model.Version, EffortLevel = Effort.Level, IsShellAllowed = IsShellAllowed, IsSystemAccessAllowed = IsSystemAccessAllowed, IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed, IsWebAllowed = IsWebAllowed, IsImageGenerationAllowed = IsImageGenerationAllowed, IsImageEditingAllowed = IsImageEditingAllowed, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, StatusInterval = StatusInterval, IsReceiptConfirmed = IsReceiptConfirmed, Instructions = Instructions, ApplicationInstructions = ApplicationInstructions, IsDetailReported = IsDetailReported, Storage = Storage, Delegation = Delegation, Helpers = Helpers, Labels = Labels, IdleRelease = IdleRelease, NativeSearch = IsWebAllowed && Search is null && record.Engine.NativeSearch, McpServers = new Dictionary<string, PromptMcpServer>(McpServers) };
 
     /// <summary>
     /// Makes the settings for another provider: a model or effort level asked for by name belongs to its own, so the general choice takes its place.
@@ -150,6 +156,7 @@ internal sealed record PromptSessionSettingsSnapshot
             IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed,
             IsWebAllowed = IsWebAllowed,
             IsImageGenerationAllowed = IsImageGenerationAllowed,
+            IsImageEditingAllowed = IsImageEditingAllowed,
             IsTaskFollowUpAllowed = IsTaskFollowUpAllowed,
             StatusInterval = StatusInterval ?? Timeout.InfiniteTimeSpan,
             IsReceiptConfirmed = IsReceiptConfirmed,
@@ -161,6 +168,7 @@ internal sealed record PromptSessionSettingsSnapshot
             Tools = Tools,
             McpServers = McpServers,
             Asker = Asker,
-            Search = Search
+            Search = Search,
+            ImageGeneration = ImageGeneration
         };
 }

@@ -56,6 +56,11 @@ public sealed record PromptSessionOptions
     public bool? IsImageGenerationAllowed { get; init; }
 
     /// <summary>
+    /// Gets whether the AI can edit images (<see cref="IPromptSessionConfiguration.IsImageEditingAllowed" />).
+    /// </summary>
+    public bool? IsImageEditingAllowed { get; init; }
+
+    /// <summary>
     /// Gets whether the end of a background task starts a turn (<see cref="IPromptSessionConfiguration.IsTaskFollowUpAllowed" />).
     /// </summary>
     public bool? IsTaskFollowUpAllowed { get; init; }
@@ -114,6 +119,11 @@ public sealed record PromptSessionOptions
     /// Gets the application's own web search (<see cref="IPromptSessionTransientConfiguration.Search" />).
     /// </summary>
     public IPromptSearch? Search { get; init; }
+
+    /// <summary>
+    /// Gets the image generation setup of the session (<see cref="IPromptSessionTransientConfiguration.ImageGeneration" />).
+    /// </summary>
+    public PromptImageSetup? ImageGeneration { get; init; }
 
     /// <summary>
     /// Gets the instructions of the application's own (<see cref="IPromptSessionTransientConfiguration.ApplicationInstructions" />), where an empty text takes them away.

@@ -262,7 +262,7 @@ public sealed class FakePrompter : IPrompter
         CheckOpen();
         IProviderDefinition definition = definitions.Create(setup, Environment);
         definition.Check();
-        Environment.CheckImages(options?.IsImageGenerationAllowed == true);
+        Environment.CheckImages(options?.IsImageGenerationAllowed == true, options?.ImageGeneration);
         CheckAccount(definition);
 
         if (setup.WorkspacePath is { } given && !Directory.Exists(given))
@@ -328,7 +328,7 @@ public sealed class FakePrompter : IPrompter
         PromptEnvironment environment = Environment;
         IProviderDefinition definition = definitions.Create(session.Setup, environment);
         definition.Check();
-        environment.CheckImages(options?.IsImageGenerationAllowed ?? session.Configuration.IsImageGenerationAllowed);
+        environment.CheckImages(options?.IsImageGenerationAllowed ?? session.Configuration.IsImageGenerationAllowed, options?.ImageGeneration);
 
         if (definition.Missing(session.FromEnvironment) is { } missing)
         {
@@ -375,7 +375,7 @@ public sealed class FakePrompter : IPrompter
         IProviderDefinition definition = definitions.Create(setup, environment);
         definition.Check();
         FakePromptSession session = await Closed(id, cancellation);
-        environment.CheckImages(options?.IsImageGenerationAllowed ?? session.Configuration.IsImageGenerationAllowed);
+        environment.CheckImages(options?.IsImageGenerationAllowed ?? session.Configuration.IsImageGenerationAllowed, options?.ImageGeneration);
         CheckAccount(definition);
         string? workspace = setup.WorkspaceOtherThan(session.WorkspacePath);
 

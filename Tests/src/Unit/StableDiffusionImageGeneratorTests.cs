@@ -8,8 +8,8 @@ public sealed class StableDiffusionImageGeneratorTests
 
     private Func<HttpRequestMessage, HttpResponseMessage> answer = _ => new HttpResponseMessage(HttpStatusCode.NotFound);
 
-    private IPromptImageGenerator Generator(PromptCapabilityModels? models = null, int width = 1024, int height = 1024, string? guide = null)
-        => new StableDiffusionImageGenerator(new Uri("http://localhost:7860"), models ?? PromptCapabilityModels.All("default.safetensors"), width, height, [6, 20, 40], 3.5, guide, new HttpClient(new Answering(request =>
+    private IPromptImageGenerator Generator(PromptImageModels? models = null, int width = 1024, int height = 1024, string? guide = null)
+        => new StableDiffusionImageGenerator(new Uri("http://localhost:7860"), models ?? PromptImageModels.All("default.safetensors"), width, height, [6, 20, 40], 3.5, guide, new HttpClient(new Answering(request =>
         {
             sent.Add(request);
             bodies.Add(JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult()).RootElement.Clone());
@@ -82,7 +82,7 @@ public sealed class StableDiffusionImageGeneratorTests
     {
         answer = _ => Json(Answer());
 
-        await Generator(PromptCapabilityModels.All("sdxl_turbo.safetensors")).Generate(new PromptImageRequest { Prompt = "x" });
+        await Generator(PromptImageModels.All("sdxl_turbo.safetensors")).Generate(new PromptImageRequest { Prompt = "x" });
 
         Assert.Equal(("sdxl_turbo.safetensors", false), (bodies.Single().GetProperty("override_settings").GetProperty("sd_model_checkpoint").GetString(), bodies.Single().GetProperty("override_settings_restore_afterwards").GetBoolean()));
     }
@@ -134,14 +134,12 @@ public sealed class StableDiffusionImageGeneratorTests
     }
 
     [Theory]
-    [InlineData(PromptCapability.Fast, "fast.safetensors")]
-    [InlineData(PromptCapability.Balanced, "balanced.safetensors")]
-    [InlineData(PromptCapability.Strong, "strong.safetensors")]
-    [InlineData(PromptCapability.Max, "max.safetensors")]
-    public async Task Generate_LoadsTheCheckpointOfTheCapabilityTheRequestAsksFor(PromptCapability capability, string checkpoint)
+    [InlineData(PromptImageCapability.Fast, "fast.safetensors")]
+    [InlineData(PromptImageCapability.Strong, "strong.safetensors")]
+    public async Task Generate_LoadsTheCheckpointOfTheCapabilityTheRequestAsksFor(PromptImageCapability capability, string checkpoint)
     {
-        answer = _ => Json($$"""{"images":["{{Convert.ToBase64String(FakeImageGenerator.Png)}}"]}""");
-        PromptCapabilityModels models = new() { Fast = "fast.safetensors", Balanced = "balanced.safetensors", Strong = "strong.safetensors", Max = "max.safetensors" };
+        answer = _ => Json(Answer());
+        PromptImageModels models = new() { Fast = "fast.safetensors", Strong = "strong.safetensors" };
 
         await Generator(models).Generate(new PromptImageRequest { Prompt = "x", Capability = capability });
 
@@ -149,19 +147,71 @@ public sealed class StableDiffusionImageGeneratorTests
     }
 
     [Fact]
-    public async Task Generate_WithoutACapability_LoadsTheBalancedCheckpoint()
+    public async Task Generate_WithoutACapability_LoadsTheFastCheckpoint()
     {
-        answer = _ => Json($$"""{"images":["{{Convert.ToBase64String(FakeImageGenerator.Png)}}"]}""");
+        answer = _ => Json(Answer());
 
-        await Generator(new PromptCapabilityModels { Fast = "a", Balanced = "b", Strong = "c", Max = "d" }).Generate(new PromptImageRequest { Prompt = "x" });
+        await Generator(new PromptImageModels { Fast = "a", Strong = "b" }).Generate(new PromptImageRequest { Prompt = "x" });
 
-        Assert.Equal("b", bodies.Single().GetProperty("override_settings").GetProperty("sd_model_checkpoint").GetString());
+        Assert.Equal("a", bodies.Single().GetProperty("override_settings").GetProperty("sd_model_checkpoint").GetString());
     }
 
     [Fact]
     public void Features_OfferTheCapabilityOnlyWhenTheCheckpointsDiffer()
     {
-        Assert.False(Generator(PromptCapabilityModels.All("one")).Features.HasFlag(PromptImageFeatures.Capability));
-        Assert.True(Generator(new PromptCapabilityModels { Fast = "a", Balanced = "b", Strong = "b", Max = "b" }).Features.HasFlag(PromptImageFeatures.Capability));
+        Assert.False(Generator(PromptImageModels.All("one")).Features.HasFlag(PromptImageFeatures.Capability));
+        Assert.True(Generator(new PromptImageModels { Fast = "a", Strong = "b" }).Features.HasFlag(PromptImageFeatures.Capability));
+    }
+
+    [Fact]
+    public async Task Generate_WithAnImage_RepaintsItAtItsOwnSizeOnTheImageToImageEndpoint()
+    {
+        answer = _ => Json(Answer());
+        byte[] original = TestImages.Png(640, 480);
+
+        await Generator().Generate(new PromptImageRequest { Prompt = "a fox at night", Images = [original] });
+
+        JsonElement body = bodies.Single();
+        Assert.Equal("http://localhost:7860/sdapi/v1/img2img", sent.Single().RequestUri!.ToString());
+        Assert.Equal((Convert.ToBase64String(original), 0.75, 640, 480), (body.GetProperty("init_images")[0].GetString(), body.GetProperty("denoising_strength").GetDouble(), body.GetProperty("width").GetInt32(), body.GetProperty("height").GetInt32()));
+        Assert.False(body.TryGetProperty("mask", out _));
+    }
+
+    [Fact]
+    public async Task Generate_WithAMaskAStrengthAndASize_SendsThem()
+    {
+        answer = _ => Json(Answer());
+        byte[] mask = TestImages.Png(640, 480);
+
+        await Generator().Generate(new PromptImageRequest { Prompt = "x", Images = [TestImages.Png(640, 480)], Mask = mask, Strength = 0.3, Width = 512, Height = 512 });
+
+        JsonElement body = bodies.Single();
+        Assert.Equal((Convert.ToBase64String(mask), 0.3, 512, 512), (body.GetProperty("mask").GetString(), body.GetProperty("denoising_strength").GetDouble(), body.GetProperty("width").GetInt32(), body.GetProperty("height").GetInt32()));
+    }
+
+    [Fact]
+    public async Task Generate_WithAnImageLargerThanWhatIsMade_KeepsItsShape()
+    {
+        answer = _ => Json(Answer());
+
+        await Generator().Generate(new PromptImageRequest { Prompt = "x", Images = [TestImages.Png(4096, 2048)] });
+
+        Assert.Equal((2048, 1024), (bodies.Single().GetProperty("width").GetInt32(), bodies.Single().GetProperty("height").GetInt32()));
+    }
+
+    [Fact]
+    public async Task Generate_WithSeveralImages_Refuses()
+    {
+        await PromptAssert.Fails(PromptFailureKind.Unsupported, () => Generator().Generate(new PromptImageRequest { Prompt = "x", Images = [TestImages.Png(8, 8), TestImages.Png(8, 8)] }));
+
+        Assert.Empty(sent);
+    }
+
+    [Fact]
+    public async Task Generate_WhenTheServerHasNoImageToImageEndpoint_SaysSo()
+    {
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Unsupported, () => Generator().Generate(new PromptImageRequest { Prompt = "x", Images = [TestImages.Png(8, 8)] }));
+
+        Assert.Contains("/sdapi/v1/img2img", exception.Message, StringComparison.Ordinal);
     }
 }

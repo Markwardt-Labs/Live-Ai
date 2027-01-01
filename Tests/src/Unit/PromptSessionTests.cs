@@ -1367,26 +1367,26 @@ public sealed class PromptSessionTests
     public async Task ImageGeneration_OffersTheImageToolWhileTheSessionAllowsItAndTheEnvironmentHasASetup()
     {
         FakeImageGenerator generator = new();
-        libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), generator)).Returns(() => Tool("generate_image"));
+        libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), generator, It.IsAny<bool>())).Returns(() => Tool("generate_image"));
         Library(Tool("read_file"));
         Plain();
-        PromptImageSetup setup = new LocalImageSetup { Models = PromptCapabilityModels.All("checkpoint") };
+        PromptImageSetup setup = new LocalImageSetup { Models = PromptImageModels.All("checkpoint") };
         PromptSession session = Session(Record(), generators: _ => generator, images: setup);
         session.Configuration.IsImageGenerationAllowed = true;
 
         await session.Messages("one");
 
         Served("read_file", "generate_image");
-        libraryTools.Verify(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), generator), Times.Once);
+        libraryTools.Verify(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), generator, It.IsAny<bool>()), Times.Once);
     }
 
     [Fact]
     public async Task ImageGeneration_WithoutTheSwitchOrWithoutASetupInTheEnvironment_OffersNoImageTool()
     {
-        libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>())).Returns(() => Tool("generate_image"));
+        libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>(), It.IsAny<bool>())).Returns(() => Tool("generate_image"));
         Library(Tool("read_file"));
         Plain();
-        PromptImageSetup setup = new LocalImageSetup { Models = PromptCapabilityModels.All("checkpoint") };
+        PromptImageSetup setup = new LocalImageSetup { Models = PromptImageModels.All("checkpoint") };
         PromptSession notAllowed = Session(Record(), generators: _ => new FakeImageGenerator(), images: setup);
         PromptSession noSetup = Session(Record(), generators: _ => new FakeImageGenerator());
         noSetup.Configuration.IsImageGenerationAllowed = true;
@@ -1394,13 +1394,13 @@ public sealed class PromptSessionTests
         await notAllowed.Messages("one");
         await noSetup.Messages("one");
 
-        libraryTools.Verify(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>()), Times.Never);
+        libraryTools.Verify(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>(), It.IsAny<bool>()), Times.Never);
     }
 
     [Fact]
     public async Task ImageGeneration_WithASetupOfTheEnvironmentThatIsNotValid_FailsOnlyTheSessionThatAllowsIt()
     {
-        libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>())).Returns(() => Tool("generate_image"));
+        libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>(), It.IsAny<bool>())).Returns(() => Tool("generate_image"));
         Library(Tool("read_file"));
         Plain();
         PromptImageSetup broken = new OpenAiImageSetup { ApiKey = " " };
@@ -1419,10 +1419,10 @@ public sealed class PromptSessionTests
     public async Task ImageGeneration_SwitchedOffBetweenPrompts_RemovesTheTool()
     {
         FakeImageGenerator first = new();
-        libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>())).Returns(() => Tool("generate_image"));
+        libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>(), It.IsAny<bool>())).Returns(() => Tool("generate_image"));
         Library(Tool("read_file"));
         Plain();
-        PromptImageSetup setup = new LocalImageSetup { Models = PromptCapabilityModels.All("a") };
+        PromptImageSetup setup = new LocalImageSetup { Models = PromptImageModels.All("a") };
         PromptSession session = Session(Record(), generators: _ => first, images: setup);
         session.Configuration.IsImageGenerationAllowed = true;
         await session.Messages("one");
@@ -1430,7 +1430,7 @@ public sealed class PromptSessionTests
         session.Configuration.IsImageGenerationAllowed = false;
         await session.Messages("three");
 
-        libraryTools.Verify(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), first), Times.Once);
+        libraryTools.Verify(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), first, It.IsAny<bool>()), Times.Once);
         toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "generate_image")), It.IsAny<IPromptToolCalls?>()), Times.Once);
         toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "read_file") && !started.Any(tool => tool.Name == "generate_image")), It.IsAny<IPromptToolCalls?>()), Times.Once);
     }

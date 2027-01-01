@@ -133,6 +133,9 @@ internal sealed record PromptSessionRecord
     /// </summary>
     public bool IsImageGenerationAllowed { get; init; }
 
+    /// <inheritdoc cref="IPromptSessionConfiguration.IsImageEditingAllowed" />
+    public bool IsImageEditingAllowed { get; init; }
+
     /// <inheritdoc cref="PromptSessionLink.IsTaskFollowUpAllowed" />
     public bool IsTaskFollowUpAllowed { get; init; }
 
@@ -250,7 +253,7 @@ internal sealed record PromptSessionRecord
     /// </summary>
     /// <returns>The link.</returns>
     public PromptSessionLink ToLink()
-        => new() { Id = Id, LastLoaded = LastLoaded, LastPrompted = LastPrompted, Labels = Labels, IdleRelease = IdleRelease, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, FromEnvironment = FromEnvironment, IsTemporary = IsTemporary, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, Delegation = Delegation, Helpers = Helpers, IsImageGenerationAllowed = IsImageGenerationAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion, Earlier = Earlier, Retired = Retired, Handover = Handover, Since = Since, Received = Received, IsMoved = IsMoved, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, StatusInterval = StatusInterval, IsReceiptConfirmed = IsReceiptConfirmed, Tasks = Tasks, EndedBecause = EndedBecause, Unfinished = Unfinished };
+        => new() { Id = Id, LastLoaded = LastLoaded, LastPrompted = LastPrompted, Labels = Labels, IdleRelease = IdleRelease, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, FromEnvironment = FromEnvironment, IsTemporary = IsTemporary, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, Delegation = Delegation, Helpers = Helpers, IsImageGenerationAllowed = IsImageGenerationAllowed, IsImageEditingAllowed = IsImageEditingAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion, Earlier = Earlier, Retired = Retired, Handover = Handover, Since = Since, Received = Received, IsMoved = IsMoved, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, StatusInterval = StatusInterval, IsReceiptConfirmed = IsReceiptConfirmed, Tasks = Tasks, EndedBecause = EndedBecause, Unfinished = Unfinished };
 
     /// <summary>
     /// Describes the session as one whose current conversation is that of a segment. On another provider the model is still to be chosen.
