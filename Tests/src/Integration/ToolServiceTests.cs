@@ -157,7 +157,7 @@ public sealed class ToolServiceTests : IDisposable
     {
         string project = Directory.CreateDirectory(temp.Combine("project")).FullName;
         await File.WriteAllTextAsync(temp.Combine("outside.txt"), "secret");
-        IPromptSession session = temp.Track(await Service(Claude).Create(new PromptToolServiceOptions { WorkspacePath = project }));
+        await using IPromptSession session = temp.Track(await Service(Claude).Create(new PromptToolServiceOptions { WorkspacePath = project }));
         IStore files = ((PromptSession)session).Files;
 
         await Assert.ThrowsAnyAsync<Exception>(() => files.ReadText(temp.Combine("outside.txt")));

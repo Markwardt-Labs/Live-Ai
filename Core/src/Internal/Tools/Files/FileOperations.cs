@@ -23,9 +23,10 @@ internal interface IFileOperations
     /// <param name="path">The folder to search, as the AI wrote it, or <see langword="null" /> for everything.</param>
     /// <param name="glob">A glob pattern the files must match, as in <see cref="Find" />, or <see langword="null" /> for any.</param>
     /// <param name="ignoreCase">Whether case is ignored.</param>
+    /// <param name="includesIgnored">Whether ignored files, as <see cref="IFolderWalker.Walk" /> says, are searched too.</param>
     /// <param name="cancellation">Cancels the work.</param>
     /// <returns>What the AI is told: the matching lines, or that there are none.</returns>
-    Task<string> Search(IStore store, string pattern, string? path = null, string? glob = null, bool ignoreCase = false, CancellationToken cancellation = default);
+    Task<string> Search(IStore store, string pattern, string? path = null, string? glob = null, bool ignoreCase = false, bool includesIgnored = false, CancellationToken cancellation = default);
 
     /// <summary>
     /// Copies a file, or a folder with everything in it. The caller keeps other changes of the destination away.
@@ -52,9 +53,9 @@ internal sealed class FileOperations(IFileScanner? scanner = null) : IFileOperat
     }
 
     /// <inheritdoc />
-    public async Task<string> Search(IStore store, string pattern, string? path = null, string? glob = null, bool ignoreCase = false, CancellationToken cancellation = default)
+    public async Task<string> Search(IStore store, string pattern, string? path = null, string? glob = null, bool ignoreCase = false, bool includesIgnored = false, CancellationToken cancellation = default)
     {
-        IReadOnlyList<FileMatch> matches = await scanner.Search(store, pattern, (path ?? string.Empty).Cleaned(), glob, ignoreCase, null, cancellation);
+        IReadOnlyList<FileMatch> matches = await scanner.Search(store, pattern, (path ?? string.Empty).Cleaned(), glob, ignoreCase, null, includesIgnored, cancellation);
         return matches.Count == 0 ? "No matches." : string.Join('\n', matches.Select(match => $"{match.Path}:{match.Line}:{match.Text}")) + (matches.Count == scanner.MatchLimit ? $"\n(stopped at {scanner.MatchLimit} matches)" : string.Empty);
     }
 

@@ -25,7 +25,7 @@ public sealed class PromptToolServiceTests
 
     private PromptToolService Subject()
     {
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(session.Object);
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback<PromptSessionLink, CancellationToken>((record, _) => folders.Add(record.WorkingFolder)).Returns(Task.CompletedTask);
         return new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object);
     }
@@ -38,10 +38,24 @@ public sealed class PromptToolServiceTests
     }
 
     [Fact]
+    public async Task Create_ThatCannotOpenTheSession_LeavesNothingStored()
+    {
+        PromptToolService subject = Subject();
+        Guid saved = default;
+        store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback<PromptSessionLink, CancellationToken>((record, _) => saved = record.Id).Returns(Task.CompletedTask);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Throws(new PromptException("taken"));
+
+        await Assert.ThrowsAsync<PromptException>(() => subject.Create(TestModels.Options));
+
+        Assert.NotEqual(default, saved);
+        store.Verify(mock => mock.Delete(saved), Times.Once());
+    }
+
+    [Fact]
     public async Task Create_RecordsWhenTheSessionWasMadeOnTheClockOfTheProvider()
     {
         ManualTime clock = new();
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(session.Object);
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback<PromptSessionLink, CancellationToken>((record, _) => folders.Add(record.WorkingFolder)).Returns(Task.CompletedTask);
 
         await new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object, clock).Create(TestModels.Options);
@@ -125,7 +139,7 @@ public sealed class PromptToolServiceTests
         ManualTime clock = new();
         PromptSessionLink record = Stored() with { LastLoaded = clock.GetUtcNow().AddDays(-3) };
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(session.Object);
 
         await new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object, clock).Load(record.Id.ToString("N"));
 
@@ -138,7 +152,7 @@ public sealed class PromptToolServiceTests
     {
         PromptSessionLink record = Stored();
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Throws(PromptException.NoWorkspace("gone"));
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Throws(PromptException.NoWorkspace("gone"));
 
         await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object).Load(record.Id.ToString("N")));
 
@@ -151,7 +165,7 @@ public sealed class PromptToolServiceTests
         PromptSessionLink record = Stored();
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).ThrowsAsync(new UnauthorizedAccessException("read only"));
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(session.Object);
 
         IPromptSession loaded = await new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object).Load(record.Id.ToString("N"));
 

@@ -6,9 +6,24 @@
 | --- | --- | --- | --- |
 | Workspace | relative paths | disk, the folder of the session | until deleted |
 | Session storage | `.liveai-session` | memory, spilling to files | the session object |
-| Temporary folder | `.liveai-temp` | a real folder outside the workspace | the session object, and an entry goes after it was unused for the retention |
+| Temporary folder | `.liveai-temp` | a real folder outside the workspace, the library's or the application's | the session object, and an entry goes after it was unused for the retention |
 
 Both are mounted into the one path space the file tools see, so copying from one place to another is an operation on paths. The session storage is out of reach of commands, because it is not on disk as files the AI can name, so the AI is told to copy a file out of it before a command uses it. The temporary folder is within their reach.
+
+## Folders the application chooses
+
+`PromptSessionOptions.TempFolder` and `SessionStorageFolder` (and the same on `PromptForkOptions`) put either place in a folder of the application's, such as a mount of the machine the commands run on, outside a workspace that a repository would otherwise pick temporary files up from. They are taken when a session is opened, are not stored, and cannot change while it is open. The library removes what is in them, so `PromptFolderRules` refuses, before anything is made or changed, a folder that is not an existing folder given by a full path (or is a link), that is or holds the top of the file system, the home folder or the system's temporary folder, or that overlaps the workspace, the data folder or the other one, by where links lead; moving the session to a workspace that overlaps one is refused too.
+
+A temporary folder is for one session at a time, since whichever closed first would empty it under the other: a session holds a lock for it until it is closed, and another is refused, in the same program or another of the same user (`ChosenFolderLocks`). The locked file is under the system's temporary folder, named by where the folder is. It is not in the folder, where copying the folder would have to read it, nor in the data folder, which differs between programs. A session storage folder is not guarded, since closing removes only the session's own files.
+
+Removed files cannot be brought back, so the temporary folder also has to be empty, apart from `lost+found` at the top of a file system, unless it holds the mark `.liveai-chosen`. The library writes the mark when the session is opened, writes it again after a command removed it, and deletes it last when the folder was emptied, so a folder that a session left files in (a crash, a file that would not go) is taken again and any other folder with files in it is not. The mark is in the folder, not in the data folder, so it also holds for a program that loads the session with another data folder.
+
+A chosen folder is never made, replaced or removed, since it can be a mount, and nothing is written beside it. A session that could not be opened leaves what is in it. When it is gone, there is no temporary folder (no fallback to the library's own, which commands elsewhere could not reach), or the session storage stays in memory, and that is logged once.
+
+- **Temporary folder:** swept like the library's own, with entries deleted in place, and emptied when the session is closed (a link is removed, not what it leads to).
+- **Session storage folder:** takes the files that do not fit in memory. Closing removes the files the library wrote and nothing else, so what a crashed session left there is the application's to remove.
+
+A branch has the library's own folders unless it is given others, which have to be apart from those of the session it comes from. Helpers, and the branch a single request runs in, share the session's.
 
 ## Session storage: memory first, files behind it
 
@@ -26,7 +41,7 @@ The folder is made on first need, readable by its owner only, and holds a lock f
 
 ## The temporary folder
 
-`.liveai-temp` exists for data that commands produce and read, and for downloads. It is `temp` in the session's folder, so the lock file lies beside it and a command that removes the folder cannot remove the lock. It is made lazily, by a file tool writing into it, the shell starting a command or a download; reading a missing one finds it empty. Every use checks that the folder is there, not that it once was, so one a command removed is made again, and a file or link put in its place is removed (a link is not followed).
+`.liveai-temp` exists for data that commands produce and read, and for downloads. The library's own is `temp` in the session's folder, so the lock file lies beside it and a command that removes the folder cannot remove the lock. It is made lazily, by a file tool writing into it, the shell starting a command or a download; reading a missing one finds it empty. Every use checks that the folder is there, not that it once was, so one a command removed is made again, and a file or link put in its place is removed (a link is not followed).
 
 When the data folder lies inside the workspace (links resolved), or the session's folder cannot be used (not writable, or held by another live object of the same session), the folder is made under `markwardt.liveai-<user>` in the temporary folder of the system, in a folder of its own with its own lock. That shared folder is only used when it is a real folder of this user. Folders that crashed sessions left there are removed on the same terms as those in the data folder.
 

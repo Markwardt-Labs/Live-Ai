@@ -20,7 +20,8 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
     /// <param name="generators">Makes the generator for an image setup, or <see langword="null" /> to make it by the type of the setup.</param>
     /// <param name="environment">The environment the session runs in until it is closed, or <see langword="null" /> for an empty one.</param>
     /// <param name="hold">The lock of the session, which is let go when the session has been closed completely, or <see langword="null" /> for none.</param>
-    public PromptSession(PromptSessionRecord record, string? apiKey, IPromptSessionStore store, IPromptToolService service, IPromptEngine engine, ITurnRunner runner, IPromptToolHost toolHost, IPromptLibraryTools libraryTools, IPromptSessionOpener opener, ILogger? logger = null, TimeProvider? time = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, PromptEnvironment? environment = null, IPromptSessionLock? hold = null)
+    /// <param name="folders">The folders the application chose for the session, or <see langword="null" /> for none.</param>
+    public PromptSession(PromptSessionRecord record, string? apiKey, IPromptSessionStore store, IPromptToolService service, IPromptEngine engine, ITurnRunner runner, IPromptToolHost toolHost, IPromptLibraryTools libraryTools, IPromptSessionOpener opener, ILogger? logger = null, TimeProvider? time = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, PromptEnvironment? environment = null, IPromptSessionLock? hold = null, PromptSessionFolders? folders = null)
     {
         Id = record.Id.ToString("N");
         Time = time ?? TimeProvider.System;
@@ -40,7 +41,10 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         links = new PromptLinkWriter(record, current, store, settings.Snapshot, message => log.StorageProblem(Id, message));
         route = new PromptProviderRoute(new PromptRoute(engine, service, apiKey, record.Setup.AccountFolder), Time);
         model = Describe(record);
-        files = new PromptSessionFiles(record.WorkingFolder, new StoragePool(Time, record.Storage, store.GetStorageFolder(record.Id), message => log.StorageProblem(Id, message)), libraryTools.SessionName, libraryTools.TempName, store => new ElsewhereStore(store, () => this.environment.FileToolCommand, starter, this.environment.CommandVariables));
+        this.folders = folders;
+        folderRules = new PromptFolderRules(store.DataFolder);
+        settings.UseFolders(folders);
+        files = new PromptSessionFiles(record.WorkingFolder, new StoragePool(Time, record.Storage, store.GetStorageFolder(record.Id), message => log.StorageProblem(Id, message), folders?.SessionStorage), libraryTools.SessionName, libraryTools.TempName, (workspace, temp) => this.environment.FileToolCommand is { } command ? new FileProgram(workspace, command, starter, this.environment.CommandVariables, temp) : null, folders?.Temp);
         Workspace = new CurrentStore(() => Files);
         storageName = libraryTools.SessionName;
         historyDue = record.Earlier.Count > 0;
@@ -78,6 +82,10 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
     private readonly ITurnRunner runner;
 
     private readonly IPromptSessionOpener opener;
+
+    private readonly PromptSessionFolders? folders;
+
+    private readonly IPromptFolderRules folderRules;
 
     private readonly PromptEnvironment environment;
 
@@ -138,6 +146,9 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
     private volatile bool hasWritten;
 
     private bool historyDue;
+
+    // The history is written with and without a turn, and an older one is not to be written over a newer one.
+    private readonly SemaphoreSlim writingHistory = new(1, 1);
 
     private string? turnText;
 
@@ -267,8 +278,8 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
 
     private IPromptEngine Engine => route.Current.Engine;
 
-    // A helper works in the storage of the session it helps, which may have a history of its own there.
-    private string HistoryName => isHelper ? $"history-{Id}.md" : "history.md";
+    // A helper and a request in a fork work in the storage of the session, which may have a history of its own there.
+    private string HistoryName => files.IsBorrowed ? $"history-{Id}.md" : "history.md";
 
     private bool Stale
     {
@@ -1122,6 +1133,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
     {
         PromptException.ThrowIfClosed(Closing);
         string? workspace = Workspaced(options.WorkspacePath);
+        PromptSessionFolders? own = folderRules.Check(options.TempFolder, options.SessionStorageFolder, [.. new[] { links.Current.WorkingFolder, workspace, folders?.Temp, folders?.SessionStorage }.OfType<string>()]);
         using IDisposable pending = forks.Begin();
         DateTimeOffset started;
 
@@ -1130,7 +1142,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
             started = turnStarted ?? Time.GetUtcNow();
         }
 
-        IPromptSession fork = await Branch(options.At, cancellation, !options.SkipRunning, before: options.SkipRunning ? started : null);
+        IPromptSession fork = await Branch(options.At, cancellation, !options.SkipRunning, before: options.SkipRunning ? started : null, own: own);
 
         if (workspace is null)
         {
@@ -1146,6 +1158,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         }
         catch
         {
+            made.Abandon();
             await Discard(made, made.route.Current.Service);
             throw;
         }
@@ -1243,6 +1256,12 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         ToolCallScope.Waits();
         PromptException.ThrowIfClosed(Closing);
         string? workspace = Workspaced(workspacePath);
+
+        if (folders is not null && workspace is not null)
+        {
+            folderRules.CheckWorkspace(folders, workspace);
+        }
+
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, closing.Token);
         await turn.WaitAsync(linked.Token);
 
@@ -1405,6 +1424,12 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
             }
         }
     }
+
+    /// <summary>
+    /// Makes closing leave what is in the folders the application chose, for a session that is closed because it could not be opened.
+    /// </summary>
+    public void Abandon()
+        => files.Abandon();
 
     /// <inheritdoc />
     public void Dispose()
@@ -1683,10 +1708,15 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
 
     private async IAsyncEnumerable<PromptEvent> Apart(PromptRun run, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
+        // The copy of the conversation may speak of the history file, which a session that was just loaded has yet to write.
+        await WriteHistory(cancellation);
         PromptSession fork = Own(await Branch(null, cancellation, false, temporary: true));
 
         try
         {
+            // The request is part of the session's work, so it sees the files of it, as a helper does.
+            await fork.files.Borrow(files.Share());
+
             await foreach (PromptEvent forked in fork.Direct(run with { Mode = PromptRequestMode.Direct }, cancellation))
             {
                 yield return forked;
@@ -2010,33 +2040,53 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
     // The session storage does not outlive the session object, so what a moved session can look up is written again when it is loaded.
     private async Task WriteHistory(CancellationToken cancellation = default)
     {
-        PromptSessionRecord record;
-
-        lock (gate)
+        // Only a wait can be cancelled, so that what has nothing to write does not fail where it did not before.
+        if (!await writingHistory.WaitAsync(0, CancellationToken.None))
         {
-            if (!historyDue)
-            {
-                return;
-            }
-
-            record = links.Current;
+            await writingHistory.WaitAsync(cancellation);
         }
+
 
         try
         {
-            List<PromptHistoryEntry> entries = await ReadSegments(record, route.Current, 0, null, cancellation).ToListAsync(cancellation);
-            entries.Reverse();
-            await files.Session.WriteText(HistoryName, handover.Document(entries), cancellation);
-        }
-        catch (Exception exception) when (exception is IOException or PromptException)
-        {
-            // The handover still says what matters most.
-            log.StorageProblem(Id, $"The history of the session could not be written: {exception.Message}");
-        }
+            PromptSessionRecord record;
 
-        lock (gate)
+            lock (gate)
+            {
+                if (!historyDue)
+                {
+                    return;
+                }
+
+                // Before the writing, so that one that becomes due meanwhile is written as well.
+                historyDue = false;
+                record = links.Current;
+            }
+
+            try
+            {
+                List<PromptHistoryEntry> entries = await ReadSegments(record, route.Current, 0, null, cancellation).ToListAsync(cancellation);
+                entries.Reverse();
+                await files.Session.WriteText(HistoryName, handover.Document(entries), cancellation);
+            }
+            catch (Exception exception) when (exception is IOException or PromptException)
+            {
+                // The handover still says what matters most.
+                log.StorageProblem(Id, $"The history of the session could not be written: {exception.Message}");
+            }
+            catch
+            {
+                lock (gate)
+                {
+                    historyDue = true;
+                }
+
+                throw;
+            }
+        }
+        finally
         {
-            historyDue = false;
+            writingHistory.Release();
         }
     }
 
@@ -2370,7 +2420,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         return live;
     }
 
-    private async Task<IPromptSession> Branch(PromptHistoryPoint? at, CancellationToken cancellation = default, bool exclusive = true, PromptHelperRoute? onto = null, bool temporary = false, DateTimeOffset? before = null)
+    private async Task<IPromptSession> Branch(PromptHistoryPoint? at, CancellationToken cancellation = default, bool exclusive = true, PromptHelperRoute? onto = null, bool temporary = false, DateTimeOffset? before = null, PromptSessionFolders? own = null)
     {
         PromptException.ThrowIfClosed(Disposed);
 
@@ -2423,6 +2473,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
             string folder = source.WorkspacePath ?? store.GetWorkspaceFolder(id);
             IPromptSession fork;
             IPromptSessionLock locked = await store.Locks.Take(id, false, linked.Token);
+            bool isStored = false;
 
             try
             {
@@ -2433,10 +2484,24 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
                 PromptSessionLink link = basis.ToLink() with { Id = id, LastLoaded = Time.GetUtcNow(), WorkingFolder = folder, AiSessionId = branch.AiSessionId, ForkedFrom = branch.ForkedFrom, ForkedAt = branch.ForkedAt, Earlier = earlier, Retired = [], Unfinished = null, IsTemporary = temporary, Tasks = [.. basis.Tasks.Where(task => task.State != PromptStoredTaskState.Running)] };
                 link = onto is null ? link : link with { Setup = onto.Setup, FromEnvironment = onto.FromEnvironment };
                 await store.Save(link, linked.Token);
-                fork = opener.Open(link, held.Service, held.Engine, held.ApiKey, locked, environment);
+                isStored = true;
+                fork = opener.Open(link, held.Service, held.Engine, held.ApiKey, locked, environment, own);
             }
             catch
             {
+                // A branch that could not be opened is not to stay behind, where nobody knows of it.
+                if (isStored)
+                {
+                    try
+                    {
+                        await store.Delete(id);
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        log.StorageProblem(Id, $"The branch that could not be opened stays stored: {exception.Message}");
+                    }
+                }
+
                 if (source.WorkspacePath is null)
                 {
                     RemoveFolder(folder);
@@ -2799,7 +2864,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
 
     private async Task RemoveHistory()
     {
-        if (!isHelper)
+        if (!files.IsBorrowed)
         {
             return;
         }

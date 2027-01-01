@@ -21,7 +21,7 @@ public sealed record PromptToolCommand
     public required string Command { get; init; }
 
     /// <summary>
-    /// Gets the temporary folder of the session on this computer, which is outside the workspace, or <see langword="null" /> when there is none. The AI is told to find it in the environment variable <c>LIVEAI_TEMP</c>, so a starter that runs commands elsewhere makes the folder available there (a mount, for example) and sets the variable to its path there; one that runs them on this computer sets it to this path.
+    /// Gets the temporary folder of the session on this computer, which is outside the workspace (the library's own, or the one the application chose), or <see langword="null" /> when there is none. The AI is told to find it in the environment variable <c>LIVEAI_TEMP</c>, so a starter that runs commands elsewhere makes the folder available there (a mount, for example) and sets the variable to its path there; one that runs them on this computer sets it to this path.
     /// </summary>
     public string? TempFolder { get; init; }
 

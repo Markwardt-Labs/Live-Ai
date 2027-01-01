@@ -6,6 +6,16 @@ namespace Markwardt.LiveAi;
 public sealed record PromptSessionOptions
 {
     /// <summary>
+    /// Gets the folder that is the temporary folder of the session (<see cref="IPromptSessionTransientConfiguration.TempFolder" />). It is taken when a session is opened and cannot be applied to one that is open.
+    /// </summary>
+    public string? TempFolder { get; init; }
+
+    /// <summary>
+    /// Gets the folder the session storage moves to when it outgrows memory (<see cref="IPromptSessionTransientConfiguration.SessionStorageFolder" />). It is taken when a session is opened and cannot be applied to one that is open.
+    /// </summary>
+    public string? SessionStorageFolder { get; init; }
+
+    /// <summary>
     /// Gets which model runs (<see cref="IPromptSessionConfiguration.Model" />).
     /// </summary>
     public PromptModelTarget? Model { get; init; }

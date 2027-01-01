@@ -24,10 +24,11 @@ internal interface IFileProgram
     /// <param name="glob">A glob pattern the files must match, or <see langword="null" /> for any.</param>
     /// <param name="ignoreCase">Whether case is ignored.</param>
     /// <param name="without">Paths that are left out with everything in them.</param>
+    /// <param name="includesIgnored">Whether ignored files are searched too.</param>
     /// <param name="cancellation">Cancels the work and ends the program.</param>
     /// <returns>The lines, whose paths are only to be shown and not to be opened.</returns>
     /// <exception cref="IOException">The program does not work, among other reasons.</exception>
-    Task<IReadOnlyList<FileMatch>> Search(string pattern, string directory, string? glob, bool ignoreCase, IReadOnlyList<string> without, CancellationToken cancellation = default);
+    Task<IReadOnlyList<FileMatch>> Search(string pattern, string directory, string? glob, bool ignoreCase, IReadOnlyList<string> without, bool includesIgnored = false, CancellationToken cancellation = default);
 
     /// <summary>
     /// Lists everything below a folder.
@@ -54,7 +55,8 @@ internal interface IFileProgram
 /// <param name="command">The command line of the program.</param>
 /// <param name="starter">Gives what starts it, or <see langword="null" /> to start it here.</param>
 /// <param name="variables">What the application sets or removes for it, or <see langword="null" /> for nothing.</param>
-internal sealed class FileProgram(DiskStore workspace, string command, Func<IToolProcessStarter?>? starter = null, IReadOnlyDictionary<string, string?>? variables = null) : IFileProgram
+/// <param name="temp">Gives the temporary folder as it is seen here when the program is to work in it too, or <see langword="null" /> when it is not. The program finds it in <c>LIVEAI_TEMP</c>, as commands do.</param>
+internal sealed class FileProgram(DiskStore workspace, string command, Func<IToolProcessStarter?>? starter = null, IReadOnlyDictionary<string, string?>? variables = null, Func<string?>? temp = null) : IFileProgram
 {
     private readonly ShellProcess shell = new(starter, variables);
 
@@ -97,8 +99,8 @@ internal sealed class FileProgram(DiskStore workspace, string command, Func<IToo
         => Whole((await Run(Request(FileRequestKind.Find, directory) with { Pattern = pattern, Without = without }, cancellation)).Paths, path => path is not null);
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<FileMatch>> Search(string pattern, string directory, string? glob, bool ignoreCase, IReadOnlyList<string> without, CancellationToken cancellation = default)
-        => Whole((await Run(Request(FileRequestKind.Search, directory) with { Pattern = pattern, Glob = glob, IgnoreCase = ignoreCase, Without = without }, cancellation)).Matches, match => match is { Path: not null, Text: not null });
+    public async Task<IReadOnlyList<FileMatch>> Search(string pattern, string directory, string? glob, bool ignoreCase, IReadOnlyList<string> without, bool includesIgnored = false, CancellationToken cancellation = default)
+        => Whole((await Run(Request(FileRequestKind.Search, directory) with { Pattern = pattern, Glob = glob, IgnoreCase = ignoreCase, IncludesIgnored = includesIgnored, Without = without }, cancellation)).Matches, match => match is { Path: not null, Text: not null });
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<StoreEntry>> List(string directory, CancellationToken cancellation = default)
@@ -106,10 +108,14 @@ internal sealed class FileProgram(DiskStore workspace, string command, Func<IToo
 
     /// <inheritdoc />
     public async Task Copy(string from, string to, CancellationToken cancellation = default)
-        => await Run(Request(FileRequestKind.Copy, from) with { To = to }, cancellation);
+        => await Run(Request(FileRequestKind.Copy, from, to), cancellation);
 
-    private FileRequest Request(FileRequestKind kind, string path)
-        => new() { Kind = kind, Folders = [.. workspace.Names.Select(name => name.Replace(Path.DirectorySeparatorChar, '/'))], IsSandboxed = workspace.IsSandboxed, Path = path };
+    private FileRequest Request(FileRequestKind kind, string path, string? to = null)
+        => new() { Kind = kind, Folders = [.. workspace.Names.Select(name => name.Replace(Path.DirectorySeparatorChar, '/'))], IsSandboxed = workspace.IsSandboxed, Path = path, To = to, Temp = temp?.Invoke() is not null && (IsTemp(path) || to is not null && IsTemp(to)) ? PromptStorageNames.Temp : null };
+
+    // The workspace has no such path of its own, since the temporary folder hides what is there under its name.
+    private bool IsTemp(string path)
+        => path == PromptStorageNames.Temp || path.StartsWith(PromptStorageNames.Temp + "/", StringComparison.Ordinal);
 
     // An application may join such a path to a folder of its own.
     private bool IsBelow(string path)
@@ -202,7 +208,7 @@ internal sealed class FileProgram(DiskStore workspace, string command, Func<IToo
 
         try
         {
-            running = shell.Start(workspace.Folder, command, workspace.Folder, null, true);
+            running = shell.Start(workspace.Folder, command, workspace.Folder, temp?.Invoke(), true);
             channel = new FileChannel(running.Process.StandardOutput.BaseStream, running.Process.StandardInput.BaseStream);
             _ = running.Process.StandardError;
             return running;

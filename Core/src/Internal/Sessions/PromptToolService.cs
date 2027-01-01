@@ -150,6 +150,8 @@ internal sealed class PromptToolService : IPromptToolService
 
     private readonly SemaphoreSlim listing = new(1, 1);
 
+    private IPromptFolderRules FolderRules => field ??= new PromptFolderRules(store.DataFolder);
+
     /// <summary>
     /// Gets or sets how long a list of models is kept.
     /// </summary>
@@ -180,9 +182,11 @@ internal sealed class PromptToolService : IPromptToolService
             throw PromptException.NoWorkspace(workspacePath);
         }
 
+        PromptSessionFolders? folders = FolderRules.Check(options?.Given?.TempFolder, options?.Given?.SessionStorageFolder, [workspace ?? folder]);
         PromptSessionLink link = new PromptSessionLink() { Id = id, LastLoaded = time.GetUtcNow(), Provider = engine.Provider, WorkingFolder = workspace ?? folder, WorkspacePath = workspace, Setup = options?.Setup, FromEnvironment = options?.FromEnvironment ?? PromptEnvironmentParts.None, IsTemporary = options?.IsTemporary == true }.With(options?.Given);
 
         IPromptSessionLock hold = await store.Locks.Take(id, false, cancellation);
+        bool isStored = false;
 
         try
         {
@@ -192,12 +196,19 @@ internal sealed class PromptToolService : IPromptToolService
             }
 
             await store.Save(link, cancellation);
-            IPromptSession session = opener.Open(link, this, engine, apiKey, hold, options?.Environment);
-            Give(session, options?.Given);
+            isStored = true;
+            IPromptSession session = opener.Open(link, this, engine, apiKey, hold, options?.Environment, folders);
+            await GiveOrClose(session, options?.Given);
             return session;
         }
         catch
         {
+            // A session that could not be opened is not to stay behind, where nobody knows of it.
+            if (isStored)
+            {
+                await Forget(id);
+            }
+
             if (workspace is null)
             {
                 RemoveFolder(id, folder);
@@ -225,6 +236,7 @@ internal sealed class PromptToolService : IPromptToolService
             }
 
             opener.Check(options?.Given, record);
+            PromptSessionFolders? folders = FolderRules.Check(options?.Given?.TempFolder, options?.Given?.SessionStorageFolder, [options?.WorkspacePath is { } moved ? Path.GetFullPath(moved) : record.WorkingFolder]);
 
             if (options?.WorkspacePath is { } workspace)
             {
@@ -237,8 +249,8 @@ internal sealed class PromptToolService : IPromptToolService
             }
 
             record = record.With(options?.Given) with { LastLoaded = time.GetUtcNow() };
-            IPromptSession session = opener.Open(record, this, engine, options?.ApiKey, hold, options?.Environment);
-            Give(session, options?.Given);
+            IPromptSession session = opener.Open(record, this, engine, options?.ApiKey, hold, options?.Environment, folders);
+            await GiveOrClose(session, options?.Given);
 
             try
             {
@@ -250,6 +262,8 @@ internal sealed class PromptToolService : IPromptToolService
             }
             catch
             {
+                (session as PromptSession)?.Abandon();
+
                 // It lets go of the lock when it is closed.
                 await session.DisposeAsync();
                 throw;
@@ -582,11 +596,38 @@ internal sealed class PromptToolService : IPromptToolService
     }
 
     // What is stored of them is in the link already, which leaves what is plugged into the object.
+    private async Task GiveOrClose(IPromptSession session, PromptSessionOptions? given)
+    {
+        try
+        {
+            Give(session, given);
+        }
+        catch
+        {
+            (session as PromptSession)?.Abandon();
+            await session.DisposeAsync();
+            throw;
+        }
+    }
+
+    private async Task Forget(Guid id)
+    {
+        try
+        {
+            await store.Delete(id);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            log.StorageProblem(id.ToString("N"), $"The session that could not be opened stays stored: {exception.Message}");
+        }
+    }
+
     private void Give(IPromptSession session, PromptSessionOptions? given)
     {
         if (given is not null)
         {
-            session.Apply(given);
+            // The folders are what the session was opened with.
+            session.Apply(given with { TempFolder = null, SessionStorageFolder = null });
         }
     }
 

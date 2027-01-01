@@ -410,6 +410,7 @@ public sealed class Prompter : IPrompter
 
         if (isDisposed)
         {
+            (session as PromptSession)?.Abandon();
             await session.DisposeAsync();
             throw Closed();
         }
@@ -537,7 +538,7 @@ public sealed class Prompter : IPrompter
 
         // What the stored setup lacks to run does not matter to one that is switched before its first prompt.
         PromptHelperRoute before = isSwitched ? Route(stored, link.FromEnvironment) : route;
-        IPromptSession session = await Opened(before.Service.Load(id, new PromptToolServiceOptions { ApiKey = before.ApiKey, Environment = environment, Given = isSwitched ? null : options, WorkspacePath = workspace }, cancellation));
+        IPromptSession session = await Opened(before.Service.Load(id, new PromptToolServiceOptions { ApiKey = before.ApiKey, Environment = environment, Given = isSwitched ? new PromptSessionOptions { TempFolder = options?.TempFolder, SessionStorageFolder = options?.SessionStorageFolder } : options, WorkspacePath = workspace }, cancellation));
 
         if (isSwitched)
         {
@@ -546,10 +547,11 @@ public sealed class Prompter : IPrompter
                 await ((PromptSession)session).Switch(route, cancellation);
 
                 // After it, since a switch to another provider gives up a model that is named.
-                session.Apply(options ?? new());
+                session.Apply((options ?? new()) with { TempFolder = null, SessionStorageFolder = null });
             }
             catch
             {
+                ((PromptSession)session).Abandon();
                 await session.DisposeAsync();
                 throw;
             }

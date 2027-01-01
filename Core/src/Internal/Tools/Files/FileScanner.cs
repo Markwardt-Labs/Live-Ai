@@ -35,9 +35,10 @@ internal interface IFileScanner
     /// <param name="glob">A glob pattern the files must match, as in <see cref="Find" />, or <see langword="null" /> for any.</param>
     /// <param name="ignoreCase">Whether case is ignored.</param>
     /// <param name="without">Paths that are left out with everything in them, or <see langword="null" /> for none.</param>
+    /// <param name="includesIgnored">Whether ignored files, as <see cref="IFolderWalker.Walk" /> says, are searched too.</param>
     /// <param name="cancellation">Cancels the work.</param>
     /// <returns>The lines, by file in the order of <see cref="WalkOrder" />, up to <see cref="MatchLimit" />.</returns>
-    Task<IReadOnlyList<FileMatch>> Search(IStore store, string pattern, string directory, string? glob = null, bool ignoreCase = false, IReadOnlyList<string>? without = null, CancellationToken cancellation = default);
+    Task<IReadOnlyList<FileMatch>> Search(IStore store, string pattern, string directory, string? glob = null, bool ignoreCase = false, IReadOnlyList<string>? without = null, bool includesIgnored = false, CancellationToken cancellation = default);
 }
 
 /// <inheritdoc />
@@ -65,7 +66,7 @@ internal sealed class FileScanner(IBoundedReader? reader = null, IFolderWalker? 
         Func<string, bool> isWanted = Glob(pattern);
         List<string> found = [];
 
-        await foreach (string file in walker.Walk(store, directory, without, cancellation))
+        await foreach (string file in walker.Walk(store, directory, without, false, cancellation))
         {
             if (isWanted(file))
             {
@@ -82,13 +83,13 @@ internal sealed class FileScanner(IBoundedReader? reader = null, IFolderWalker? 
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<FileMatch>> Search(IStore store, string pattern, string directory, string? glob = null, bool ignoreCase = false, IReadOnlyList<string>? without = null, CancellationToken cancellation = default)
+    public async Task<IReadOnlyList<FileMatch>> Search(IStore store, string pattern, string directory, string? glob = null, bool ignoreCase = false, IReadOnlyList<string>? without = null, bool includesIgnored = false, CancellationToken cancellation = default)
     {
         Regex expression = new(pattern, ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None, timeout);
         Func<string, bool>? isWanted = glob is null ? null : Glob(glob);
         List<FileMatch> matches = [];
 
-        await foreach (string file in walker.Walk(store, directory, without, cancellation))
+        await foreach (string file in walker.Walk(store, directory, without, !includesIgnored, cancellation))
         {
             if (isWanted?.Invoke(file) == false)
             {

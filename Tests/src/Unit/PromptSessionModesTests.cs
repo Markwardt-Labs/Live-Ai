@@ -486,7 +486,7 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session("origin");
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(Session());
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(Session());
         provider.Setup(mock => mock.Delete(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new UnauthorizedAccessException("no"));
         Answers("quick", () => Replying("answer"));
 
@@ -743,7 +743,7 @@ public sealed class PromptSessionModesTests
         PromptSession session = Session("origin");
         PromptSession fork = Session();
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(fork);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(fork);
         Answers("side question", () => Replying("side answer"));
         Recorder<PromptEvent> recorder = new();
         recorder.Watch(session);
@@ -758,11 +758,61 @@ public sealed class PromptSessionModesTests
     }
 
     [Fact]
+    public async Task AForkRequest_WorksWithTheSessionStorageOfTheSession()
+    {
+        libraryTools.SetupGet(mock => mock.SessionName).Returns(".liveai-session");
+        libraryTools.SetupGet(mock => mock.TempName).Returns(".liveai-temp");
+        PromptSession session = Session("origin");
+        PromptSession fork = Session();
+        engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(fork);
+        await session.Workspace.WriteText(".liveai-session/note.txt", "noted");
+        string? seen = null;
+
+        async IAsyncEnumerable<PromptEngineEvent> Reading()
+        {
+            seen = await fork.Workspace.ReadText(".liveai-session/note.txt");
+
+            await foreach (PromptEngineEvent reported in Replying("answer"))
+            {
+                yield return reported;
+            }
+        }
+
+        Answers("side question", Reading);
+
+        await session.Request("side question", new PromptRequestOptions { Mode = PromptRequestMode.Fork });
+
+        Assert.Equal("noted", seen);
+        Assert.Equal("noted", await session.Workspace.ReadText(".liveai-session/note.txt"));
+    }
+
+    [Fact]
+    public async Task AFork_ThatCannotBeMoved_LeavesTheTemporaryFolderItWasGivenAsItWas()
+    {
+        using TempFolder temp = new();
+        string chosen = Directory.CreateDirectory(temp.Combine("chosen")).FullName;
+        string moved = Directory.CreateDirectory(temp.Combine("moved")).FullName;
+        PromptSession session = Session("origin");
+        PromptSession fork = new(new PromptSessionRecordBuilder { AiSessionId = "copy" }.Build(engine.Object), null, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, folders: new PromptSessionFolders(chosen, null));
+        string left = Path.Combine(chosen, "left.txt");
+        File.WriteAllText(left, "x");
+        engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { AiSessionId = "copy" });
+        engine.Setup(mock => mock.HasSession(It.IsAny<string>())).Returns(true);
+        engine.Setup(mock => mock.MoveSession(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new PromptException("cannot move"));
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(fork);
+
+        await Assert.ThrowsAsync<PromptException>(() => session.Fork(new PromptForkOptions { TempFolder = chosen, WorkspacePath = moved }));
+
+        Assert.True(File.Exists(left));
+    }
+
+    [Fact]
     public async Task AForkRequest_CanBeAskedWhileTheMainSessionIsWorkingAndWhileItIsResponding()
     {
         PromptSession session = Session("origin");
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
-        opener.SetupSequence(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(Session()).Returns(Session());
+        opener.SetupSequence(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(Session()).Returns(Session());
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int started = 0;
         Answers("work", () => Blocked(release.Task, () => Interlocked.Increment(ref started)));

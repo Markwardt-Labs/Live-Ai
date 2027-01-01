@@ -12,7 +12,16 @@ public sealed class FakePromptSession : IPromptSession
     /// <param name="time">The clock the session's prompt times run on, or <see langword="null" /> for the system's. Give a <see cref="TimeProvider" /> that the test controls to test code that waits without waiting.</param>
     /// <param name="provider">The provider the session reports that it runs on.</param>
     public FakePromptSession(string? apiKey = null, TimeProvider? time = null, PromptProvider provider = PromptProvider.Claude)
+        : this(apiKey, time, provider, null)
     {
+    }
+
+    // A request in a fork works with the session storage and the temporary folder of the session it forks, which clears them.
+    private FakePromptSession(string? apiKey, TimeProvider? time, PromptProvider provider, FakePromptSession? lender)
+    {
+        sessionStore = lender?.sessionStore ?? new MemoryStore();
+        tempStore = lender?.tempStore ?? new MemoryStore();
+        isBorrowing = lender is not null;
         this.time = time ?? TimeProvider.System;
         ApiKey = apiKey;
         Provider = provider;
@@ -130,9 +139,18 @@ public sealed class FakePromptSession : IPromptSession
 
     private readonly IProviderDefinition.IFactory definitions = new IProviderDefinition.Factory();
 
-    private readonly IStore sessionStore = new MemoryStore();
+    private readonly IStore sessionStore;
 
-    private readonly IStore tempStore = new MemoryStore();
+    private readonly IStore tempStore;
+
+    private readonly bool isBorrowing;
+
+    private readonly PromptFolderRules folderRules = new(null);
+
+    /// <summary>
+    /// Gets which session holds each temporary folder, shared with its branches and the prompter that keeps it.
+    /// </summary>
+    internal ConcurrentDictionary<string, FakePromptSession> TempFolders { get; init; } = new(StringComparer.Ordinal);
 
     /// <inheritdoc />
     public string Id { get; private set; }
@@ -769,24 +787,53 @@ public sealed class FakePromptSession : IPromptSession
     {
         PromptException.ThrowIfClosed(IsClosing);
         string? workspace = Workspaced(options?.WorkspacePath);
+        PromptSessionFolders? own = folderRules.Check(options?.TempFolder, options?.SessionStorageFolder, [.. new[] { givenWorkspace ? WorkspacePath : null, workspace, settings.TempFolder, settings.SessionStorageFolder }.OfType<string>()]);
+        CheckFree(own?.Temp);
         using IDisposable pending = forks.Begin();
 
         if (options?.SkipRunning == true)
         {
             cancellation.ThrowIfCancellationRequested();
-            return Branch(options.At, workspace);
+            return Placed(Branch(options.At, workspace), own);
         }
 
         await TakeTurn(cancellation);
 
         try
         {
-            return Branch(options?.At, workspace);
+            return Placed(Branch(options?.At, workspace), own);
         }
         finally
         {
             turn.Release();
         }
+    }
+
+    private FakePromptSession Placed(FakePromptSession fork, PromptSessionFolders? own)
+    {
+        fork.Take(own);
+        return fork;
+    }
+
+    // A temporary folder is for one session at a time.
+    private void CheckFree(string? temp)
+    {
+        if (temp is not null && TempFolders.TryGetValue(temp, out FakePromptSession? holder) && !holder.IsDisposed)
+        {
+            throw new PromptException(PromptFailureKind.Configuration, $"The folder '{temp}' cannot be used for the session: another session uses it as its temporary folder.", "bad_folder");
+        }
+    }
+
+    private void Take(PromptSessionFolders? folders)
+    {
+        CheckFree(folders?.Temp);
+
+        if (folders?.Temp is { } temp)
+        {
+            TempFolders[temp] = this;
+        }
+
+        settings.UseFolders(folders);
     }
 
     private string? Workspaced(string? path)
@@ -802,7 +849,7 @@ public sealed class FakePromptSession : IPromptSession
         lock (gate)
         {
             PromptException.ThrowIfClosed(disposed);
-            fork = Copy(new FakePromptSession(ApiKey, time, Provider) { Environment = Environment, Places = Places });
+            fork = Copy(new FakePromptSession(ApiKey, time, Provider) { Environment = Environment, Places = Places, TempFolders = TempFolders });
 
             if (at is { } point)
             {
@@ -844,6 +891,11 @@ public sealed class FakePromptSession : IPromptSession
     {
         PromptException.ThrowIfClosed(IsClosing);
         string? workspace = Workspaced(workspacePath);
+        if (workspace is not null)
+        {
+            CheckWorkspace(workspace);
+        }
+
         await TakeTurn(cancellation);
 
         try
@@ -971,7 +1023,7 @@ public sealed class FakePromptSession : IPromptSession
     {
         lock (gate)
         {
-            FakePromptSession resumed = Copy(new(apiKey, time, Provider) { Id = Id, Environment = Environment, Places = Places, unfinished = noted, noted = noted });
+            FakePromptSession resumed = Copy(new(apiKey, time, Provider) { Id = Id, Environment = Environment, Places = Places, TempFolders = TempFolders, unfinished = noted, noted = noted });
 
             // What the application plugged into the session object is not stored with a session.
             resumed.Transient.Tools.Clear();
@@ -1052,12 +1104,35 @@ public sealed class FakePromptSession : IPromptSession
 
     private async Task ClearStorage()
     {
-        foreach (IStore store in new[] { sessionStore, tempStore })
+        foreach (IStore store in isBorrowing ? [] : new[] { sessionStore, tempStore })
         {
             foreach (StoreEntry entry in await store.List(string.Empty).ToListAsync())
             {
                 await store.Delete(entry.Path);
             }
+        }
+    }
+
+    /// <summary>
+    /// Takes what the session is opened with.
+    /// </summary>
+    /// <param name="options">The options, or <see langword="null" /> for none.</param>
+    internal void Open(PromptSessionOptions? options)
+    {
+        PromptSessionOptions given = options ?? new();
+        UseFolders(given.TempFolder, given.SessionStorageFolder);
+        Apply(given with { TempFolder = null, SessionStorageFolder = null });
+    }
+
+    /// <summary>
+    /// Refuses a workspace that the chosen folders of the session do not stay apart from.
+    /// </summary>
+    /// <param name="workspace">The full path of the folder.</param>
+    internal void CheckWorkspace(string workspace)
+    {
+        if (settings.TempFolder is not null || settings.SessionStorageFolder is not null)
+        {
+            folderRules.CheckWorkspace(new PromptSessionFolders(settings.TempFolder, settings.SessionStorageFolder), workspace);
         }
     }
 
@@ -1073,6 +1148,10 @@ public sealed class FakePromptSession : IPromptSession
             givenWorkspace = workspace is not null;
         }
     }
+
+    // The fake makes no files, so the folders are only checked and noted.
+    private void UseFolders(string? temp, string? sessionStorage)
+        => Take(folderRules.Check(temp, sessionStorage, givenWorkspace ? [WorkspacePath!] : []));
 
     private JsonElement Arguments(string text)
     {
@@ -1462,7 +1541,7 @@ public sealed class FakePromptSession : IPromptSession
 
         lock (gate)
         {
-            return Apart(run, Copy(new FakePromptSession(ApiKey, time, Provider) { Environment = Environment, Places = Places, IsTemporary = true }), forks.Begin(), stopping.Token, cancellation);
+            return Apart(run, Copy(new FakePromptSession(ApiKey, time, Provider, this) { Environment = Environment, Places = Places, IsTemporary = true }), forks.Begin(), stopping.Token, cancellation);
         }
     }
 

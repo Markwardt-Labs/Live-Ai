@@ -1,14 +1,23 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The temporary folder of the session as the AI's file tools see it: a sandbox on the folder, so that no link leads out of it, which makes the folder again for whatever writes into it, reads a missing one as empty and tells it what is used.
+/// The temporary folder of the session as the AI's file tools see it: a sandbox on the folder, so that no link leads out of it, which makes the folder again for whatever writes into it (unless the application chose it), reads a missing one as empty and tells it what is used. Where the application chose the folder and its commands run elsewhere, what looks through or copies many files is done there.
 /// </summary>
 /// <param name="temp">The temporary folder of the session.</param>
-internal sealed class SessionTempStore(ISessionTemp temp) : IStore, IStoreTransfer, IDiskBacked, IPathIdentity
+/// <param name="name">The first part of a path in the folder as the AI writes it.</param>
+/// <param name="program">Gives the program that works on the files where the commands run, or <see langword="null" /> when there is none.</param>
+internal sealed class SessionTempStore(ISessionTemp temp, string? name = null, Func<IFileProgram?>? program = null) : IStore, IStoreTransfer, IDiskBacked, IPathIdentity, IElsewhere
 {
+    private readonly string name = name ?? PromptStorageNames.Temp;
+
     /// <inheritdoc />
     public IAsyncEnumerable<StoreEntry> List(string directory, bool recursive = false, CancellationToken cancellation = default)
     {
+        if (recursive && Locate(directory) is { } part)
+        {
+            return ListThere(part, cancellation);
+        }
+
         if (Disk() is { } disk)
         {
             return disk.List(directory, recursive, cancellation);
@@ -67,7 +76,7 @@ internal sealed class SessionTempStore(ISessionTemp temp) : IStore, IStoreTransf
         DiskStore disk = Found(from);
         temp.Touch(from);
         temp.Touch(to);
-        return disk.Copy(from, to, cancellation);
+        return Locate(from) is { } source && Locate(to) is { } target ? source.Program.Copy(source.Path, target.Path, cancellation) : disk.Copy(from, to, cancellation);
     }
 
     /// <inheritdoc />
@@ -79,12 +88,16 @@ internal sealed class SessionTempStore(ISessionTemp temp) : IStore, IStoreTransf
     }
 
     /// <inheritdoc />
-    public Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
+    public async Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
     {
         DiskStore disk = Found(from);
         temp.Touch(from);
-        return disk.TryCopyTo(from, target, to, cancellation);
+        return await this.TryCopyThere(from, target, to, cancellation) || await disk.TryCopyTo(from, target, to, cancellation);
     }
+
+    /// <inheritdoc />
+    public ElsewherePart? Locate(string path)
+        => temp.IsChosen && temp.Existing is not null && path.Resolved() is { } resolved && program?.Invoke() is { } there ? new ElsewherePart(there, resolved.Length == 0 ? name : $"{name}/{resolved}", []) : null;
 
     /// <inheritdoc />
     public DiskStore? Writable(string path)
@@ -97,6 +110,14 @@ internal sealed class SessionTempStore(ISessionTemp temp) : IStore, IStoreTransf
     /// <inheritdoc />
     public (object? Holder, string Path) Identify(string path)
         => Disk()?.Identify(path) ?? (temp, path);
+
+    private async IAsyncEnumerable<StoreEntry> ListThere(ElsewherePart part, [EnumeratorCancellation] CancellationToken cancellation = default)
+    {
+        foreach (StoreEntry entry in await part.Program.List(part.Path, cancellation))
+        {
+            yield return entry;
+        }
+    }
 
     private DiskStore? Disk()
         => temp.Existing is { } folder ? new DiskStore(folder, writesInPlace: false) : null;

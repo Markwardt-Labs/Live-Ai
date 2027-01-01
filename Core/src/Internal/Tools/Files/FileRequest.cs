@@ -26,6 +26,11 @@ internal sealed record FileRequest
     public required string Path { get; init; }
 
     /// <summary>
+    /// Gets the first part of the paths that are in the temporary folder of the session, or <see langword="null" /> when none is.
+    /// </summary>
+    public string? Temp { get; init; }
+
+    /// <summary>
     /// Gets where a copy goes.
     /// </summary>
     public string? To { get; init; }
@@ -44,6 +49,11 @@ internal sealed record FileRequest
     /// Gets a value indicating whether a search ignores case.
     /// </summary>
     public bool IgnoreCase { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether a search also looks through what the <c>.gitignore</c> files leave out.
+    /// </summary>
+    public bool IncludesIgnored { get; init; }
 
     /// <summary>
     /// Gets the paths that are left out with everything in them, or <see langword="null" /> for none.

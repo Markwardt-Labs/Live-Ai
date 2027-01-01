@@ -101,7 +101,7 @@ public sealed record PromptEnvironment
     public IToolProcessStarter? ToolProcesses { get; init; }
 
     /// <summary>
-    /// Gets the command line that starts the program of the package <c>Markwardt.LiveAi.Files</c> where <see cref="ToolProcesses" /> runs commands, such as <c>dotnet /opt/liveai/Markwardt.LiveAi.Files.dll</c>, or <see langword="null" /> for none, which is the default. With it, finding, searching, listing everything below a folder and copying within a workspace are done there, so that only what the AI gets to see comes to this machine, for a workspace that is a mount of files elsewhere. It has to have the same version as this library. It is started in the workspace folder, and when it does not work, these tools fail and say why.
+    /// Gets the command line that starts the program of the package <c>Markwardt.LiveAi.Files</c> where <see cref="ToolProcesses" /> runs commands, such as <c>dotnet /opt/liveai/Markwardt.LiveAi.Files.dll</c>, or <see langword="null" /> for none, which is the default. With it, finding, searching, listing everything below a folder and copying within a workspace, and within a temporary folder the application chose (<see cref="PromptSessionOptions.TempFolder" />), are done there, so that only what the AI gets to see comes to this machine, for files that are mounts of files elsewhere. It has to have the same version as this library. It is started in the workspace folder, and when it does not work, these tools fail and say why.
     /// </summary>
     public string? FileToolCommand { get; init; }
 

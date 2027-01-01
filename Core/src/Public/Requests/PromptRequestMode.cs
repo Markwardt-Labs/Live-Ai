@@ -16,7 +16,7 @@ public enum PromptRequestMode
     Mixed,
 
     /// <summary>
-    /// The request is asked in a copy of the conversation (a fork) in a process of its own, which is thrown away afterwards, so it does not touch the main conversation or its state. The fork starts from the conversation as the tool has stored it, which does not include what the AI is in the middle of doing. Any session state allows it.
+    /// The request is asked in a copy of the conversation (a fork) in a process of its own, which is thrown away afterwards, so it does not touch the main conversation or its state. It does work with the session storage and the temporary folder of the session, so what it writes there stays. The fork starts from the conversation as the tool has stored it, which does not include what the AI is in the middle of doing. Any session state allows it.
     /// </summary>
     Fork,
 

@@ -1,10 +1,15 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The temporary folder of a session, outside the workspace, where the AI and the commands it runs put data that is wanted only for a while. It is made again whenever it is found missing, the top level files and folders in it that were not used for a while are removed, and it is removed with the session.
+/// The temporary folder of a session, outside the workspace, where the AI and the commands it runs put data that is wanted only for a while. The top level files and folders in it that were not used for a while are removed, and all of them with the session. One the library makes is made again whenever it is found missing and is removed with the session; one the application chose is never made or removed, and has a file in it (<see cref="SessionTemp.MarkerName" />) while it is in use, which says that what is in it is the library's to remove.
 /// </summary>
 internal interface ISessionTemp : IDisposable
 {
+    /// <summary>
+    /// Gets a value indicating whether the application chose the folder.
+    /// </summary>
+    bool IsChosen { get; }
+
     /// <summary>
     /// Gets the full path of the folder when it is there, which looking at it does not make, or <see langword="null" />.
     /// </summary>
@@ -13,7 +18,7 @@ internal interface ISessionTemp : IDisposable
     /// <summary>
     /// Makes sure the folder is there.
     /// </summary>
-    /// <returns>The full path of the folder, or <see langword="null" /> when there can be none: the session has ended, or neither the data folder nor the temporary folder of the system can be used.</returns>
+    /// <returns>The full path of the folder, or <see langword="null" /> when there can be none: the session has ended, the folder the application chose is gone, or neither the data folder nor the temporary folder of the system can be used.</returns>
     string? Make();
 
     /// <summary>
@@ -32,21 +37,46 @@ internal interface ISessionTemp : IDisposable
     /// Looks at the top level entries, counts those that changed since the last look as used now and removes those that were not used for the retention, unless a command is running.
     /// </summary>
     void Sweep();
+
+    /// <summary>
+    /// Takes a folder the application chose for this session alone and marks it as in use, so that it is taken again when the session ends without emptying it.
+    /// </summary>
+    /// <exception cref="PromptException">Another session has it (<see cref="PromptFailureKind.Configuration" />).</exception>
+    void Claim();
+
+    /// <summary>
+    /// Makes ending leave what is in a folder the application chose, for a session that could not be opened.
+    /// </summary>
+    void Abandon();
 }
 
 /// <inheritdoc />
 /// <remarks>
-/// The folder is <c>temp</c> in the session's folder of the data folder, which the lock of the pool beside it guards. When that lies inside the workspace, or cannot be used, it is in a folder of its own under the temporary folder of the system.
+/// Unless the application chose one, the folder is <c>temp</c> in the session's folder of the data folder, which the lock of the pool beside it guards. When that lies inside the workspace, or cannot be used, it is in a folder of its own under the temporary folder of the system.
 /// </remarks>
 /// <param name="pool">The storage pool of the session, which gives its folder in the data folder, the clock, the retention and the timer of the sweep.</param>
 /// <param name="workspace">Gives the full path of the workspace as it is now.</param>
 /// <param name="shared">The folder under which the folders of sessions are made when the data folder cannot take them, or <see langword="null" /> for <see cref="SharedFolder" />.</param>
-internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, string? shared = null) : ISessionTemp
+/// <param name="chosen">The folder the application chose, or <see langword="null" /> for the library's own.</param>
+internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, string? shared = null, string? chosen = null) : ISessionTemp
 {
     /// <summary>
     /// Gets the folder under the temporary folder of the system that takes the folders of sessions the data folder cannot take, one for each user of the machine.
     /// </summary>
     public static string SharedFolder => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{Environment.UserName}");
+
+    /// <summary>
+    /// Gets the name of the file that marks a folder the application chose as in use.
+    /// </summary>
+    public static string MarkerName => ".liveai-chosen";
+
+    /// <summary>
+    /// Tells whether an entry at the top of a folder the application chose stays there: the mark, and what a file system keeps at its top.
+    /// </summary>
+    /// <param name="name">The name of the entry.</param>
+    /// <returns>Whether it stays and does not count as content.</returns>
+    public static bool IsKept(string name)
+        => name == MarkerName || name == "lost+found";
 
     /// <summary>
     /// Removes what sessions that ended without cleaning up left in a folder that is shared with them, when it is one only this user can reach.
@@ -107,7 +137,9 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
 
     private readonly string fallbackParent = shared ?? SharedFolder;
 
-    private string? folder;
+    private readonly string? given = chosen;
+
+    private string? folder = chosen;
 
     private string? primary;
 
@@ -120,6 +152,17 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
     private bool reported;
 
     private bool disposed;
+
+    private bool claimed;
+
+    private IDisposable? taken;
+
+    private readonly IChosenFolderLocks locks = new ChosenFolderLocks(shared);
+
+    private bool abandoned;
+
+    /// <inheritdoc />
+    public bool IsChosen => given is not null;
 
     /// <inheritdoc />
     public string? Existing
@@ -141,6 +184,11 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
             if (disposed)
             {
                 return null;
+            }
+
+            if (given is not null)
+            {
+                return Chosen(given);
             }
 
             string? made = FromData() ?? FromSystem();
@@ -193,6 +241,28 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
         => Scan(true);
 
     /// <inheritdoc />
+    public void Claim()
+    {
+        lock (gate)
+        {
+            if (given is not null && Existing is not null)
+            {
+                taken ??= locks.Take(given) ?? throw new PromptException(PromptFailureKind.Configuration, $"The folder '{given}' cannot be used for the session: another session uses it as its temporary folder.", "bad_folder");
+                claimed |= Mark(given);
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public void Abandon()
+    {
+        lock (gate)
+        {
+            abandoned = true;
+        }
+    }
+
+    /// <inheritdoc />
     public void Dispose()
     {
         lock (gate)
@@ -203,6 +273,21 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
             }
 
             disposed = true;
+
+            if (given is not null)
+            {
+                if (!abandoned)
+                {
+                    Empty(given);
+                }
+                else if (claimed && IsBare(given))
+                {
+                    Unmark(given);
+                }
+
+                taken?.Dispose();
+                return;
+            }
 
             try
             {
@@ -234,6 +319,117 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
             held = null;
         }
     }
+
+    private string? Chosen(string path)
+    {
+        if (Existing is null)
+        {
+            if (!reported)
+            {
+                reported = true;
+                pool.Report($"The folder '{path}' chosen as the temporary folder is gone, so the session has none.");
+            }
+
+            return null;
+        }
+
+        pool.Watch(Sweep);
+        return path;
+    }
+
+    // What is in the folder goes and the folder stays, since it can be a mount. A link is removed without what it leads to.
+    private void Empty(string path)
+    {
+        try
+        {
+            if (!Directory.Exists(path) || new DirectoryInfo(path).LinkTarget is not null)
+            {
+                return;
+            }
+
+            bool isEmptied = true;
+
+            foreach (string item in Directory.EnumerateFileSystemEntries(path).Where(item => !IsKept(Path.GetFileName(item))).ToList())
+            {
+                try
+                {
+                    if (IsFolder(item))
+                    {
+                        new DirectoryInfo(item).Remove();
+                    }
+                    else
+                    {
+                        File.Delete(item);
+                    }
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    isEmptied = false;
+                    pool.Report($"'{item}' in the temporary folder of the session could not be removed ({exception.Message}).");
+                }
+            }
+
+            // Last, so that a folder with something left in it is still taken again.
+            if (isEmptied)
+            {
+                Unmark(path);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            pool.Report($"The temporary folder '{path}' could not be emptied ({exception.Message}).");
+        }
+    }
+
+    // Says whether this made the mark. A link in its place is not written through.
+    private bool Mark(string path)
+    {
+        string marker = Path.Combine(path, MarkerName);
+
+        if (File.Exists(marker))
+        {
+            return false;
+        }
+
+        try
+        {
+            using FileStream stream = new(marker, FileMode.CreateNew, FileAccess.Write);
+            stream.Write("Markwardt.LiveAi removes what is in this folder. This file lets it take the folder again when a session did not close.\n"u8);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // A folder that takes no file has nothing that the mark would be for.
+            return false;
+        }
+    }
+
+    private bool IsBare(string path)
+    {
+        try
+        {
+            return Directory.EnumerateFileSystemEntries(path).All(item => IsKept(Path.GetFileName(item)));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private void Unmark(string path)
+    {
+        try
+        {
+            File.Delete(Path.Combine(path, MarkerName));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            pool.Report($"The mark in the temporary folder '{path}' could not be removed ({exception.Message}).");
+        }
+    }
+
+    private bool IsFolder(string path)
+        => Directory.Exists(path) && !new DirectoryInfo(path).Attributes.HasFlag(FileAttributes.ReparsePoint);
 
     private string? FromData()
     {
@@ -341,7 +537,7 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
 
             try
             {
-                foreach (string item in Directory.EnumerateFileSystemEntries(path).ToList())
+                foreach (string item in Directory.EnumerateFileSystemEntries(path).Where(item => given is null || !IsKept(Path.GetFileName(item))).ToList())
                 {
                     found[Path.GetFileName(item)] = Signature(item);
                 }
@@ -349,6 +545,15 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 return;
+            }
+
+            lock (gate)
+            {
+                // A command may have removed it.
+                if (given is not null && !disposed)
+                {
+                    Mark(given);
+                }
             }
 
             foreach (DirectoryInfo unused in Settle(path, found, now, remove))
@@ -423,9 +628,10 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
 
         try
         {
-            if (Directory.Exists(item) && !new DirectoryInfo(item).Attributes.HasFlag(FileAttributes.ReparsePoint))
+            if (IsFolder(item))
             {
-                unused.Add(new DirectoryInfo(item).Detach(Path.Combine(Path.GetDirectoryName(path)!, StoragePool.RemovedName)));
+                // Nothing beside a folder of the application's is the library's to write in.
+                unused.Add(given is null ? new DirectoryInfo(item).Detach(Path.Combine(Path.GetDirectoryName(path)!, StoragePool.RemovedName)) : new DirectoryInfo(item));
             }
             else
             {

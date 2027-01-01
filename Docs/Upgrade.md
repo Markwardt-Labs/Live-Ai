@@ -93,6 +93,7 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 - `DisposeAsync`, and so `await using`, stops a running prompt, as well as requests in forks and helpers, where it let the prompt end. Call `await session.Finish()` first to let it.
 - A session is open once, in all processes that share a data folder: loading or moving one that is open fails (`WrongState`, `session_open`), so dispose it first. `Delete` closes one that the same prompter has open.
 - `Send` during a direct request no longer throws: the input runs as the next work. With a token that is cancelled already it throws and sends nothing.
+- A request in a fork (`PromptRequestMode.Fork`) works with the session storage and the temporary folder of the session, where it had empty ones of its own, so what it writes there stays.
 - `Request`, `Compact` and `Rewind` return when the watchers were called with everything they caused. So waits for events after them can go, and a slow watcher delays them.
 - An answer that does not follow its schema goes back to the AI for correction, at most twice, before the request fails. The wrong ones show as messages and count as usage.
 - Work fails at once when the tool retries for a used up limit or a failed sign-in, and after 10 minutes of other retries.
@@ -110,7 +111,8 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 ### Files and commands
 
 - `.liveai-cache` is an ordinary folder of the workspace now, so look for the name in paths, prompts and instructions. What the AI downloads goes to `.liveai-temp/downloads`.
-- `.liveai-temp` is no longer in the workspace folder. Commands find it as `$LIVEAI_TEMP`, file tools and `session.Workspace` by its old name.
+- `.liveai-temp` is no longer in the workspace folder. Commands find it as `$LIVEAI_TEMP`, file tools and `session.Workspace` by its old name. Where commands run elsewhere and cannot see a folder of this machine, give `PromptSessionOptions.TempFolder` an empty one they can.
+- `search_files` leaves out what `.gitignore` files do, unless the AI names an ignored folder or sets `include_ignored`.
 - A command the AI left running (`server &`) ends with the session. One that has to outlive it needs `setsid`.
 - A stream opened with `StoreOpenMode.Replace` changes the file when it is disposed, not while it is written.
 - Deleting or moving a link does so with the link, not with what it leads to.
@@ -134,4 +136,4 @@ What an application has to change to come from 2.2 or 2.3 to 3.0. Nothing old is
 | `IPrompter` | `Accounts`, `Tools`, `Reconfigure`, `Ask`, `LoadOrCreate`, `Read`, `Prune`, `ListModels(PromptImageSetup)`, `GetStatus`, `GetWindows`, `DisposeAsync`; for 2.2 also `ListModels(PromptSetup)` and `Resolve` |
 | `IPromptSession` | `Model`, `Unfinished`, `Apply`, `Watch`, `Events`, `Start`, `Continue`, `Stop`, `Finish`, `Switch` |
 | `IPromptSessionConfiguration` | `Delegation`, `Helpers`, `IsTaskFollowUpAllowed`, `IsWorkspaceWriteAllowed`, `Labels`, `IdleRelease` |
-| `IPromptSessionTransientConfiguration` | `Search`, `ApplicationInstructions`, `IsDetailReported` |
+| `IPromptSessionTransientConfiguration` | `Search`, `ApplicationInstructions`, `IsDetailReported`, `TempFolder`, `SessionStorageFolder` |

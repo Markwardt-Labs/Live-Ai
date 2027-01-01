@@ -20,7 +20,7 @@ public sealed class PrompterTests
         store.SetupGet(mock => mock.Locks).Returns(new PromptSessionLocks(null));
         store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions([], true));
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback<PromptSessionLink, CancellationToken>((link, _) => folders.Add(link.WorkingFolder)).Returns(Task.CompletedTask);
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(session.Object);
     }
 
     private Prompter Subject(PromptProvider provider = PromptProvider.Claude)
@@ -50,6 +50,43 @@ public sealed class PrompterTests
     }
 
     [Fact]
+    public async Task LoadOrCreate_WhenTheSwitchFails_LeavesTheChosenTemporaryFolderAsItWas()
+    {
+        using TempFolder workspace = new();
+        string chosen = Directory.CreateDirectory(workspace.Combine("chosen")).FullName;
+        string left = Path.Combine(chosen, "left.txt");
+        File.WriteAllText(Path.Combine(chosen, SessionTemp.MarkerName), "mark");
+        File.WriteAllText(left, "x");
+        PromptSessionLink link = Stored(new ClaudeSetup());
+        PromptSessionOpener real = new(store.Object, runner.Object, Mock.Of<IPromptToolHost>(), new PromptLibraryTools());
+        Prompter prompter = new(store.Object, real, runner.Object, TimeProvider.System, setup =>
+        {
+            Mock<IPromptEngine> engine = new();
+            PromptProvider provider = setup is CodexSetup ? PromptProvider.Codex : PromptProvider.Claude;
+            engine.SetupGet(mock => mock.Identifier).Returns(provider.ToString());
+            engine.SetupGet(mock => mock.Provider).Returns(provider);
+            engine.Setup(mock => mock.HasSession(It.IsAny<string>())).Returns(true);
+            engine.Setup(mock => mock.Materialize(It.IsAny<PromptEngineStart>(), It.IsAny<CancellationToken>())).ThrowsAsync(new PromptException("no copy"));
+            return engine.Object;
+        });
+
+        await Assert.ThrowsAsync<PromptException>(() => prompter.LoadOrCreate(link.Id.ToString("N"), new CodexSetup { ApiKey = "key" }, new PromptSessionOptions { TempFolder = chosen }));
+
+        Assert.True(File.Exists(left));
+    }
+
+    [Fact]
+    public async Task Create_WithOptionsTheSessionRefuses_ClosesIt()
+    {
+        using TempFolder workspace = new();
+        session.Setup(mock => mock.Apply(It.IsAny<PromptSessionOptions>())).Throws(new ArgumentException("refused"));
+
+        await Assert.ThrowsAnyAsync<Exception>(() => Subject().Create(new ClaudeSetup { WorkspacePath = workspace.Path }, new PromptSessionOptions { Instructions = "be brief" }));
+
+        session.Verify(mock => mock.DisposeAsync(), Times.Once);
+    }
+
+    [Fact]
     public async Task Create_ByTheTypeOfTheSetup_StoresThemWithTheLinkAndOpensTheSessionWithTheKeyAndTheWorkspace()
     {
         using TempFolder workspace = new();
@@ -60,7 +97,7 @@ public sealed class PrompterTests
         Assert.Same(session.Object, created);
         Assert.Equal([options], asked);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Setup == options && link.Provider == PromptProvider.Claude && link.WorkspacePath == workspace.Path), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
     }
 
     [Fact]
@@ -72,8 +109,8 @@ public sealed class PrompterTests
         await prompter.Create(new CodexSetup { ApiKey = "codex-key" });
         await prompter.Create(new LocalSetup { Models = PromptCapabilityModels.All("gemma4:26b"), WorkspacePath = workspace.Path });
 
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "codex-key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(link => link.WorkspacePath == workspace.Path), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "codex-key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(link => link.WorkspacePath == workspace.Path), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
         foreach (string folder in folders.Where(folder => folder != workspace.Path))
         {
             Directory.Delete(folder);
@@ -124,9 +161,9 @@ public sealed class PrompterTests
         await prompter.Create(new ClaudeSetup { ApiKey = "own" });
         await prompter.Create(new CodexSetup());
 
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "claude-env", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "own", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "codex-env", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "claude-env", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "own", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "codex-env", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => new ClaudeSetup().Equals(link.Setup) && link.FromEnvironment == PromptEnvironmentParts.ApiKey), It.IsAny<CancellationToken>()), Times.Once);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => new CodexSetup().Equals(link.Setup) && link.FromEnvironment == PromptEnvironmentParts.ApiKey), It.IsAny<CancellationToken>()), Times.Once);
         foreach (string folder in folders)
@@ -146,8 +183,8 @@ public sealed class PrompterTests
         await prompter.Load(withKey.Id.ToString("N"));
         await prompter.Load(without.Id.ToString("N"));
 
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == withKey.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "stored", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == without.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == withKey.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "stored", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == without.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
     }
 
     [Fact]
@@ -244,8 +281,8 @@ public sealed class PrompterTests
 
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == allowed.Id), It.IsAny<CancellationToken>()), Times.Never);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == notAllowed.Id), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == notAllowed.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == allowed.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Never);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == notAllowed.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == allowed.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Never);
         foreach (string folder in folders.Where(folder => folder != AppContext.BaseDirectory))
         {
             Directory.Delete(folder);
@@ -262,7 +299,7 @@ public sealed class PrompterTests
 
         Assert.Same(session.Object, loaded);
         Assert.Equal([options], asked);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == link.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "stored-key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == link.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "stored-key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Once);
     }
 
     [Fact]
@@ -373,7 +410,7 @@ public sealed class PrompterTests
         await Subject(PromptProvider.Codex).Move(link.Id.ToString("N"), target.Path);
 
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == link.Id && saved.WorkspacePath == target.Path && saved.WorkingFolder == target.Path), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Never);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>()), Times.Never);
         Assert.IsType<CodexSetup>(Assert.Single(asked));
     }
 

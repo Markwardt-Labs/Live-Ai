@@ -56,8 +56,8 @@ internal sealed class ElsewhereStore(DiskStore inner, Func<IFileProgram?> progra
         => inner.TryMoveTo(from, target, to, cancellation);
 
     /// <inheritdoc />
-    public Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
-        => inner.TryCopyTo(from, target, to, cancellation);
+    public async Task<bool> TryCopyTo(string from, IStore target, string to, CancellationToken cancellation = default)
+        => await this.TryCopyThere(from, target, to, cancellation) || await inner.TryCopyTo(from, target, to, cancellation);
 
     /// <inheritdoc />
     public DiskStore? Writable(string path)

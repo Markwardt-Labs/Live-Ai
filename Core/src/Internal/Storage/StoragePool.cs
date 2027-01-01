@@ -88,7 +88,8 @@ internal interface IStoragePool : IAsyncDisposable
 /// <param name="settings">The settings to start with.</param>
 /// <param name="root">The folder of the session on disk (the files go in folders of their own below it), or <see langword="null" /> to keep everything in memory.</param>
 /// <param name="report">Receives what is worth a look, or <see langword="null" /> to drop it.</param>
-internal sealed class StoragePool(TimeProvider time, PromptStorageSettings settings, string? root, Action<string>? report = null) : IStoragePool
+/// <param name="sessionFolder">A folder the application chose for the files of the session storage, in place of one below <paramref name="root" />, or <see langword="null" /> for none. It is neither made nor removed; only what the pool wrote there is.</param>
+internal sealed class StoragePool(TimeProvider time, PromptStorageSettings settings, string? root, Action<string>? report = null, string? sessionFolder = null) : IStoragePool
 {
     private static readonly string[] folderNames = ["session", "temp", RemovedName];
 
@@ -267,6 +268,8 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
 
     private bool diskFailed;
 
+    private bool sessionMissed;
+
     private bool disposed;
 
     private volatile bool pending;
@@ -365,7 +368,17 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
     {
         lock (disk)
         {
-            if (root is null || diskFailed || disposed)
+            if (disposed)
+            {
+                return null;
+            }
+
+            if (sessionFolder is not null && name == "session")
+            {
+                return Chosen(sessionFolder);
+            }
+
+            if (root is null || diskFailed)
             {
                 return null;
             }
@@ -475,6 +488,14 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
 
         lock (disk)
         {
+            if (sessionFolder is not null)
+            {
+                foreach (string path in garbage.Where(path => System.IO.Path.GetDirectoryName(path) == sessionFolder))
+                {
+                    Remove(path);
+                }
+            }
+
             if (held is not null)
             {
                 try
@@ -496,6 +517,22 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
         }
 
         stopping.Dispose();
+    }
+
+    private string? Chosen(string folder)
+    {
+        if (Directory.Exists(folder) && new DirectoryInfo(folder).LinkTarget is null)
+        {
+            return folder;
+        }
+
+        if (!sessionMissed)
+        {
+            sessionMissed = true;
+            Report($"The folder '{folder}' chosen for the session storage is gone, so files stay in memory.");
+        }
+
+        return null;
     }
 
     private TimeSpan Interval()

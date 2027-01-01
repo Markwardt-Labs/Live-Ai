@@ -6,6 +6,11 @@ namespace Markwardt.LiveAi;
 internal interface IPromptSessionStore
 {
     /// <summary>
+    /// Gets the full path of the folder everything of the library is in, or <see langword="null" /> when there is none.
+    /// </summary>
+    string? DataFolder { get; }
+
+    /// <summary>
     /// Gets the locks that see to it that a stored session is open once.
     /// </summary>
     IPromptSessionLocks Locks { get; }
@@ -72,6 +77,9 @@ internal sealed class PromptSessionStore(string? folder, ILogger? logger = null)
     private readonly object sweeping = new();
 
     private Task? swept;
+
+    /// <inheritdoc />
+    public string? DataFolder => root;
 
     /// <inheritdoc />
     public IPromptSessionLocks Locks => field ??= new PromptSessionLocks(Path.Combine(root, "Locks"), log.StorageProblem);

@@ -176,7 +176,7 @@ public sealed class PromptSetupTests
         engine.Setup(mock => mock.Branch(It.Is<PromptEngineStart>(start => start.AiSessionId == "origin"), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { AiSessionId = "copy" });
         Mock<IPromptSession> opened = new();
         PromptSessionLink? stored = null;
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _) =>
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _, PromptSessionFolders? _) =>
         {
             stored = record;
             return opened.Object;
@@ -222,7 +222,7 @@ public sealed class PromptSetupTests
         PromptSession session = Session(Record(builder => builder.AiSessionId = "origin"));
         engine.Setup(mock => mock.Branch(It.Is<PromptEngineStart>(start => start.AiSessionId == "origin"), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
         PromptSessionLink? stored = null;
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _) =>
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _, PromptSessionFolders? _) =>
         {
             stored = record;
             return OpenedSession();
@@ -240,7 +240,7 @@ public sealed class PromptSetupTests
     {
         PromptSession session = Session();
         PromptSessionLink? stored = null;
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _) =>
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _, PromptSessionFolders? _) =>
         {
             stored = record;
             return OpenedSession();
@@ -528,7 +528,7 @@ public sealed class PromptSetupTests
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), entry.Point, It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin", ForkedAt = "message" });
         Mock<IPromptSession> opened = new();
         opened.SetupGet(mock => mock.Configuration).Returns(new PromptSessionSettings(Record(), []));
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(opened.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>(), It.IsAny<PromptSessionFolders?>())).Returns(opened.Object);
 
         IPromptSession fork = await session.Fork(new PromptForkOptions { At = entry.Point });
 

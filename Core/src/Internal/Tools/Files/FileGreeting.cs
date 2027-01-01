@@ -10,5 +10,5 @@ internal sealed record FileGreeting(string Name, int Protocol)
     /// <summary>
     /// Gets the greeting of this version.
     /// </summary>
-    public static FileGreeting Current { get; } = new("Markwardt.LiveAi.Files", 1);
+    public static FileGreeting Current { get; } = new("Markwardt.LiveAi.Files", 2);
 }

@@ -14,8 +14,9 @@ internal interface IPromptSessionOpener
     /// <param name="apiKey">The API key to run with, or <see langword="null" /> to use the configured subscription.</param>
     /// <param name="hold">The lock of the session, which the session lets go when it is closed, or <see langword="null" /> for none. When the session cannot be opened, the caller still holds it.</param>
     /// <param name="environment">The environment the session runs in until it is closed, or <see langword="null" /> for an empty one.</param>
+    /// <param name="folders">The folders the application chose for it, which have been checked, or <see langword="null" /> for none.</param>
     /// <returns>The session.</returns>
-    IPromptSession Open(PromptSessionLink link, IPromptToolService service, IPromptEngine engine, string? apiKey, IPromptSessionLock? hold = null, PromptEnvironment? environment = null);
+    IPromptSession Open(PromptSessionLink link, IPromptToolService service, IPromptEngine engine, string? apiKey, IPromptSessionLock? hold = null, PromptEnvironment? environment = null, PromptSessionFolders? folders = null);
 
     /// <summary>
     /// Refuses options that cannot be given to a session.
@@ -37,7 +38,7 @@ internal interface IPromptSessionOpener
 internal sealed class PromptSessionOpener(IPromptSessionStore store, ITurnRunner runner, IPromptToolHost toolHost, IPromptLibraryTools libraryTools, ILogger? logger = null, TimeProvider? time = null) : IPromptSessionOpener
 {
     /// <inheritdoc />
-    public IPromptSession Open(PromptSessionLink link, IPromptToolService service, IPromptEngine engine, string? apiKey, IPromptSessionLock? hold = null, PromptEnvironment? environment = null)
+    public IPromptSession Open(PromptSessionLink link, IPromptToolService service, IPromptEngine engine, string? apiKey, IPromptSessionLock? hold = null, PromptEnvironment? environment = null, PromptSessionFolders? folders = null)
     {
         if (link.WorkspacePath is not null && !Directory.Exists(link.WorkspacePath))
         {
@@ -45,7 +46,7 @@ internal sealed class PromptSessionOpener(IPromptSessionStore store, ITurnRunner
         }
 
         PromptSessionRecord record = link.ToRecord(engine);
-        PromptSession session = new(record, apiKey, store, service, engine, runner, toolHost, libraryTools, this, logger, time, null, environment, hold);
+        PromptSession session = new(record, apiKey, store, service, engine, runner, toolHost, libraryTools, this, logger, time, null, environment, hold, folders);
 
         if (hold is not null)
         {

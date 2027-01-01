@@ -187,7 +187,7 @@ internal sealed class PrivateFolder(string? shared = null, string? name = null) 
             Path = name is null ? null : Take(System.IO.Path.Combine(parent, name));
 
             // A sweep can hold the lock of a new folder for a moment, to see whether somebody else does.
-            for (int attempt = 0; Path is null && attempt < 10; attempt++)
+            for (int attempt = 0; Path is null && attempt < 100; attempt++)
             {
                 Path = Take(System.IO.Path.Combine(parent, Guid.NewGuid().ToString("N")));
             }

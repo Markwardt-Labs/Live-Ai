@@ -262,7 +262,21 @@ await session.Request("Add three items to .liveai-session/todo.md and put a summ
 Console.WriteLine(await session.Workspace.ReadText($"{PromptStorageNames.Session}/summary.md"));
 ```
 
-`session.Workspace` is an `IStore` with the paths the AI's file tools use: the workspace for relative paths, and two storage folders next to it, named by `PromptStorageNames`. Both belong to the session object: they start empty, nothing in them is stored, and they are lost when the session is disposed. `.liveai-session` is kept in memory up to `Storage.MemoryLimit` (32 MiB by default) and the rest moves to files in the background, with `Storage.FileLimit` (256 MiB) as the largest single file and no limit on the total, so a large file does not fill memory. `.liveai-temp` is a real folder in the library's data folder, never in the workspace, which commands reach through the `LIVEAI_TEMP` environment variable; what was not used for `Storage.Retention` (30 minutes by default) is removed, and it is where what the AI downloads goes. They are where to put what the AI should read (a document from a database, a file too large for a prompt) and where to find what it makes (a summary, generated images) without touching the workspace. `session.Configuration.Storage` sets the three limits. A helper the AI starts with `delegate` shares both, and a branch gets its own.
+`session.Workspace` is an `IStore` with the paths the AI's file tools use: the workspace for relative paths, and two storage folders next to it, named by `PromptStorageNames`. Both belong to the session object: they start empty, nothing in them is stored, and they are lost when the session is disposed. `.liveai-session` is kept in memory up to `Storage.MemoryLimit` (32 MiB by default) and the rest moves to files in the background, with `Storage.FileLimit` (256 MiB) as the largest single file and no limit on the total, so a large file does not fill memory. `.liveai-temp` is a real folder in the library's data folder, never in the workspace, which commands reach through the `LIVEAI_TEMP` environment variable; what was not used for `Storage.Retention` (30 minutes by default) is removed, and it is where what the AI downloads goes. They are where to put what the AI should read (a document from a database, a file too large for a prompt) and where to find what it makes (a summary, generated images) without touching the workspace. `session.Configuration.Storage` sets the three limits. A helper the AI starts with `delegate` and a request in a fork share both, and a branch gets its own.
+
+Either place can be a folder of yours, given when the session is opened:
+
+```csharp
+await using IPromptSession session = await prompter.Create(new ClaudeSetup { WorkspacePath = "/mnt/build-machine/project" }, new PromptSessionOptions
+{
+    TempFolder = "/mnt/build-machine/temp/session-42",
+    SessionStorageFolder = "/var/cache/my-app/session-42"
+});
+```
+
+Each has to exist, be apart from the workspace and be for this session alone: everything in the temporary folder is removed when the session is closed, and the files the library wrote to the other one. The folders themselves stay, so they can be mounts.
+
+Since what is removed cannot be brought back, the temporary folder has to be empty when the session is opened (`lost+found` aside), so put files in it once it is open. The one exception is a folder that a session which did not close left files in, which a `.liveai-chosen` file of the library's there tells. Another open session cannot take the folder.
 
 ## Giving the AI tools
 
@@ -353,9 +367,9 @@ sealed class ContainerStarter : IToolProcessStarter
 }
 ```
 
-`ToolProcesses` starts the AI's commands, for example in a container; `Confines` says that nothing the AI writes may be trusted here. A real starter also maps `command.WorkingFolder`, makes `command.TempFolder` available with its path in `LIVEAI_TEMP`, and sets and removes what `command.Variables` says. The file tools still work on the workspace folder of the session, so that folder has to show the same files, for example as a mount.
+`ToolProcesses` starts the AI's commands, for example in a container; `Confines` says that nothing the AI writes may be trusted here. A real starter also maps `command.WorkingFolder`, makes `command.TempFolder` available with its path in `LIVEAI_TEMP` (where the commands cannot see a folder of this machine, choose one with `TempFolder` of the options that shows a folder of theirs, such as a mount), and sets and removes what `command.Variables` says. The file tools still work on the workspace folder of the session, so that folder has to show the same files, for example as a mount.
 
-`FileToolCommand` is optional and saves bringing files over such a mount only to look through them: finding, searching, listing everything and copying inside the workspace are then done there by the program of the package `Markwardt.LiveAi.Files`, with the same results. Its README tells how to put it into an image; it needs .NET there, no network, and the version of the library. If it does not work, those tools fail and say why.
+`FileToolCommand` is optional and saves bringing files over such a mount only to look through them: finding, searching, listing everything and copying inside the workspace, and inside a temporary folder you chose, are then done there by the program of the package `Markwardt.LiveAi.Files`, with the same results. Its README tells how to put it into an image; it needs .NET there, no network, and the version of the library. If it does not work, those tools fail and say why.
 
 ## Letting the AI look at images and read the web
 
@@ -878,7 +892,7 @@ Review side = await session.Request<Review>("Review project/src/Lexer.cs.", new 
 Review next = await session.Request<Review>("Review project/src/Writer.cs.", new PromptRequestOptions { Mode = PromptRequestMode.Queued });
 ```
 
-A direct request asks in the main conversation and throws if the AI is not idle. A queued one waits for the work that runs and for what came before it, and then runs as a direct one. A mixed request is given to the AI with the work it is doing and answered through a `respond` tool, so it can ask about work in progress. A fork request is asked in a throwaway copy of the conversation, so it never disturbs the main one (but it cannot see what the AI is in the middle of).
+A direct request asks in the main conversation and throws if the AI is not idle. A queued one waits for the work that runs and for what came before it, and then runs as a direct one. A mixed request is given to the AI with the work it is doing and answered through a `respond` tool, so it can ask about work in progress. A fork request is asked in a throwaway copy of the conversation, so it never disturbs the main one (but it cannot see what the AI is in the middle of). It works with the session's `.liveai-session` and `.liveai-temp`, so what it writes there stays.
 
 ## Another model for one prompt
 

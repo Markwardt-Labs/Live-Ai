@@ -2140,6 +2140,35 @@ public sealed class SessionContractTests : IAsyncLifetime
         return (result.End, result.Text);
     }
 
+    [Fact]
+    public async Task ARequestInAFork_LeavesTheHistoryFileOfTheSessionAsItWas()
+    {
+        IPromptSession session = await Create("real");
+        await Ask(session, "mk-say-alpha");
+        await session.Switch(Harness.Other);
+        await session.Workspace.WriteText(".liveai-session/history.md", "the session's own");
+
+        await Ask(session, "mk-say-beta", new PromptRequestOptions { Mode = PromptRequestMode.Fork });
+
+        Assert.Equal("the session's own", await session.Workspace.ReadText(".liveai-session/history.md"));
+        Assert.Equal(["history.md"], await session.Workspace.List(".liveai-session").Select(entry => entry.Path).ToListAsync());
+    }
+
+    [Fact]
+    public async Task ARequestInAFork_OfASessionJustLoaded_FindsTheHistoryFileWritten()
+    {
+        IPromptSession session = await Create("real");
+        await Ask(session, "mk-say-alpha");
+        await session.Switch(Harness.Other);
+        await Ask(session, "mk-say-beta");
+        await session.DisposeAsync();
+        IPromptSession loaded = await Load(session.Id);
+
+        await Ask(loaded, "mk-say-gamma", new PromptRequestOptions { Mode = PromptRequestMode.Fork });
+
+        Assert.Equal(["history.md"], await loaded.Workspace.List(".liveai-session").Select(entry => entry.Path).ToListAsync());
+    }
+
     private async Task<IPromptSession> Create(string kind, PromptSessionOptions? options = null, TimeProvider? time = null)
     {
         harness = kind == "fake" ? new FakeSessionHarness(time) : new ClaudeSessionHarness(time);

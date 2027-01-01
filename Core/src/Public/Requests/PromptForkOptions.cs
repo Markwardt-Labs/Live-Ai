@@ -16,6 +16,16 @@ public sealed record PromptForkOptions
     public string? WorkspacePath { get; init; }
 
     /// <summary>
+    /// Gets the folder that is the temporary folder of the branch, as <see cref="PromptSessionOptions.TempFolder" />, or <see langword="null" /> for one the library makes. It has to be apart from the folders of this session.
+    /// </summary>
+    public string? TempFolder { get; init; }
+
+    /// <summary>
+    /// Gets the folder of the session storage of the branch, as <see cref="PromptSessionOptions.SessionStorageFolder" />, or <see langword="null" /> for one the library makes. It has to be apart from the folders of this session.
+    /// </summary>
+    public string? SessionStorageFolder { get; init; }
+
+    /// <summary>
     /// Gets a value indicating whether to branch at once while a prompt runs, without that prompt, instead of waiting for it to end. During the first prompt the branch has no conversation.
     /// </summary>
     public bool SkipRunning { get; init; }

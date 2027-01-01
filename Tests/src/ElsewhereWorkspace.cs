@@ -11,11 +11,25 @@ public sealed class ElsewhereWorkspace : IToolProcessStarter, IDisposable
     {
         Directory.CreateDirectory(There);
         Directory.CreateDirectory(Here);
+        Directory.CreateDirectory(TempThere);
+        Directory.CreateDirectory(TempHere);
     }
 
     public string Here => temp.Combine("here");
 
     public string There => temp.Combine("there");
+
+    /// <summary>
+    /// Gets the temporary folder the application chose, as the library sees it.
+    /// </summary>
+    public string TempHere => temp.Combine("temp-here");
+
+    /// <summary>
+    /// Gets that folder as the commands see it.
+    /// </summary>
+    public string TempThere => temp.Combine("temp-there");
+
+    public bool SetsTemp { get; set; } = true;
 
     public string Poison => "needle needle READ HERE";
 
@@ -37,12 +51,21 @@ public sealed class ElsewhereWorkspace : IToolProcessStarter, IDisposable
     {
         Directory.Delete(Here, true);
         Mirror(There, Here);
+        Directory.Delete(TempHere, true);
+        Mirror(TempThere, TempHere);
     }
 
     public Process Start(PromptToolCommand command)
     {
         Started.Enqueue(command);
         ProcessStartInfo start = new("/bin/sh") { WorkingDirectory = There, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        start.Environment.Remove("LIVEAI_TEMP");
+
+        if (command.TempFolder is not null && SetsTemp)
+        {
+            start.Environment["LIVEAI_TEMP"] = TempThere;
+        }
+
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add(command.Command);
         Process process = Process.Start(start)!;

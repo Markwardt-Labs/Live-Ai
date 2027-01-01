@@ -17,7 +17,8 @@ internal interface IFileServer
 /// <inheritdoc />
 /// <param name="folder">The workspace.</param>
 /// <param name="scanner">Looks through the files, or <see langword="null" /> for the default.</param>
-internal sealed class FileServer(string folder, IFileScanner? scanner = null) : IFileServer
+/// <param name="temp">The temporary folder of the session as it is here, or <see langword="null" /> when the program was given none.</param>
+internal sealed class FileServer(string folder, IFileScanner? scanner = null, string? temp = null) : IFileServer
 {
     private readonly IFileScanner scanner = scanner ?? new FileScanner();
 
@@ -67,18 +68,22 @@ internal sealed class FileServer(string folder, IFileScanner? scanner = null) : 
     {
         try
         {
-            DiskStore store = new(folder, request.IsSandboxed, request.Folders);
+            DiskStore workspace = new(folder, request.IsSandboxed, request.Folders);
+            DiskStore? temporary = request.Temp is null ? null : Temporary();
+            IStore store = temporary is null ? workspace : new NamedFolderStore(request.Temp!, temporary, workspace);
 
             switch (request.Kind)
             {
                 case FileRequestKind.Find:
                     return new FileAnswer { Paths = await scanner.Find(store, request.Pattern ?? string.Empty, request.Path, request.Without, cancellation) };
                 case FileRequestKind.Search:
-                    return new FileAnswer { Matches = await scanner.Search(store, request.Pattern ?? string.Empty, request.Path, request.Glob, request.IgnoreCase, request.Without, cancellation) };
+                    return new FileAnswer { Matches = await scanner.Search(store, request.Pattern ?? string.Empty, request.Path, request.Glob, request.IgnoreCase, request.Without, request.IncludesIgnored, cancellation) };
                 case FileRequestKind.List:
                     return new FileAnswer { Entries = await store.List(request.Path, true, cancellation).ToListAsync(cancellation) };
                 default:
-                    await store.Copy(request.Path, request.To ?? string.Empty, cancellation);
+                    (DiskStore source, string from) = Route(request.Path, request.Temp, workspace, temporary);
+                    (DiskStore target, string to) = Route(request.To ?? string.Empty, request.Temp, workspace, temporary);
+                    await source.TryCopyTo(from, target, to, cancellation);
                     return new FileAnswer();
             }
         }
@@ -86,5 +91,18 @@ internal sealed class FileServer(string folder, IFileScanner? scanner = null) : 
         {
             return new FileAnswer { Failure = FileFailure.From(exception) };
         }
+    }
+
+    private DiskStore Temporary()
+        => temp is not null && Directory.Exists(temp) ? new DiskStore(Path.GetFullPath(temp), writesInPlace: false) : throw new IOException(temp is null ? "The program that works on the files where the commands run was not told where the temporary folder is: LIVEAI_TEMP is not set for it." : $"The temporary folder '{temp}' that LIVEAI_TEMP names is not there for the program that works on the files where the commands run.");
+
+    private (DiskStore Store, string Path) Route(string path, string? name, DiskStore workspace, DiskStore? temporary)
+    {
+        if (name is not null && temporary is not null && (path == name || path.StartsWith(name + "/", StringComparison.Ordinal)))
+        {
+            return (temporary, path.Length == name.Length ? "." : path[(name.Length + 1)..]);
+        }
+
+        return (workspace, path);
     }
 }

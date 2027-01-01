@@ -1,6 +1,6 @@
 # Markwardt.LiveAi.Files
 
-A small program for applications that use [Markwardt.LiveAi](https://www.nuget.org/packages/Markwardt.LiveAi) with a workspace on another machine or in a container. It does what looks through or moves many files (find, search, recursive listing, copy) where the files are, so that only what the AI gets to see comes to the library. The library starts it; it is of no use by hand.
+A small program for applications that use [Markwardt.LiveAi](https://www.nuget.org/packages/Markwardt.LiveAi) with a workspace on another machine or in a container. It does what looks through or moves many files (find, search, recursive listing, copy), in the workspace and in a temporary folder the application chose, where the files are, so that only what the AI gets to see comes to the library. The library starts it; it is of no use by hand.
 
 It needs the .NET runtime 10 or later there, and no network. **Its version has to be that of the library.**
 
@@ -29,4 +29,4 @@ prompter.Reconfigure(prompter.Environment with
 });
 ```
 
-The library starts the command through `ToolProcesses` in the workspace folder, as it does the commands of the AI. The starter has to pass on the input as well as the output (`docker exec -i`, for example), and nothing else may write to the output.
+The library starts the command through `ToolProcesses` in the workspace folder, as it does the commands of the AI. The starter has to pass on the input as well as the output (`docker exec -i`, for example), and nothing else may write to the output. As for any command, it sets `LIVEAI_TEMP` to where `PromptToolCommand.TempFolder` is there; the program needs it for a temporary folder given with `PromptSessionOptions.TempFolder`.

@@ -33,6 +33,8 @@ public sealed class FakePrompter : IPrompter
 
     private readonly ConcurrentDictionary<string, IPromptPlaces> places = new();
 
+    private readonly ConcurrentDictionary<string, FakePromptSession> tempFolders = new(StringComparer.Ordinal);
+
     private bool disposed;
 
     private PromptTestResult testResult = new();
@@ -268,9 +270,9 @@ public sealed class FakePrompter : IPrompter
             throw PromptException.NoWorkspace(given);
         }
 
-        FakePromptSession session = new(definition.KeyWith(definition.Taken), Time, definition.Provider) { Environment = () => Environment, Places = Places, Setup = setup, FromEnvironment = definition.Taken };
+        FakePromptSession session = new(definition.KeyWith(definition.Taken), Time, definition.Provider) { Environment = () => Environment, Places = Places, TempFolders = tempFolders, Setup = setup, FromEnvironment = definition.Taken };
         session.UseWorkspace(setup.WorkspacePath is { } path ? Path.GetFullPath(path) : null);
-        session.Apply(options ?? new());
+        session.Open(options);
         return session;
     }
 
@@ -350,7 +352,7 @@ public sealed class FakePrompter : IPrompter
             }
 
             FakePromptSession resumed = session.Resume(definition.KeyWith(session.FromEnvironment));
-            resumed.Apply(options ?? new());
+            resumed.Open(options);
             sessions[index] = resumed;
             loaded[session.Id] = Now;
             return sessions[index];
@@ -405,7 +407,7 @@ public sealed class FakePrompter : IPrompter
                 resumed.Enter(definition, setup, definition.Taken);
             }
 
-            resumed.Apply(options ?? new());
+            resumed.Open(options);
             sessions[index] = resumed;
             loaded[session.Id] = Now;
             return new PromptOpened { Session = resumed, IsMoved = workspace is not null, IsSwitched = isSwitched };

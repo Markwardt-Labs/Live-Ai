@@ -5,7 +5,7 @@ namespace Markwardt.LiveAi;
 /// </summary>
 /// <param name="workspace">The store that relative paths outside every mount are relative to, or <see langword="null" /> for none.</param>
 /// <param name="mounts">The mounted stores by their relative paths, separated by <c>/</c>.</param>
-internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string, IStore> mounts) : IStore, IPathIdentity, IElsewhere
+internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string, IStore> mounts) : IStore, IPathIdentity, IElsewhere, IStoreBoundaries
 {
     private readonly string[] paths = [.. mounts.Keys.OrderByDescending(key => key.Length)];
 
@@ -235,13 +235,22 @@ internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string
     /// <inheritdoc />
     public ElsewherePart? Locate(string path)
     {
-        if (Route(path) is not { Mount: null } route || (route.Store as IElsewhere)?.Locate(route.Path) is not { } part)
+        if (Route(path) is not { } route || (route.Store as IElsewhere)?.Locate(route.Path) is not { } part)
         {
             return null;
         }
 
+        if (route.Mount is not null)
+        {
+            return part;
+        }
+
         return Absolute(route.Path) || route.Path.Resolved() is not { } resolved ? part : part with { Here = [.. paths.Where(key => resolved.Length == 0 || key.StartsWith(resolved + "/", StringComparison.Ordinal))] };
     }
+
+    /// <inheritdoc />
+    public bool IsBoundary(string folder)
+        => Route(folder) is { Mount: not null, Path.Length: 0 };
 
     private bool Absolute(string path)
         => Path.IsPathRooted(path);

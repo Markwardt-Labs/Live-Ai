@@ -11,7 +11,7 @@ public static class PromptStorageNames
     public static string Session => ".liveai-session";
 
     /// <summary>
-    /// Gets the name of the temporary folder of the session, a real folder outside the workspace where the AI and the commands it runs put data that is wanted for a while, and where what the AI downloads goes: what was not used for the retention of <see cref="PromptStorageSettings" /> is removed, and all of it when the session ends. Commands of the shell tool have its path in the environment variable <c>LIVEAI_TEMP</c>.
+    /// Gets the name of the temporary folder of the session, a real folder outside the workspace (the library's own, or one the application chose with <see cref="PromptSessionOptions.TempFolder" />) where the AI and the commands it runs put data that is wanted for a while, and where what the AI downloads goes: what was not used for the retention of <see cref="PromptStorageSettings" /> is removed, and all of it when the session ends. Commands of the shell tool have its path in the environment variable <c>LIVEAI_TEMP</c>.
     /// </summary>
     public static string Temp => ".liveai-temp";
 }

@@ -71,12 +71,38 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
     private bool isDetailReported = true;
 
+    private PromptSessionFolders? folders;
+
     private bool closed;
 
     /// <summary>
     /// Occurs after a setting changed, on the thread that changed it and without a lock held.
     /// </summary>
     public event Action? Changed;
+
+    /// <inheritdoc />
+    public string? TempFolder
+    {
+        get
+        {
+            lock (gate)
+            {
+                return folders?.Temp;
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public string? SessionStorageFolder
+    {
+        get
+        {
+            lock (gate)
+            {
+                return folders?.SessionStorage;
+            }
+        }
+    }
 
     /// <inheritdoc />
     public PromptModelTarget Model
@@ -421,11 +447,28 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     }
 
     /// <summary>
+    /// Notes the folders the application chose when the session was opened, which is not a change of a setting.
+    /// </summary>
+    /// <param name="chosen">The folders, or <see langword="null" /> for none.</param>
+    public void UseFolders(PromptSessionFolders? chosen)
+    {
+        lock (gate)
+        {
+            folders = chosen;
+        }
+    }
+
+    /// <summary>
     /// Sets everything the options hold, and nothing when something in them is not allowed.
     /// </summary>
     /// <param name="options">The options, of which <see langword="null" /> leaves a setting as it is.</param>
     public void Apply(PromptSessionOptions options)
     {
+        if (options.TempFolder is not null || options.SessionStorageFolder is not null)
+        {
+            throw new ArgumentException("The folders of a session are given when it is opened and cannot be changed while it is open.", nameof(options));
+        }
+
         // Copied first, so that what is checked is what is set.
         options = options with { Helpers = options.Helpers?.ToArray(), Labels = options.Labels is null ? null : new PromptLabels(options.Labels), Tools = options.Tools?.ToArray(), McpServers = options.McpServers?.ToDictionary(StringComparer.Ordinal) };
         rules.Check(options);

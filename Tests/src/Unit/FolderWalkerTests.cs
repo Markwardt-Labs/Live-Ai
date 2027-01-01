@@ -47,4 +47,56 @@ public sealed class FolderWalkerTests
         Assert.Equal(["top/a.txt", "top/z.txt", "top/a/b.txt", "top/a/c/d.txt", "top/a-b/e.txt", "top/g/out/h.txt"], walked);
         Assert.Equal(walked, walked.AsEnumerable().Reverse().Order(new WalkOrder()));
     }
+
+    [Fact]
+    public async Task Walk_LeavesOutWhatTheGitignoreFilesSay_OnlyWhenAskedTo()
+    {
+        MemoryStore files = await Files((".gitignore", "*.log\nbuild/\n"), ("a.log", ""), ("a.txt", ""), ("build/x.txt", ""), ("src/.gitignore", "!keep.log\n/local\n"), ("src/keep.log", ""), ("src/b.log", ""), ("src/local", ""), ("src/deep/local", ""));
+
+        Assert.Equal([".gitignore", "a.txt", "src/.gitignore", "src/keep.log", "src/deep/local"], await new FolderWalker().Walk(files, string.Empty, null, true).ToListAsync());
+        Assert.Equal(9, (await new FolderWalker().Walk(files, string.Empty).ToListAsync()).Count);
+    }
+
+    [Theory]
+    [InlineData("src", "src/a.txt")]
+    [InlineData("build", "build/b.txt,build/deep/c.txt")]
+    [InlineData("build/deep", "build/deep/c.txt")]
+    public async Task Walk_FollowsTheRulesAboveTheStart_UnlessTheStartIsLeftOutItself(string start, string expected)
+    {
+        MemoryStore files = await Files((".gitignore", "build/\n*.txt\n!a.txt\n"), ("src/a.txt", ""), ("src/x.txt", ""), ("build/b.txt", ""), ("build/deep/c.txt", ""));
+
+        Assert.Equal(expected.Split(','), await new FolderWalker().Walk(files, start, null, true).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Walk_KeepsTheRulesOfARepositoryOutOfAnotherInIt()
+    {
+        MemoryStore files = await Files((".gitignore", "*.txt\n"), ("a.txt", ""), ("other/.git/HEAD", ""), ("other/.gitignore", "no.md\n"), ("other/b.txt", ""), ("other/no.md", ""), ("other/deep/c.txt", ""));
+
+        Assert.Equal([".gitignore", "other/.gitignore", "other/b.txt", "other/deep/c.txt"], await new FolderWalker().Walk(files, string.Empty, null, true).ToListAsync());
+        Assert.Equal(["other/deep/c.txt"], await new FolderWalker().Walk(files, "other/deep", null, true).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Walk_DoesNotLetRulesReachIntoAMountedFolder()
+    {
+        MemoryStore files = await Files((".gitignore", ".*\n!.gitignore\n*.txt\n"), ("a.txt", ""));
+        MemoryStore mounted = await Files(("b.txt", ""), ("c/.gitignore", "d.txt\n"), ("c/d.txt", ""), ("c/e.txt", ""));
+        MountedStore store = new(files, new Dictionary<string, IStore> { [".liveai-temp"] = mounted });
+
+        Assert.Equal([".gitignore", ".liveai-temp/b.txt", ".liveai-temp/c/.gitignore", ".liveai-temp/c/e.txt"], await new FolderWalker().Walk(store, string.Empty, null, true).ToListAsync());
+        Assert.Equal([".liveai-temp/c/.gitignore", ".liveai-temp/c/e.txt"], await new FolderWalker().Walk(store, ".liveai-temp/c", null, true).ToListAsync());
+    }
+
+    private async Task<MemoryStore> Files(params (string Path, string Content)[] files)
+    {
+        MemoryStore made = new();
+
+        foreach ((string path, string content) in files)
+        {
+            await made.WriteText(path, content);
+        }
+
+        return made;
+    }
 }

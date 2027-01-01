@@ -55,6 +55,16 @@ internal interface IPromptSessionFiles : IAsyncDisposable
     /// <param name="shared">The places of the other session.</param>
     /// <returns>A task that completes when the own places are gone.</returns>
     Task Borrow(PromptSharedFiles shared);
+
+    /// <summary>
+    /// Makes disposing leave what is in the folders the application chose, for a session that could not be opened.
+    /// </summary>
+    void Abandon();
+
+    /// <summary>
+    /// Gets a value indicating whether the places are those of another session.
+    /// </summary>
+    bool IsBorrowed { get; }
 }
 
 /// <inheritdoc />
@@ -67,15 +77,17 @@ internal sealed class PromptSessionFiles : IPromptSessionFiles
     /// <param name="pool">The storage of the session, which is disposed with this object.</param>
     /// <param name="sessionName">The first part of a path in the session storage.</param>
     /// <param name="tempName">The first part of a path in the temporary folder.</param>
-    /// <param name="reach">Gives the store the AI works on the workspace through, or <see langword="null" /> to work on it directly.</param>
-    public PromptSessionFiles(string folder, IStoragePool pool, string sessionName, string tempName, Func<DiskStore, IStore>? reach = null)
+    /// <param name="reach">Gives the program that works on the files where the commands run, for a workspace and for what gives the temporary folder it is to be given, or <see langword="null" /> when all work is done here.</param>
+    /// <param name="chosenTemp">The folder the application chose as the temporary folder, or <see langword="null" /> for the library's own.</param>
+    public PromptSessionFiles(string folder, IStoragePool pool, string sessionName, string tempName, Func<DiskStore, Func<string?>, IFileProgram?>? reach = null, string? chosenTemp = null)
     {
         this.pool = pool;
         this.sessionName = sessionName;
         this.tempName = tempName;
-        this.reach = reach ?? (store => store);
+        this.reach = reach;
         workspace = new DiskStore(Path.GetFullPath(folder), true);
-        places = new PromptSharedFiles(pool.Create("session"), new SessionTemp(pool, () => Folder), new ReadGrants());
+        places = new PromptSharedFiles(pool.Create("session"), new SessionTemp(pool, () => Folder, chosen: chosenTemp), new ReadGrants());
+        places.Temp.Claim();
     }
 
     private readonly object gate = new();
@@ -86,7 +98,7 @@ internal sealed class PromptSessionFiles : IPromptSessionFiles
 
     private readonly string tempName;
 
-    private readonly Func<DiskStore, IStore> reach;
+    private readonly Func<DiskStore, Func<string?>, IFileProgram?>? reach;
 
     private DiskStore workspace;
 
@@ -98,6 +110,18 @@ internal sealed class PromptSessionFiles : IPromptSessionFiles
 
     /// <inheritdoc />
     public IStore Session => Share().Session;
+
+    /// <inheritdoc />
+    public bool IsBorrowed
+    {
+        get
+        {
+            lock (gate)
+            {
+                return isBorrowed;
+            }
+        }
+    }
 
     private string Folder
     {
@@ -118,9 +142,12 @@ internal sealed class PromptSessionFiles : IPromptSessionFiles
             if (view is null || workspace.IsSandboxed != isSandboxed || view.Files.IsReadOnly != isReadOnly)
             {
                 workspace = new DiskStore(workspace.Folder, isSandboxed);
-                GrantedStore readable = new(reach(workspace), new DiskStore(workspace.Folder, false), places.Grants);
+                DiskStore here = workspace;
+                ISessionTemp temp = places.Temp;
+                Func<IFileProgram?> program = () => reach?.Invoke(here, () => temp.IsChosen ? temp.Existing : null);
+                GrantedStore readable = new(new ElsewhereStore(here, program), new DiskStore(workspace.Folder, false), places.Grants);
                 // Above everything that could change the workspace, a copy made where the commands run among it.
-                view = new PromptFileView(workspace.Folder, new MountedStore(isReadOnly ? new ReadOnlyStore(readable) : readable, new Dictionary<string, IStore> { [sessionName] = places.Session, [tempName] = new SessionTempStore(places.Temp) }));
+                view = new PromptFileView(workspace.Folder, new MountedStore(isReadOnly ? new ReadOnlyStore(readable) : readable, new Dictionary<string, IStore> { [sessionName] = places.Session, [tempName] = new SessionTempStore(temp, tempName, program) }));
             }
 
             return view;
@@ -177,6 +204,18 @@ internal sealed class PromptSessionFiles : IPromptSessionFiles
         }
 
         await pool.DisposeAsync();
+    }
+
+    /// <inheritdoc />
+    public void Abandon()
+    {
+        lock (gate)
+        {
+            if (!isBorrowed)
+            {
+                places.Temp.Abandon();
+            }
+        }
     }
 
     /// <inheritdoc />
