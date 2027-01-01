@@ -43,4 +43,23 @@ public sealed class PromptWindowTests
 
         Assert.Equal(1, old.Pace!.Value, 6);
     }
+
+    [Theory]
+    [InlineData(null, "anything", true)]
+    [InlineData("Fable", "fable", true)]
+    [InlineData("Opus", "claude-opus-5-6", true)]
+    [InlineData("Opus", "opus[1m]", true)]
+    [InlineData("Opus", "Opus 5.6", true)]
+    [InlineData("Opus", "claude-sonnet-5", false)]
+    [InlineData("Sonnet only", "claude-sonnet-5", true)]
+    [InlineData("GPT-5.3-Codex-Spark", "gpt-5.3-codex-spark", true)]
+    [InlineData("GPT-5.3-Codex-Spark", "gpt-5.3-codex", false)]
+    [InlineData("GPT-5.3-Codex", "gpt-5.3-codex-spark", false)]
+    [InlineData("Opus 4", "claude-opus-4-20250514", true)]
+    [InlineData("Opus 4", "claude-opus-5", false)]
+    [InlineData("chat", "gpt-5.6-sol", false)]
+    [InlineData("completions", "gpt-5.6-sol", false)]
+    [InlineData("Other", "fable", false)]
+    public void Covers_IsWhatTheScopeNames(string? scope, string model, bool expected)
+        => Assert.Equal(expected, (Window(0.5) with { Scope = scope }).Covers(model));
 }

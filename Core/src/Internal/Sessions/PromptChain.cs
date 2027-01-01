@@ -12,9 +12,10 @@ internal interface IPromptChain
     /// <param name="segment">The segment.</param>
     /// <param name="part">The place of the segment in the session, which the points of the entries carry.</param>
     /// <param name="moved">Whether the session was ever moved; a conversation of one that was not is passed through as it is read.</param>
+    /// <param name="before">The point whose entry and all newer ones are left out, or <see langword="null" /> to read from the newest.</param>
     /// <param name="cancellation">Cancels the read.</param>
     /// <returns>The entries.</returns>
-    IAsyncEnumerable<PromptHistoryEntry> Read(IPromptEngine engine, PromptSegment segment, int part, bool moved, CancellationToken cancellation = default);
+    IAsyncEnumerable<PromptHistoryEntry> Read(IPromptEngine engine, PromptSegment segment, int part, bool moved, PromptHistoryPoint? before = null, CancellationToken cancellation = default);
 }
 
 /// <inheritdoc />
@@ -23,24 +24,25 @@ internal sealed class PromptChain : IPromptChain
     private readonly Regex handover = new(@"<session-handover id=""([0-9a-f]+)"">.*?</session-handover>\s*", RegexOptions.Singleline | RegexOptions.CultureInvariant);
 
     /// <inheritdoc />
-    public async IAsyncEnumerable<PromptHistoryEntry> Read(IPromptEngine engine, PromptSegment segment, int part, bool moved, [EnumeratorCancellation] CancellationToken cancellation = default)
+    public async IAsyncEnumerable<PromptHistoryEntry> Read(IPromptEngine engine, PromptSegment segment, int part, bool moved, PromptHistoryPoint? before = null, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
         if (segment.Conversation is not { } conversation)
         {
             yield break;
         }
 
-        IAsyncEnumerable<PromptHistoryEntry> entries = engine.ReadHistory(conversation, cancellation);
-
         if (!moved)
         {
-            await foreach (PromptHistoryEntry entry in entries)
+            await foreach (PromptHistoryEntry entry in engine.ReadHistory(conversation, before is { } place ? place with { Part = 0 } : null, cancellation))
             {
                 yield return entry with { Point = entry.Point with { Part = part } };
             }
 
             yield break;
         }
+
+        // The whole record of the point, as it can be the one the handover is in.
+        IAsyncEnumerable<PromptHistoryEntry> entries = engine.ReadHistory(conversation, before is { } point ? new PromptHistoryPoint(point.Position, int.MaxValue) : null, cancellation);
 
         // Newest first, so which segment entries belong to shows at the handover that began it, which comes after them.
         List<PromptHistoryEntry> group = [];
@@ -55,7 +57,7 @@ internal sealed class PromptChain : IPromptChain
             {
                 if (ended.Id == segment.Handover)
                 {
-                    foreach (PromptHistoryEntry kept in group)
+                    foreach (PromptHistoryEntry kept in group.Where(kept => kept.Point.IsBefore(before)))
                     {
                         yield return kept;
                     }
@@ -86,7 +88,7 @@ internal sealed class PromptChain : IPromptChain
         // What is older than every handover belongs to the segment the conversation was made for.
         if (began is { } last ? last.Id == segment.Handover : segment.Handover is null)
         {
-            foreach (PromptHistoryEntry kept in group)
+            foreach (PromptHistoryEntry kept in group.Where(kept => kept.Point.IsBefore(before)))
             {
                 yield return kept;
             }

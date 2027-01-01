@@ -51,8 +51,8 @@ public sealed class PromptModelSettingsTests
     {
         IReadOnlyList<PromptModel> models = [new PromptModel { Id = "haiku", CallsTools = false }];
 
-        Assert.Throws<PromptSessionException>(() => models.ChooseFor(PromptCapability.Fast));
-        Assert.Throws<PromptSessionException>(() => Models().ChooseFor(PromptCapability.Fast));
+        Assert.Throws<PromptException>(() => models.ChooseFor(PromptCapability.Fast));
+        Assert.Throws<PromptException>(() => Models().ChooseFor(PromptCapability.Fast));
     }
 
     [Theory]
@@ -69,7 +69,7 @@ public sealed class PromptModelSettingsTests
 
     [Fact]
     public void ChooseFor_WithAPreferredModelTheToolDoesNotOffer_Fails()
-        => Assert.Throws<PromptSessionException>(() => Models("a", "b").ChooseFor(PromptCapability.Fast, "missing"));
+        => Assert.Throws<PromptException>(() => Models("a", "b").ChooseFor(PromptCapability.Fast, "missing"));
 
     [Theory]
     [InlineData(PromptEffort.Low, "low")]
@@ -118,7 +118,7 @@ public sealed class PromptModelSettingsTests
     [Fact]
     public void SettingsFor_GivesTheOtherSettingsTheirDefaultsAndKeepsTheOverridesThatTheModelAccepts()
     {
-        PromptModel model = new() { Id = "m", Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "high"]), PromptModelSetting.Count("context", "Context", 1024, 8192, 4096), PromptModelSetting.Switch("fast", "Fast")] };
+        PromptModel model = new() { Id = "m", Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "high"]), PromptModelSetting.Count("context", "Context", 1024, 8192, 4096), PromptModelSetting.Choose("fast", "Fast", ["false", "true"])] };
 
         Dictionary<string, string> settings = model.SettingsFor(PromptEffort.Low, new Dictionary<string, string> { ["context"] = "2048", ["unknown"] = "x" });
 

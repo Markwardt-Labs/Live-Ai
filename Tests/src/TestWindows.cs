@@ -20,6 +20,9 @@ public static class TestWindows
         return windows;
     }
 
-    public static bool Used(this IReadOnlyList<PromptWindow> windows, string name, double above)
-        => windows.Any(window => window.Name == name && window.Used > above);
+    extension(IReadOnlyList<PromptWindow> windows)
+    {
+        public bool Used(string name, double above)
+            => windows.Any(window => window.Name == name && window.Used > above);
+    }
 }

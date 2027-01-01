@@ -13,6 +13,8 @@ internal sealed record PromptSessionLink
 
     private readonly PromptStoredList<PromptStoredTask> tasks = new([]);
 
+    private readonly PromptLabels labels = new([]);
+
     /// <summary>
     /// Gets the version of the layout of the stored file, which the store writes as the current one every time and checks when it reads (see <see cref="IPromptSessionMigration" />).
     /// </summary>
@@ -27,6 +29,21 @@ internal sealed record PromptSessionLink
     /// Gets when the session was last loaded. It starts as the time the session was created (or branched) and is set again each time it is loaded. A file stored before the library recorded the time gets the time it was last written.
     /// </summary>
     public required DateTimeOffset LastLoaded { get; init; }
+
+    /// <summary>
+    /// Gets when a prompt last ran, or <see langword="null" /> when none has. While the session is open it can be an hour behind, as it is not worth a write for each prompt. A file with an older layout gets the time it was last written.
+    /// </summary>
+    public DateTimeOffset? LastPrompted { get; init; }
+
+    /// <summary>
+    /// Gets the caller's labels.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Labels { get => labels; init => labels = new PromptLabels(value ?? new Dictionary<string, string>()); }
+
+    /// <summary>
+    /// Gets how long the session is idle before the process of its tool is ended, or <see langword="null" /> to keep it.
+    /// </summary>
+    public TimeSpan? IdleRelease { get; init; }
 
     /// <summary>
     /// Gets which provider the session runs on, stored as <c>claude</c>, <c>codex</c> or <c>local</c>, which says whose identifier <see cref="AiSessionId" /> is.
@@ -54,6 +71,11 @@ internal sealed record PromptSessionLink
     public bool IsSystemAccessAllowed { get; init; }
 
     /// <summary>
+    /// Gets a value indicating whether the tools can change the workspace, as they could in a session stored before this was.
+    /// </summary>
+    public bool IsWorkspaceWriteAllowed { get; init; } = true;
+
+    /// <summary>
     /// Gets the identifier of the engine's session that this session branches from, until the engine has made the branch's own session at the first prompt and reported its identifier.
     /// </summary>
     public string? ForkedFrom { get; init; }
@@ -64,10 +86,18 @@ internal sealed record PromptSessionLink
     public string? ForkedAt { get; init; }
 
     /// <summary>
-    /// Gets the setup the session was created with, which says which tool runs it and holds what that tool needs of the session (the API key, and for local models the overrides of the server and models), so that loading it needs only its identifier. It is stored under the name <c>options</c>. A session stored without it cannot be loaded.
+    /// Gets the setup the session was created with, which says which tool runs it and holds what it named (the API key if it had one, and for local models the server and models), so that loading it needs only its identifier. It is stored under the name <c>options</c>. A session stored without it cannot be loaded.
     /// </summary>
     [JsonPropertyName("options")]
     public PromptSetup? Setup { get; init; }
+
+    /// <inheritdoc cref="PromptSegment.FromEnvironment" />
+    public PromptEnvironmentParts FromEnvironment { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the library made the session for one piece of work, such as a fork for a request or a helper. It is not listed, and is removed when the program that made it ended before doing so.
+    /// </summary>
+    public bool IsTemporary { get; init; }
 
     /// <summary>
     /// Gets a value indicating whether the AI has a shell tool.
@@ -120,6 +150,11 @@ internal sealed record PromptSessionLink
     public string? EndedBecause { get; init; }
 
     /// <summary>
+    /// Gets the work that runs, or that ran when the session was last closed or its application ended, or <see langword="null" /> when the latest work has ended.
+    /// </summary>
+    public PromptUnfinishedWork? Unfinished { get; init; }
+
+    /// <summary>
     /// Gets how capable the model of the session is. The model itself is chosen again from it when a prompt starts.
     /// </summary>
     public PromptCapability Capability { get; init; } = PromptCapability.Balanced;
@@ -155,7 +190,7 @@ internal sealed record PromptSessionLink
     public string? RanVersion { get; init; }
 
     /// <summary>
-    /// Gets the segments before the current one, oldest first. The current one is described by <see cref="Provider" />, <see cref="Setup" />, <see cref="AiSessionId" />, <see cref="ForkedFrom" />, <see cref="ForkedAt" />, <see cref="Handover" />, <see cref="Since" /> and <see cref="Received" />.
+    /// Gets the segments before the current one, oldest first. The current one is described by <see cref="Provider" />, <see cref="Setup" />, <see cref="FromEnvironment" />, <see cref="AiSessionId" />, <see cref="ForkedFrom" />, <see cref="ForkedAt" />, <see cref="Handover" />, <see cref="Since" /> and <see cref="Received" />.
     /// </summary>
     public IReadOnlyList<PromptSegment> Earlier { get => earlier; init => earlier = new PromptStoredList<PromptSegment>(value ?? []); }
 
@@ -182,13 +217,75 @@ internal sealed record PromptSessionLink
     /// Gets the current segment.
     /// </summary>
     [JsonIgnore]
-    public PromptSegment Current => new() { Provider = Provider, Setup = Setup, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Handover = Handover, Since = Since, Received = Received };
+    public PromptSegment Current => new() { Provider = Provider, Setup = Setup, FromEnvironment = FromEnvironment, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Handover = Handover, Since = Since, Received = Received };
 
     /// <summary>
     /// Gets every segment of the session, oldest first, the current one last.
     /// </summary>
     [JsonIgnore]
     public IReadOnlyList<PromptSegment> Segments => [.. Earlier, Current];
+
+    /// <summary>
+    /// Puts what options set into the part of them that is stored.
+    /// </summary>
+    /// <param name="options">The options, which were checked, or <see langword="null" /> for none.</param>
+    /// <returns>The link with them.</returns>
+    public PromptSessionLink With(PromptSessionOptions? options)
+        => options is null ? this : this with
+        {
+            Capability = options.Model?.Capability ?? Capability,
+            Model = options.Model is { } model ? model.Name : Model,
+            ModelVersion = options.Model is { } versioned ? versioned.Version : ModelVersion,
+            Effort = options.Effort is { } effort ? effort.Effort ?? PromptEffort.High : Effort,
+            EffortLevel = options.Effort is { } leveled ? leveled.Level : EffortLevel,
+            Instructions = options.Instructions is { } instructions ? string.IsNullOrWhiteSpace(instructions) ? null : instructions : Instructions,
+            IsShellAllowed = options.IsShellAllowed ?? IsShellAllowed,
+            IsSystemAccessAllowed = options.IsSystemAccessAllowed ?? IsSystemAccessAllowed,
+            IsWorkspaceWriteAllowed = options.IsWorkspaceWriteAllowed ?? IsWorkspaceWriteAllowed,
+            IsWebAllowed = options.IsWebAllowed ?? IsWebAllowed,
+            IsImageGenerationAllowed = options.IsImageGenerationAllowed ?? IsImageGenerationAllowed,
+            IsTaskFollowUpAllowed = options.IsTaskFollowUpAllowed ?? IsTaskFollowUpAllowed,
+            Storage = options.Storage ?? Storage,
+            Delegation = options.Delegation ?? Delegation,
+            Helpers = options.Helpers ?? Helpers,
+            Labels = options.Labels ?? Labels,
+            IdleRelease = options.IdleRelease is { } idle ? idle.Limit : IdleRelease
+        };
+
+    /// <summary>
+    /// Gives what is listed of the session.
+    /// </summary>
+    /// <returns>The description.</returns>
+    public PromptSessionInfo ToInfo()
+        => new() { Id = Id.ToString("N"), Provider = Provider, LastLoaded = LastLoaded, LastUsed = LastPrompted > LastLoaded ? LastPrompted.Value : LastLoaded, WorkspacePath = WorkingFolder, Labels = Labels };
+
+    /// <summary>
+    /// Gives all that a caller can know of the stored session.
+    /// </summary>
+    /// <returns>The details.</returns>
+    public PromptSessionDetails ToDetails()
+        => new()
+        {
+            Info = ToInfo(),
+            Setup = Setup is { } setup ? setup with { WorkspacePath = WorkspacePath } : null,
+            Options = new PromptSessionOptions
+            {
+                Model = string.IsNullOrWhiteSpace(Model) ? Capability : PromptModelTarget.Named(Model, ModelVersion, Capability),
+                Effort = string.IsNullOrWhiteSpace(EffortLevel) ? Effort : PromptEffortTarget.Named(EffortLevel),
+                Instructions = Instructions ?? string.Empty,
+                IsShellAllowed = IsShellAllowed,
+                IsSystemAccessAllowed = IsSystemAccessAllowed,
+                IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed,
+                IsWebAllowed = IsWebAllowed,
+                IsImageGenerationAllowed = IsImageGenerationAllowed,
+                IsTaskFollowUpAllowed = IsTaskFollowUpAllowed,
+                Storage = Storage,
+                Delegation = Delegation,
+                Helpers = Helpers,
+                Labels = Labels,
+                IdleRelease = IdleRelease ?? Timeout.InfiniteTimeSpan
+            }
+        };
 
     /// <summary>
     /// Makes the in-memory description of a session that was just opened: its link, and the settings every session starts with.
@@ -200,8 +297,13 @@ internal sealed record PromptSessionLink
         {
             Id = Id,
             LastLoaded = LastLoaded,
+            LastPrompted = LastPrompted,
+            Labels = Labels,
+            IdleRelease = IdleRelease,
             Engine = engine,
             Setup = Setup,
+            FromEnvironment = FromEnvironment,
+            IsTemporary = IsTemporary,
             Capability = Capability,
             Effort = Effort,
             ModelChoice = Model,
@@ -219,9 +321,11 @@ internal sealed record PromptSessionLink
             IsTaskFollowUpAllowed = IsTaskFollowUpAllowed,
             Tasks = Tasks,
             EndedBecause = EndedBecause,
+            Unfinished = Unfinished,
             WorkingFolder = WorkingFolder,
             WorkspacePath = WorkspacePath,
             IsSystemAccessAllowed = IsSystemAccessAllowed,
+            IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed,
             AiSessionId = AiSessionId,
             ForkedFrom = ForkedFrom,
             ForkedAt = ForkedAt,

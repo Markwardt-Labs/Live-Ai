@@ -46,14 +46,14 @@ internal sealed class OpenAiImageGenerator(string apiKey, string model, Uri base
 
             if (!response.IsSuccessStatusCode)
             {
-                throw new InvalidOperationException(catalog.GetReason(text, response));
+                throw catalog.Refusal(text, response);
             }
 
             return Read(text);
         }
         catch (Exception exception) when ((exception is HttpRequestException or TaskCanceledException or JsonException or FormatException) && !cancellation.IsCancellationRequested)
         {
-            throw new InvalidOperationException($"The image service could not be used: {exception.Message}");
+            throw exception.Unanswered($"The image service could not be used: {exception.Message}");
         }
     }
 
@@ -75,7 +75,7 @@ internal sealed class OpenAiImageGenerator(string apiKey, string model, Uri base
 
         if (!document.RootElement.TryGetProperty("data", out JsonElement data) || data.ValueKind != JsonValueKind.Array)
         {
-            throw new InvalidOperationException("The image service answered without any image.");
+            throw new PromptException("The image service answered without any image.");
         }
 
         foreach (JsonElement item in data.EnumerateArray())
@@ -86,6 +86,6 @@ internal sealed class OpenAiImageGenerator(string apiKey, string model, Uri base
             }
         }
 
-        return results.Count > 0 ? results : throw new InvalidOperationException("The image service answered without any image.");
+        return results.Count > 0 ? results : throw new PromptException("The image service answered without any image.");
     }
 }

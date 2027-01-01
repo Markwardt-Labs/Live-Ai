@@ -137,13 +137,13 @@ internal static class PromptModelCatalog
                 versions.Add(Version(alias, number, alias.ResolvedId ?? alias.Id));
             }
 
-            yield return new PromptModelChoice { Id = alias.Id, Name = PromptDescriptors.Capitalized(alias.Id), Latest = Version(alias, number), Versions = Newest(versions) };
+            yield return new PromptModelChoice { Id = alias.Id, Name = alias.Id.Capitalized(), Latest = Version(alias, number), Versions = Newest(versions) };
         }
 
         foreach (IGrouping<string, (PromptModel Model, string Family, string Number)> family in pinned.Where(entry => !aliases.Any(alias => string.Equals(alias.Id, entry.Family, StringComparison.OrdinalIgnoreCase))).GroupBy(entry => entry.Family))
         {
             IReadOnlyList<PromptModelVersion> versions = Newest([.. family.Select(entry => Version(entry.Model, entry.Number))]);
-            yield return new PromptModelChoice { Id = family.Key, Name = PromptDescriptors.Capitalized(family.Key), Latest = versions[0], Versions = versions };
+            yield return new PromptModelChoice { Id = family.Key, Name = family.Key.Capitalized(), Latest = versions[0], Versions = versions };
         }
 
         foreach (PromptModel other in others)
@@ -159,7 +159,7 @@ internal static class PromptModelCatalog
         foreach (IGrouping<string, (PromptModel Model, Match Match)> family in matched.Where(entry => entry.Match.Success).GroupBy(entry => entry.Match.Groups["family"].Value.ToLowerInvariant()))
         {
             IReadOnlyList<PromptModelVersion> versions = Newest([.. family.Select(entry => Version(entry.Model, entry.Match.Groups["version"].Value))]);
-            yield return new PromptModelChoice { Id = family.Key, Name = PromptDescriptors.Capitalized(family.Key), Latest = versions[0], Versions = versions };
+            yield return new PromptModelChoice { Id = family.Key, Name = family.Key.Capitalized(), Latest = versions[0], Versions = versions };
         }
 
         foreach ((PromptModel model, _) in matched.Where(entry => !entry.Match.Success))

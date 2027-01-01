@@ -19,7 +19,8 @@ internal interface ILocalServer
     /// Lists the models of the server. Ollama is asked through its own API, which also tells what each model can do, so only the models that can call tools are listed (an embedding model, for one, cannot); any other server is asked through the OpenAI compatible <c>models</c> endpoint, which lists names only, so all of its models are listed.
     /// </summary>
     /// <param name="cancellation">Cancels the listing.</param>
-    /// <returns>The models, or none when the server is not running or its answer cannot be read.</returns>
+    /// <returns>The models.</returns>
+    /// <exception cref="PromptException">The server did not answer with a list of models (<see cref="PromptFailureKind.Connection" />).</exception>
     Task<IReadOnlyList<PromptModel>> List(CancellationToken cancellation = default);
 
     /// <summary>
@@ -35,7 +36,8 @@ internal interface ILocalServer
 /// <inheritdoc />
 /// <param name="baseUrl">The address of the server's OpenAI compatible API, including its version path.</param>
 /// <param name="http">The client to ask with, or <see langword="null" /> for one of its own.</param>
-internal sealed class LocalServer(string baseUrl, HttpClient? http = null) : ILocalServer
+/// <param name="start">Starts the server when nothing listens at its address, given what tells whether it answers, or <see langword="null" /> when it is not to be started.</param>
+internal sealed class LocalServer(string baseUrl, HttpClient? http = null, Func<Func<CancellationToken, Task<bool>>, CancellationToken, Task>? start = null) : ILocalServer
 {
     private readonly HttpClient client = http ?? new HttpClient();
 
@@ -50,7 +52,7 @@ internal sealed class LocalServer(string baseUrl, HttpClient? http = null) : ILo
     private readonly Regex derived = new(@"[:-]liveai-ctx\d+$", RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// Gets how long the listing waits for the server before it gives none.
+    /// Gets how long the listing waits for the server before it fails.
     /// </summary>
     internal TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);
 
@@ -74,20 +76,47 @@ internal sealed class LocalServer(string baseUrl, HttpClient? http = null) : ILo
     /// <inheritdoc />
     public async Task<IReadOnlyList<PromptModel>> List(CancellationToken cancellation = default)
     {
+        try
+        {
+            return await Read(cancellation);
+        }
+        catch (PromptException exception) when (start is not null && exception.InnerException is HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError })
+        {
+        }
+
+        await start(Answers, cancellation);
+        return await Read(cancellation);
+    }
+
+    private async Task<bool> Answers(CancellationToken cancellation = default)
+    {
+        try
+        {
+            _ = await Read(cancellation);
+            return true;
+        }
+        catch (PromptException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<IReadOnlyList<PromptModel>> Read(CancellationToken cancellation = default)
+    {
         using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         limit.CancelAfter(Timeout);
 
         try
         {
-            return await Ollama(limit.Token) ?? await Compatible(limit.Token);
+            return await Ollama(limit.Token) ?? await Compatible(limit.Token) ?? throw Unanswered("it has no list of models there");
         }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (!cancellation.IsCancellationRequested)
         {
-            return [];
+            throw Unanswered($"it took longer than {Timeout.TotalSeconds:0} seconds", exception);
         }
         catch (Exception exception) when (exception is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException or UriFormatException)
         {
-            return [];
+            throw Unanswered(exception.Message, exception);
         }
     }
 
@@ -109,6 +138,9 @@ internal sealed class LocalServer(string baseUrl, HttpClient? http = null) : ILo
             return null;
         }
     }
+
+    private PromptException Unanswered(string reason, Exception? cause = null)
+        => new(PromptFailureKind.Connection, $"The model server at {api} could not be asked for its models: {reason}.", null, null, cause);
 
     private async Task<IReadOnlyList<PromptModel>?> Ollama(CancellationToken cancellation)
     {
@@ -201,18 +233,18 @@ internal sealed class LocalServer(string baseUrl, HttpClient? http = null) : ILo
         return loaded;
     }
 
-    private async Task<IReadOnlyList<PromptModel>> Compatible(CancellationToken cancellation)
+    private async Task<IReadOnlyList<PromptModel>?> Compatible(CancellationToken cancellation)
     {
         if (await Get($"{api}/models", cancellation) is not { } listed)
         {
-            return [];
+            return null;
         }
 
         using (listed)
         {
             if (!listed.RootElement.TryGetProperty("data", out JsonElement data) || data.ValueKind != JsonValueKind.Array)
             {
-                return [];
+                return null;
             }
 
             return [.. data.EnumerateArray().Where(entry => entry.TryGetProperty("id", out JsonElement id) && id.ValueKind == JsonValueKind.String).Select(entry => entry.GetProperty("id").GetString()!).Select(name => new PromptModel

@@ -8,7 +8,7 @@ public sealed class PromptSessionSettingsStoredTests : IDisposable
         => temp.Dispose();
 
     private Prompter Subject()
-        => new(temp.Path) { Environment = new PromptEnvironment { ClaudeCommand = "/no/such/claude", ClaudeConfigFolder = temp.Combine("claude") } };
+        => new(temp.Path, environment: new PromptEnvironment { ClaudeCommand = "/no/such/claude", ClaudeConfigFolder = temp.Combine("claude") });
 
     private async Task<JsonElement> Stored(string id, Func<JsonElement, bool> condition)
     {

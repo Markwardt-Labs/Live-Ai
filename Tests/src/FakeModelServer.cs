@@ -5,7 +5,7 @@ namespace Markwardt.LiveAi.Tests;
 /// </summary>
 public sealed class FakeModelServer : IDisposable
 {
-    private readonly HttpListener listener = new();
+    private readonly HttpListener listener;
 
     private readonly Dictionary<string, (int Status, string Body)> routes = [];
 
@@ -22,13 +22,7 @@ public sealed class FakeModelServer : IDisposable
     /// </summary>
     public FakeModelServer()
     {
-        TcpListener probe = new(IPAddress.Loopback, 0);
-        probe.Start();
-        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        Root = $"http://127.0.0.1:{port}";
-        listener.Prefixes.Add($"{Root}/");
-        listener.Start();
+        (listener, Root) = LocalListener.Start();
         serving = Serve();
     }
 

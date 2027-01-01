@@ -8,8 +8,8 @@ public sealed class FakePrompterModelsTests
         PromptModelChoice choice = new() { Id = "opus", Name = "Opus", Latest = new PromptModelVersion { ModelId = "opus" } };
         FakePrompter prompter = new() { Models = setup => setup is ClaudeSetup ? [choice] : [] };
 
-        Assert.Equal([choice], await prompter.ListModels(new ClaudeSetup()));
-        Assert.Empty(await prompter.ListModels(new CodexSetup()));
+        Assert.Equal([choice], (await prompter.ListModels(new ClaudeSetup())).Models);
+        Assert.Empty((await prompter.ListModels(new CodexSetup())).Models);
     }
 
     [Fact]
@@ -35,6 +35,6 @@ public sealed class FakePrompterModelsTests
 
         FakePrompt prompt = Assert.Single(session.Prompts);
         Assert.Equal(("sol", "6.2", "xhigh"), (prompt.Model.Name, prompt.Model.Version, prompt.Effort.Level));
-        Assert.Equal("sol 6.2", session.Descriptors["Model"]);
+        Assert.Equal("sol 6.2", session.Model?.ModelName);
     }
 }

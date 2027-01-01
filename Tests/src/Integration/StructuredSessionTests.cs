@@ -40,7 +40,7 @@ public sealed class StructuredSessionTests : IDisposable
     {
         IPromptSession session = await Create(Claude());
 
-        await session.Request<Answer>(new Question("rate", ["a", "b"], Level.High));
+        await session.Request<Question, Answer>(new Question("rate", ["a", "b"], Level.High));
 
         Assert.Equal("""{"task":"rate","items":["a","b"],"level":"High"}""", await temp.ReadPrompt());
     }
@@ -50,7 +50,7 @@ public sealed class StructuredSessionTests : IDisposable
     {
         IPromptSession session = await Create(Codex());
 
-        Answer answer = await session.Request<Answer>(new Question("rate", [], Level.Low));
+        Answer answer = await session.Request<Question, Answer>(new Question("rate", [], Level.Low));
 
         Assert.Equal(new Answer("fine", 7, new Details("n")), answer);
         JsonElement turn = Assert.Single(await new FakeCodex(temp).Parameters("turn/start"));
@@ -106,7 +106,7 @@ public sealed class StructuredSessionTests : IDisposable
     {
         IPromptSession session = await Create(Claude("IFS= read -r line\necho '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"I would rather not.\"}]}}'\necho '{\"type\":\"result\",\"is_error\":false,\"session_id\":\"s\"}'"));
 
-        PromptSessionOutputException exception = await Assert.ThrowsAsync<PromptSessionOutputException>(() => session.Request<Answer>("rate it"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request<Answer>("rate it"));
 
         Assert.Equal("I would rather not.", exception.Output);
     }
@@ -116,7 +116,7 @@ public sealed class StructuredSessionTests : IDisposable
     {
         IPromptSession session = await Create(Claude("IFS= read -r line\necho '{\"type\":\"result\",\"is_error\":false,\"session_id\":\"s\",\"structured_output\":{\"summary\":\"no score\"}}'"));
 
-        PromptSessionOutputException exception = await Assert.ThrowsAsync<PromptSessionOutputException>(() => session.Request<Answer>("rate it"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request<Answer>("rate it"));
 
         Assert.Equal("""{"summary":"no score"}""", exception.Output);
     }
@@ -126,7 +126,7 @@ public sealed class StructuredSessionTests : IDisposable
     {
         IPromptSession session = await Create(Claude("IFS= read -r line\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"Invalid API key\"}'\nexit 1"));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request<Answer>("rate it"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request<Answer>("rate it"));
 
         Assert.Equal("Invalid API key", exception.Message);
     }
@@ -136,7 +136,7 @@ public sealed class StructuredSessionTests : IDisposable
     {
         IPromptSession session = await Create(Claude());
 
-        await Assert.ThrowsAsync<PromptSessionOutputException>(() => session.Request<string[]>("list"));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request<string[]>("list"));
 
         string[] arguments = await File.ReadAllLinesAsync(temp.Combine("claude-args.txt"));
         using JsonDocument schema = JsonDocument.Parse(arguments[Array.IndexOf(arguments, "--json-schema") + 1]);

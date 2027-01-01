@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi.Tests;
 
 /// <summary>
-/// Writes a script that stands in for <c>opencode</c>: as <c>serve --stdio</c> it reports the address of a <see cref="FakeOpenCodeServer" /> and waits until its standard input closes; as <c>session export</c>, <c>session delete</c>, <c>api</c> and <c>run</c> it answers from files; and it keeps its arguments, environment and configuration for the test to read.
+/// Writes a script that stands in for <c>opencode</c>: as <c>serve --stdio</c> it reports the address of a <see cref="FakeOpenCodeServer" /> and waits until its standard input closes; as <c>session delete</c>, <c>api</c> and <c>run</c> it answers from files; and it keeps its arguments, environment and configuration for the test to read.
 /// </summary>
 /// <param name="temp">The folder the script and its logs are in.</param>
 public sealed class FakeOpenCode(TempFolder temp)
@@ -11,7 +11,7 @@ public sealed class FakeOpenCode(TempFolder temp)
     /// </summary>
     /// <param name="server">The server to report, or <see langword="null" /> for a script that has none. A script with a server also lists the models <c>fake/model</c> and <c>fake/big</c>.</param>
     /// <param name="name">The file name of the script.</param>
-    /// <param name="export">What <c>session export</c> prints, or <see langword="null" /> for a session that is not found.</param>
+    /// <param name="export">The conversation, as an object whose <c>messages</c> are oldest first, or <see langword="null" /> for a session that is not found.</param>
     /// <param name="fork">What <c>api</c> prints, or <see langword="null" /> for nothing.</param>
     /// <returns>The path of the script.</returns>
     public string Script(FakeOpenCodeServer? server = null, string name = "opencode", string? export = null, string? fork = null)
@@ -24,7 +24,13 @@ public sealed class FakeOpenCode(TempFolder temp)
 
         if (export is not null)
         {
-            File.WriteAllText(temp.Combine("export.json"), export);
+            using JsonDocument conversation = JsonDocument.Parse(export);
+            File.WriteAllText(temp.Combine("messages.json"), $"{{\"data\":[{string.Join(',', conversation.RootElement.GetProperty("messages").EnumerateArray().Reverse().Select(message => message.GetRawText()))}]}}");
+
+            if (server is not null)
+            {
+                server.History = _ => [.. JsonDocument.Parse(export).RootElement.GetProperty("messages").EnumerateArray()];
+            }
         }
 
         if (fork is not null)
@@ -46,11 +52,13 @@ public sealed class FakeOpenCode(TempFolder temp)
               exit 0;;
             session)
               case "$2" in
-              export) if [ -f "@TEMP@/export.json" ]; then cat "@TEMP@/export.json"; else echo "Session not found: $4"; fi;;
               delete) echo "deleted";;
               esac
               exit 0;;
             api)
+              case "$4" in
+              */message*) if [ -f "@TEMP@/messages.json" ]; then cat "@TEMP@/messages.json"; exit 0; else echo '{"_tag":"SessionNotFoundError","message":"Session not found"}'; echo "HTTP 404 Not Found" >&2; exit 1; fi;;
+              esac
               if [ "$4" = "/api/model" ] && [ -f "@TEMP@/default-models.json" ]; then cat "@TEMP@/default-models.json"
               elif [ -f "@TEMP@/api-response.json" ]; then cat "@TEMP@/api-response.json"; fi
               exit 0;;

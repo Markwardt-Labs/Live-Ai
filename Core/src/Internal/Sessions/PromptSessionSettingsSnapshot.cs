@@ -26,6 +26,11 @@ internal sealed record PromptSessionSettingsSnapshot
     public required bool IsSystemAccessAllowed { get; init; }
 
     /// <summary>
+    /// Gets a value indicating whether the tools can change the workspace.
+    /// </summary>
+    public bool IsWorkspaceWriteAllowed { get; init; } = true;
+
+    /// <summary>
     /// Gets a value indicating whether the AI has a tool to fetch web pages.
     /// </summary>
     public required bool IsWebAllowed { get; init; }
@@ -56,6 +61,16 @@ internal sealed record PromptSessionSettingsSnapshot
     public string? Instructions { get; init; }
 
     /// <summary>
+    /// Gets the instructions of the application, or <see langword="null" /> for none.
+    /// </summary>
+    public string? ApplicationInstructions { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the session reports what happens in between.
+    /// </summary>
+    public bool IsDetailReported { get; init; } = true;
+
+    /// <summary>
     /// Gets how the session storage and the temporary folder behave.
     /// </summary>
     public required PromptStorageSettings Storage { get; init; }
@@ -71,6 +86,16 @@ internal sealed record PromptSessionSettingsSnapshot
     public IReadOnlyList<PromptHelper> Helpers { get; init; } = [];
 
     /// <summary>
+    /// Gets the caller's labels.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Labels { get; init; } = new PromptLabels([]);
+
+    /// <summary>
+    /// Gets how long the session is idle before the process of its tool is ended, or <see langword="null" /> to keep it.
+    /// </summary>
+    public TimeSpan? IdleRelease { get; init; }
+
+    /// <summary>
     /// Gets the external MCP servers by name.
     /// </summary>
     public required IReadOnlyDictionary<string, PromptMcpServer> McpServers { get; init; }
@@ -81,35 +106,53 @@ internal sealed record PromptSessionSettingsSnapshot
     public required IReadOnlyList<PromptTool> Tools { get; init; }
 
     /// <summary>
-    /// Sets every setting to what this snapshot holds, replacing the tools and external servers.
+    /// Puts the settings that are stored or that a tool is started with into the record of a session.
+    /// </summary>
+    /// <param name="record">The record.</param>
+    /// <returns>The record with these settings.</returns>
+    public PromptSessionRecord ApplyTo(PromptSessionRecord record)
+        => record with { Capability = Model.Capability, Effort = Effort.Effort ?? PromptEffort.High, ModelChoice = Model.Name, ModelVersion = Model.Version, EffortLevel = Effort.Level, IsShellAllowed = IsShellAllowed, IsSystemAccessAllowed = IsSystemAccessAllowed, IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed, IsWebAllowed = IsWebAllowed, IsImageGenerationAllowed = IsImageGenerationAllowed, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, Instructions = Instructions, ApplicationInstructions = ApplicationInstructions, IsDetailReported = IsDetailReported, Storage = Storage, Delegation = Delegation, Helpers = Helpers, Labels = Labels, IdleRelease = IdleRelease, NativeSearch = IsWebAllowed && Search is null && record.Engine.NativeSearch, McpServers = new Dictionary<string, PromptMcpServer>(McpServers) };
+
+    /// <summary>
+    /// Makes the settings for another provider: a model or effort level asked for by name belongs to its own, so the general choice takes its place.
+    /// </summary>
+    /// <returns>The settings without names.</returns>
+    public PromptSessionSettingsSnapshot Generalized()
+        => this with { Model = Model.Capability, Effort = Effort.Effort ?? PromptEffort.High };
+
+    /// <summary>
+    /// Sets every setting of a new session to what this snapshot holds.
     /// </summary>
     /// <param name="target">The settings to set.</param>
     public void CopyTo(PromptSessionSettings target)
-    {
-        target.Model = Model;
-        target.Effort = Effort;
-        target.IsShellAllowed = IsShellAllowed;
-        target.IsSystemAccessAllowed = IsSystemAccessAllowed;
-        target.IsWebAllowed = IsWebAllowed;
-        target.Instructions = Instructions;
-        target.Storage = Storage;
-        target.Delegation = Delegation;
-        target.Helpers = Helpers;
-        target.IsImageGenerationAllowed = IsImageGenerationAllowed;
-        target.IsTaskFollowUpAllowed = IsTaskFollowUpAllowed;
-        target.Asker = Asker;
-        target.Search = Search;
-        target.McpServers.Clear();
-        target.Tools.Clear();
+        => target.Apply(ToOptions());
 
-        foreach ((string name, PromptMcpServer server) in McpServers)
+    /// <summary>
+    /// Gives the settings as options that set each of them.
+    /// </summary>
+    /// <returns>The options.</returns>
+    public PromptSessionOptions ToOptions()
+        => new()
         {
-            target.McpServers[name] = server;
-        }
-
-        foreach (PromptTool tool in Tools)
-        {
-            target.Tools.Add(tool);
-        }
-    }
+            Model = Model,
+            Effort = Effort,
+            Instructions = Instructions ?? string.Empty,
+            ApplicationInstructions = ApplicationInstructions ?? string.Empty,
+            IsDetailReported = IsDetailReported,
+            IsShellAllowed = IsShellAllowed,
+            IsSystemAccessAllowed = IsSystemAccessAllowed,
+            IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed,
+            IsWebAllowed = IsWebAllowed,
+            IsImageGenerationAllowed = IsImageGenerationAllowed,
+            IsTaskFollowUpAllowed = IsTaskFollowUpAllowed,
+            Storage = Storage,
+            Delegation = Delegation,
+            Helpers = Helpers,
+            Labels = Labels,
+            IdleRelease = IdleRelease ?? Timeout.InfiniteTimeSpan,
+            Tools = Tools,
+            McpServers = McpServers,
+            Asker = Asker,
+            Search = Search
+        };
 }

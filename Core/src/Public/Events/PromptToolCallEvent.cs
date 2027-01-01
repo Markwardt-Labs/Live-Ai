@@ -21,14 +21,16 @@ public sealed record PromptToolCallEvent : PromptEvent
     public required string Name { get; init; }
 
     /// <summary>
-    /// Gets the arguments the AI gave, as JSON text.
+    /// Gets the arguments the AI gave, which are an empty object when it gave none.
     /// </summary>
-    public string Input { get; init; } = "{}";
+    public JsonElement Input { get; init; } = JsonElement.Parse("{}");
 
-    /// <summary>
-    /// Gets the arguments of the call as JSON, read from <see cref="Input" /> each time it is used.
-    /// </summary>
-    /// <exception cref="JsonException"><see cref="Input" /> is not valid JSON.</exception>
-    public JsonElement Arguments
-        => JsonDocument.Parse(Input).RootElement.Clone();
+    /// <inheritdoc />
+    /// <remarks>Inputs are equal when they say the same, however they are written.</remarks>
+    public bool Equals(PromptToolCallEvent? other)
+        => base.Equals(other) && Id == other.Id && Server == other.Server && Name == other.Name && JsonElement.DeepEquals(Input, other.Input);
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+        => HashCode.Combine(base.GetHashCode(), Id, Server, Name);
 }

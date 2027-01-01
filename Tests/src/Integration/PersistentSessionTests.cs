@@ -51,7 +51,7 @@ public sealed class PersistentSessionTests : IDisposable
         echo '{"type":"result","is_error":false,"session_id":"persistent-session"}'
         """);
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
         await session.Send("first");
         await WaitFor(() => session.State == PromptSessionState.Working && File.Exists(temp.Combine("frames.txt")));
@@ -119,7 +119,7 @@ public sealed class PersistentSessionTests : IDisposable
         fi
         """);
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
         await session.Send("first");
         await WaitFor(() => File.Exists(temp.Combine("first")));
         await session.Send("second");
@@ -174,9 +174,26 @@ public sealed class PersistentSessionTests : IDisposable
         {{{{{end}}}}}
         """);
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Equal(new PromptUsage { InputTokens = 12, CachedInputTokens = 2, OutputTokens = 5 }, session.Usage);
+    }
+
+    [Fact]
+    public async Task WhatAFailedPromptUsedWithoutDetails_IsCountedOnceForEachMessage()
+    {
+        IPromptSession session = await Session("""
+        echo '{"type":"assistant","message":{"id":"a","usage":{"input_tokens":7,"cache_read_input_tokens":2,"output_tokens":1},"content":[{"type":"thinking","thinking":"x"}]}}'
+        echo '{"type":"assistant","message":{"id":"a","usage":{"input_tokens":7,"cache_read_input_tokens":2,"output_tokens":4},"content":[{"type":"text","text":"y"}]}}'
+        echo '{"type":"assistant","message":{"id":"b","usage":{"input_tokens":5,"output_tokens":1},"content":[{"type":"text","text":"z"}]}}'
+        exit 3
+        """);
+        session.Transient.IsDetailReported = false;
+
+        await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
+
+        Assert.Equal(new PromptUsage { InputTokens = 12, CachedInputTokens = 2, OutputTokens = 5 }, session.Usage);
+        Assert.DoesNotContain("--include-partial-messages", await File.ReadAllTextAsync(temp.Combine("args.txt")), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -187,7 +204,7 @@ public sealed class PersistentSessionTests : IDisposable
         echo '{"type":"result","is_error":true,"session_id":"persistent-session","result":"boom","usage":{"input_tokens":30,"output_tokens":9}}'
         """);
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Equal(new PromptUsage { InputTokens = 30, OutputTokens = 9 }, session.Usage);
     }
@@ -267,7 +284,7 @@ public sealed class PersistentSessionTests : IDisposable
     {
         await using IPromptSession session = await Session("if [ $n = 1 ]; then echo '{\"type\":\"result\",\"is_error\":true,\"result\":\"overloaded\"}'; else " + Reply("fine") + "; fi");
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("first"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("first"));
         string reply = await session.Request("second");
 
         Assert.Equal("overloaded", exception.Message);
@@ -280,7 +297,7 @@ public sealed class PersistentSessionTests : IDisposable
     {
         await using IPromptSession session = await Session("echo 'crashed hard' >&2\nexit 3");
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("first"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("first"));
 
         Assert.Equal("crashed hard", exception.Message);
     }
@@ -314,7 +331,8 @@ public sealed class PersistentSessionTests : IDisposable
         Assert.Equal(2, pids.Length);
         await WaitFor(() => !Alive(first));
         Assert.False(Alive(first));
-        Assert.Contains("Be brief.", string.Join('\n', await File.ReadAllLinesAsync(temp.Combine("args.txt"))));
+        string[] arguments = await File.ReadAllLinesAsync(temp.Combine("args.txt"));
+        Assert.Contains("Be brief.", await File.ReadAllTextAsync(arguments[Array.IndexOf(arguments, "--append-system-prompt-file") + 1]));
     }
 
     [Fact]
@@ -389,7 +407,7 @@ public sealed class PersistentSessionTests : IDisposable
         await session.Request("first");
 
         session.Configuration.Model = PromptCapability.Strong;
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("second"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("second"));
 
         Assert.Equal("no such model", exception.Message);
     }
@@ -400,20 +418,20 @@ public sealed class PersistentSessionTests : IDisposable
         string vague = Answering("""{"subtype":"success","request_id":"@RID@","response":{}}""");
         await using IPromptSession session = await Session(Reply("hi"), controls: vague);
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.GetContext());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.GetContext());
 
         Assert.Contains("did not report", exception.Message);
     }
 
     [Fact]
-    public async Task GetContext_WhenTheToolReportsNoWindow_IsASizeOfNothing()
+    public async Task GetContext_WhenTheToolReportsNoWindow_HasNoLimit()
     {
         string windowless = Answering("""{"subtype":"success","request_id":"@RID@","response":{"totalTokens":77}}""");
         await using IPromptSession session = await Session(Reply("hi"), controls: windowless);
 
         PromptContext context = await session.GetContext();
 
-        Assert.Equal((77, 0, 0), (context.Tokens, context.Limit, context.Used));
+        Assert.Equal((77, null, null), (context.Tokens, context.Limit, context.Used));
     }
 
     [Fact]
@@ -428,7 +446,7 @@ public sealed class PersistentSessionTests : IDisposable
             """;
         await using IPromptSession session = await Session(Reply("hi"), controls: stopping);
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.GetContext());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.GetContext());
 
         Assert.Contains("stopped", exception.Message);
     }
@@ -484,7 +502,7 @@ public sealed class PersistentSessionTests : IDisposable
         await using IPromptSession session = await Session(Structured("""{"summary":"fine","score":1}"""));
 
         Answer first = await session.Request<Answer>("one");
-        Answer second = await session.Request<Answer>(new Question("two", [], Level.Low));
+        Answer second = await session.Request<Question, Answer>(new Question("two", [], Level.Low));
 
         Assert.Equal(first, second);
         Assert.Single(await Pids());
@@ -533,13 +551,13 @@ public sealed class PersistentSessionTests : IDisposable
         ManualTime time = new();
         IPromptSession session = await Session(Retry(529), controls: Interruptible, time: time);
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
         Task request = session.Request("go");
         await WaitFor(() => recorder.Values.OfType<PromptRetryEvent>().Any());
         time.Advance(TimeSpan.FromMinutes(10));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => request);
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => request);
         Assert.Equal(PromptFailureKind.Overloaded, exception.Failure.Kind);
         Assert.StartsWith("Retried for 10 minutes without success.", exception.Message);
     }
@@ -550,7 +568,7 @@ public sealed class PersistentSessionTests : IDisposable
         string rejected = """echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1795542194}}'""";
         IPromptSession session = await Session(rejected + "\n" + Retry(429), controls: Interruptible);
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Equal((PromptFailureKind.UsageLimit, DateTimeOffset.FromUnixTimeSeconds(1795542194)), (exception.Failure.Kind, exception.Failure.ResetsAt));
     }

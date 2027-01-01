@@ -15,15 +15,13 @@ internal interface IPromptSessionMigration
     /// </summary>
     /// <param name="link">The content of the file as JSON.</param>
     /// <returns>The version the file had when it needed an upgrade, or <see langword="null" /> when it had the current one or could not be upgraded because its tool is not known (it is left as it was).</returns>
-    /// <exception cref="PromptSessionException">A newer version of the library wrote the file, or it names a layout that does not exist.</exception>
+    /// <exception cref="PromptException">A newer version of the library wrote the file, or it names a layout that does not exist.</exception>
     int? Upgrade(JsonObject link);
 }
 
 /// <inheritdoc />
 internal sealed class PromptSessionMigration : IPromptSessionMigration
 {
-    private readonly List<Func<JsonObject, bool>> steps = [];
-
     /// <summary>
     /// Initializes a new instance of the <see cref="PromptSessionMigration" /> class.
     /// </summary>
@@ -34,7 +32,10 @@ internal sealed class PromptSessionMigration : IPromptSessionMigration
         steps.Add(UpgradeToFour);
         steps.Add(UpgradeToFive);
         steps.Add(UpgradeToSix);
+        steps.Add(UpgradeToSeven);
     }
+
+    private readonly List<Func<JsonObject, bool>> steps = [];
 
     /// <inheritdoc />
     public int Version => 1 + steps.Count;
@@ -46,12 +47,12 @@ internal sealed class PromptSessionMigration : IPromptSessionMigration
 
         if (found < 1)
         {
-            throw new PromptSessionException($"The stored session has the layout {found}, which does not exist.");
+            throw new PromptException($"The stored session has the layout {found}, which does not exist.");
         }
 
         if (found > Version)
         {
-            throw new PromptSessionException($"The stored session was written by a newer version of the library (layout {found}, this one reads up to {Version}).");
+            throw new PromptException($"The stored session was written by a newer version of the library (layout {found}, this one reads up to {Version}).");
         }
 
         for (int step = found - 1; step < steps.Count; step++)
@@ -77,6 +78,35 @@ internal sealed class PromptSessionMigration : IPromptSessionMigration
 
     private string? Text(JsonNode? node)
         => node is JsonValue value && value.TryGetValue(out string? text) ? text : null;
+
+    // Seven stores which parts of the setup came from the environment instead of their values. An older file cannot say where its key came from, so it keeps it, which the missing field says. The server and models of local models moved out of an object of their own.
+    private bool UpgradeToSeven(JsonObject link)
+    {
+        Flatten(link["options"]);
+
+        foreach (JsonNode? holder in (IEnumerable<JsonNode?>)[.. Items(link["earlier"]), .. Items(link["retired"]), .. Items(link["helpers"])])
+        {
+            Flatten((holder as JsonObject)?["setup"]);
+        }
+
+        return true;
+    }
+
+    private JsonArray Items(JsonNode? list)
+        => list as JsonArray ?? [];
+
+    private void Flatten(JsonNode? setup)
+    {
+        if (setup is JsonObject given && given["overrides"] is { } overrides)
+        {
+            given.Remove("overrides");
+
+            foreach ((string name, JsonNode? value) in overrides as JsonObject ?? [])
+            {
+                given[name] = value?.DeepClone();
+            }
+        }
+    }
 
     // Six adds the chain of conversations of a session that was moved; a session stored before has one conversation, which the missing fields say.
     private bool UpgradeToSix(JsonObject link)

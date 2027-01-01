@@ -90,7 +90,148 @@ internal interface IStoragePool : IAsyncDisposable
 /// <param name="report">Receives what is worth a look, or <see langword="null" /> to drop it.</param>
 internal sealed class StoragePool(TimeProvider time, PromptStorageSettings settings, string? root, Action<string>? report = null) : IStoragePool
 {
-    private static readonly string[] folderNames = ["session", "temp"];
+    private static readonly string[] folderNames = ["session", "temp", RemovedName];
+
+    /// <summary>
+    /// Gets the name of the folder beside the stores that takes what is on its way to be removed.
+    /// </summary>
+    public static string RemovedName => "removed";
+
+    /// <summary>
+    /// Removes what the sessions that ended without cleaning up left in their folders in the data folder: the folders of the sessions whose lock is not held. A folder whose name is not that of a session, and anything in a session's folder other than its storage, is left alone.
+    /// </summary>
+    /// <param name="dataFolder">The data folder.</param>
+    public static void ClearOrphans(string dataFolder)
+    {
+        if (!Directory.Exists(dataFolder))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string folder in Directory.EnumerateDirectories(dataFolder))
+            {
+                string name = System.IO.Path.GetFileName(folder);
+
+                if (name.Length == 32 && name.All(Uri.IsHexDigit))
+                {
+                    TryClear(folder);
+                }
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // What is left is tried again by the next one.
+        }
+    }
+
+    /// <summary>
+    /// Removes the storage of a session from its folder in the data folder, unless a live session holds it.
+    /// </summary>
+    /// <param name="folder">The folder of the session.</param>
+    /// <returns><see langword="true" /> when the storage is gone or was never there, <see langword="false" /> when a live session holds it or it could not be removed.</returns>
+    public static bool TryClear(string folder)
+    {
+        try
+        {
+            if (!Directory.Exists(folder))
+            {
+                return true;
+            }
+
+            using IFileLock? guard = FileLock.TryTake(LockOf(folder));
+            return guard is not null && Clear(folder, guard);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes the storage of a session from its folder for the one who holds the lock on it. The lock goes last, so that nobody takes the folder while something is still in it.
+    /// </summary>
+    /// <param name="folder">The folder of the session.</param>
+    /// <param name="guard">The lock on the folder, which the caller still has to dispose.</param>
+    /// <returns><see langword="true" />, as what cannot be removed throws.</returns>
+    /// <exception cref="IOException">Something could not be removed.</exception>
+    /// <exception cref="UnauthorizedAccessException">Something may not be removed.</exception>
+    public static bool Clear(string folder, IFileLock guard)
+    {
+        foreach (string name in folderNames)
+        {
+            new DirectoryInfo(System.IO.Path.Combine(folder, name)).Remove();
+        }
+
+        guard.Remove();
+
+        if (!Directory.EnumerateFileSystemEntries(folder).Any())
+        {
+            Directory.Delete(folder);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Makes the folder of a session for its owner only and takes the lock on it.
+    /// </summary>
+    /// <param name="folder">The folder.</param>
+    /// <returns>The lock.</returns>
+    /// <exception cref="IOException">The folder cannot be made, or another session holds it.</exception>
+    /// <exception cref="UnauthorizedAccessException">The folder cannot be made or used.</exception>
+    public static IFileLock Hold(string folder)
+    {
+        int attempts = 20;
+
+        for (int attempt = 1; attempt <= attempts; attempt++)
+        {
+            try
+            {
+                MakeFolder(folder);
+
+                if (FileLock.TryTake(LockOf(folder)) is { } taken)
+                {
+                    return taken;
+                }
+            }
+            catch (IOException) when (attempt < attempts)
+            {
+                // Another session that looks for what ended sessions left removed the folder while it was being made or before it was locked.
+            }
+
+            Thread.Sleep(10);
+        }
+
+        throw new IOException($"Another session holds '{folder}'.");
+    }
+
+    private static string LockOf(string folder)
+        => System.IO.Path.Combine(folder, "live");
+
+    private static void MakeFolder(string folder)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(folder);
+        }
+        else
+        {
+            Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    private static void Remove(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
 
     private readonly object gate = new();
 
@@ -116,7 +257,9 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
 
     private ITimer? sweeper;
 
-    private FileStream? held;
+    private IFileLock? held;
+
+    private Task clearing = Task.CompletedTask;
 
     private long memoryUsed;
 
@@ -173,75 +316,6 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
                 sweeper?.Change(Interval(), Interval());
                 Wake();
             }
-        }
-    }
-
-    /// <summary>
-    /// Removes what the sessions that ended without cleaning up left in their folders in the data folder: the folders of the sessions whose lock is not held. A folder whose name is not that of a session, and anything in a session's folder other than its storage, is left alone.
-    /// </summary>
-    /// <param name="dataFolder">The data folder.</param>
-    public static void ClearOrphans(string dataFolder)
-    {
-        if (!Directory.Exists(dataFolder))
-        {
-            return;
-        }
-
-        foreach (string folder in Directory.EnumerateDirectories(dataFolder))
-        {
-            string name = System.IO.Path.GetFileName(folder);
-
-            if (name.Length == 32 && name.All(Uri.IsHexDigit))
-            {
-                TryClear(folder);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Removes the storage of a session from its folder in the data folder, unless a live session holds it.
-    /// </summary>
-    /// <param name="folder">The folder of the session.</param>
-    /// <returns><see langword="true" /> when the storage is gone or was never there, <see langword="false" /> when a live session holds it or it could not be removed.</returns>
-    public static bool TryClear(string folder)
-    {
-        try
-        {
-            string lockPath = System.IO.Path.Combine(folder, "live");
-            FileStream? guard = File.Exists(lockPath) ? new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null;
-
-            try
-            {
-                foreach (string name in folderNames)
-                {
-                    string inside = System.IO.Path.Combine(folder, name);
-
-                    if (Directory.Exists(inside))
-                    {
-                        Directory.Delete(inside, true);
-                    }
-                }
-            }
-            finally
-            {
-                guard?.Dispose();
-            }
-
-            if (guard is not null)
-            {
-                File.Delete(lockPath);
-            }
-
-            if (Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any())
-            {
-                Directory.Delete(folder);
-            }
-
-            return true;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return false;
         }
     }
 
@@ -378,6 +452,14 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
             }
         }
 
+        Task cleared;
+
+        lock (disk)
+        {
+            cleared = clearing;
+        }
+
+        await cleared;
         List<string> garbage = [];
 
         lock (gate)
@@ -393,27 +475,27 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
 
         lock (disk)
         {
-            held?.Dispose();
-            held = null;
+            if (held is not null)
+            {
+                try
+                {
+                    Clear(root!, held);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    Report($"The storage of the session could not be removed ({exception.Message}).");
+                }
 
-            if (root is not null)
+                held.Dispose();
+                held = null;
+            }
+            else if (root is not null)
             {
                 TryClear(root);
             }
         }
 
         stopping.Dispose();
-    }
-
-    private static void Remove(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-        }
     }
 
     private TimeSpan Interval()
@@ -443,40 +525,37 @@ internal sealed class StoragePool(TimeProvider time, PromptStorageSettings setti
 
     private void Prepare()
     {
-        FileStreamOptions options = new() { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        IFileLock taken = Hold(root!);
 
         try
         {
-            MakeFolder(root!);
-            held = new FileStream(System.IO.Path.Combine(root!, "live"), options);
-        }
-        catch (DirectoryNotFoundException)
-        {
-            // The sweep of another session for ended sessions can remove the new empty folder between the two steps.
-            MakeFolder(root!);
-            held = new FileStream(System.IO.Path.Combine(root!, "live"), options);
-        }
+            string removed = System.IO.Path.Combine(root!, RemovedName);
 
-        foreach (string name in folderNames)
-        {
-            string stale = System.IO.Path.Combine(root!, name);
-
-            if (Directory.Exists(stale))
+            foreach (string stale in folderNames.Where(name => name != RemovedName).Select(name => System.IO.Path.Combine(root!, name)).Where(Directory.Exists))
             {
-                Directory.Delete(stale, true);
+                new DirectoryInfo(stale).Detach(removed);
             }
+
+            // What a session that crashed left can be large, and nobody has to wait for it.
+            clearing = Task.Run(() => Forget(removed));
+            held = taken;
+        }
+        catch
+        {
+            taken.Dispose();
+            throw;
         }
     }
 
-    private void MakeFolder(string folder)
+    private void Forget(string folder)
     {
-        if (OperatingSystem.IsWindows())
+        try
         {
-            Directory.CreateDirectory(folder);
+            new DirectoryInfo(folder).Remove();
         }
-        else
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Report($"What an earlier session left could not be removed ({exception.Message}).");
         }
     }
 

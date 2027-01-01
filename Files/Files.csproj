@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RootNamespace>Markwardt.LiveAi</RootNamespace>
+    <AssemblyName>Markwardt.LiveAi.Files</AssemblyName>
+    <!-- A container image often has no ICU, without which a program that wants cultures does not start. -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RollForward>Major</RollForward>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>liveai-files</ToolCommandName>
+    <PackageId>Markwardt.LiveAi.Files</PackageId>
+    <Authors>Chris Markwardt</Authors>
+    <Description>Finds, searches, lists and copies files where the commands of an AI run, as a companion of Markwardt.LiveAi for workspaces on another machine or in a container: only what the AI gets to see goes back to the library. Started by the library, not by hand.</Description>
+    <PackageTags>ai;agent;container;files;search</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/Markwardt-Labs/Live-Ai</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/Markwardt-Labs/Live-Ai</PackageProjectUrl>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <GeneratePackageOnBuild Condition="'$(Configuration)' == 'Release'">true</GeneratePackageOnBuild>
+  </PropertyGroup>
+
+  <!-- The very code of the library, so that the results are the same there as here. -->
+  <ItemGroup>
+    <Compile Include="../Core/src/Internal/Tools/Files/BoundedReader.cs;../Core/src/Internal/Tools/Files/FileAnswer.cs;../Core/src/Internal/Tools/Files/FileChannel.cs;../Core/src/Internal/Tools/Files/FileFailure.cs;../Core/src/Internal/Tools/Files/FileFailureKind.cs;../Core/src/Internal/Tools/Files/FileGreeting.cs;../Core/src/Internal/Tools/Files/FileJson.cs;../Core/src/Internal/Tools/Files/FileMatch.cs;../Core/src/Internal/Tools/Files/FileRequest.cs;../Core/src/Internal/Tools/Files/FileRequestKind.cs;../Core/src/Internal/Tools/Files/FileScanner.cs;../Core/src/Internal/Tools/Files/FolderWalker.cs" LinkBase="Shared" />
+    <Compile Include="../Core/src/Internal/Stores/DiskBacked.cs;../Core/src/Internal/Stores/DiskStore.cs;../Core/src/Internal/Stores/PathIdentity.cs;../Core/src/Internal/Stores/ReplaceStream.cs;../Core/src/Internal/Stores/StorePaths.cs;../Core/src/Internal/Stores/StoreTransfer.cs;../Core/src/Internal/Stores/UnixFiles.cs" LinkBase="Shared" />
+    <Compile Include="../Core/src/Internal/Utilities/TextExtensions.cs;../Core/src/Public/Stores/Store.cs;../Core/src/Public/Stores/StoreEntry.cs;../Core/src/Public/Stores/StoreOpenMode.cs" LinkBase="Shared" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

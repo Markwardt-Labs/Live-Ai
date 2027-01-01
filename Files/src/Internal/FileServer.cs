@@ -1,0 +1,90 @@
+namespace Markwardt.LiveAi;
+
+/// <summary>
+/// Does one piece of work on the files of a folder for the library, which is at the other end of a channel.
+/// </summary>
+internal interface IFileServer
+{
+    /// <summary>
+    /// Greets, takes one request and answers it. The work stops when the other side closes its end before that.
+    /// </summary>
+    /// <param name="channel">The channel to the library.</param>
+    /// <param name="cancellation">Cancels the work.</param>
+    /// <returns>Whether the request was answered, also when the answer is that the work failed.</returns>
+    Task<bool> Run(IFileChannel channel, CancellationToken cancellation = default);
+}
+
+/// <inheritdoc />
+/// <param name="folder">The workspace.</param>
+/// <param name="scanner">Looks through the files, or <see langword="null" /> for the default.</param>
+internal sealed class FileServer(string folder, IFileScanner? scanner = null) : IFileServer
+{
+    private readonly IFileScanner scanner = scanner ?? new FileScanner();
+
+    private readonly int requestLimit = 16 * 1024 * 1024;
+
+    /// <inheritdoc />
+    public async Task<bool> Run(IFileChannel channel, CancellationToken cancellation = default)
+    {
+        using CancellationTokenSource ending = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+
+        try
+        {
+            await channel.Send(FileGreeting.Current, FileJson.Default.FileGreeting, ending.Token);
+            FileRequest request = await channel.Receive(FileJson.Default.FileRequest, requestLimit, ending.Token);
+            _ = Watch(channel, ending);
+            FileAnswer answer = await Answer(request, ending.Token);
+            await channel.Send(answer, FileJson.Default.FileAnswer, ending.Token);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException or OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    // Nothing comes after the request but the end of the input, by which the library says that it no longer waits.
+    private async Task Watch(IFileChannel channel, CancellationTokenSource ending)
+    {
+        try
+        {
+            await channel.Receive(FileJson.Default.FileRequest, requestLimit, CancellationToken.None);
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException)
+        {
+        }
+
+        try
+        {
+            await ending.CancelAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task<FileAnswer> Answer(FileRequest request, CancellationToken cancellation = default)
+    {
+        try
+        {
+            DiskStore store = new(folder, request.IsSandboxed, request.Folders);
+
+            switch (request.Kind)
+            {
+                case FileRequestKind.Find:
+                    return new FileAnswer { Paths = await scanner.Find(store, request.Pattern ?? string.Empty, request.Path, request.Without, cancellation) };
+                case FileRequestKind.Search:
+                    return new FileAnswer { Matches = await scanner.Search(store, request.Pattern ?? string.Empty, request.Path, request.Glob, request.IgnoreCase, request.Without, cancellation) };
+                case FileRequestKind.List:
+                    return new FileAnswer { Entries = await store.List(request.Path, true, cancellation).ToListAsync(cancellation) };
+                default:
+                    await store.Copy(request.Path, request.To ?? string.Empty, cancellation);
+                    return new FileAnswer();
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return new FileAnswer { Failure = FileFailure.From(exception) };
+        }
+    }
+}

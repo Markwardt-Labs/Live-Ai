@@ -37,7 +37,7 @@ public sealed class PromptSessionMigrationTests
     }
 
     [Fact]
-    public void Version_IsTheLayoutWithTheChainOfConversations() => Assert.Equal(6, migration.Version);
+    public void Version_IsTheLayoutWithWhatCameFromTheEnvironment() => Assert.Equal(7, migration.Version);
 
     [Fact]
     public void Upgrade_TurnsTheFirstLayoutIntoTheCurrentOneAndSaysWhereItCameFrom()
@@ -47,7 +47,7 @@ public sealed class PromptSessionMigrationTests
         int? from = migration.Upgrade(link);
 
         Assert.Equal(1, from);
-        Assert.Equal(6, link["version"]!.GetValue<int>());
+        Assert.Equal(7, link["version"]!.GetValue<int>());
         Assert.False(link.ContainsKey("upgradedFrom"));
         Assert.Equal(("2026-11-03T17:25:02.4401399+00:00", false), (link["lastLoaded"]!.GetValue<string>(), link.ContainsKey("created")));
         Assert.Equal("claude", link["options"]!["tool"]!.GetValue<string>());
@@ -138,7 +138,7 @@ public sealed class PromptSessionMigrationTests
         int? from = migration.Upgrade(link);
 
         Assert.Equal(2, from);
-        Assert.Equal(("claude", 6), (link["provider"]!.GetValue<string>(), link["version"]!.GetValue<int>()));
+        Assert.Equal(("claude", 7), (link["provider"]!.GetValue<string>(), link["version"]!.GetValue<int>()));
         Assert.Equal("version", link.First().Key);
     }
 
@@ -199,9 +199,21 @@ public sealed class PromptSessionMigrationTests
     }
 
     [Fact]
+    public void Upgrade_OfTheSixthLayout_KeepsTheStoredKeyAndSaysNothingOfTheEnvironment()
+    {
+        JsonObject link = new() { ["version"] = 6, ["provider"] = "claude", ["options"] = new JsonObject { ["tool"] = "claude", ["apiKey"] = "stored" } };
+
+        Assert.Equal(6, migration.Upgrade(link));
+
+        Assert.Equal(7, link["version"]!.GetValue<int>());
+        Assert.Equal("stored", link["options"]!["apiKey"]!.GetValue<string>());
+        Assert.False(link.ContainsKey("fromEnvironment"));
+    }
+
+    [Fact]
     public void Upgrade_LeavesALinkOfTheCurrentVersionAsItIs()
     {
-        JsonObject link = new() { ["version"] = 6, ["provider"] = "codex", ["options"] = new JsonObject { ["tool"] = "codex" } };
+        JsonObject link = new() { ["version"] = 7, ["provider"] = "codex", ["options"] = new JsonObject { ["tool"] = "codex" } };
         string before = link.ToJsonString();
 
         Assert.Null(migration.Upgrade(link));
@@ -238,9 +250,9 @@ public sealed class PromptSessionMigrationTests
     [Fact]
     public void Upgrade_RefusesALinkANewerVersionWrote()
     {
-        JsonObject link = new() { ["version"] = 7, ["provider"] = "codex" };
+        JsonObject link = new() { ["version"] = 8, ["provider"] = "codex" };
 
-        PromptSessionException exception = Assert.Throws<PromptSessionException>(() => migration.Upgrade(link));
+        PromptException exception = Assert.Throws<PromptException>(() => migration.Upgrade(link));
 
         Assert.Contains("newer version", exception.Message);
     }
@@ -252,6 +264,47 @@ public sealed class PromptSessionMigrationTests
     {
         JsonObject link = new() { ["version"] = version, ["provider"] = "Codex" };
 
-        Assert.Throws<PromptSessionException>(() => migration.Upgrade(link));
+        Assert.Throws<PromptException>(() => migration.Upgrade(link));
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void Upgrade_BringsTheServerAndTheModelsOfEveryLocalSetupOutOfTheirObject(int version)
+    {
+        JsonObject Local()
+            => JsonNode.Parse("""{ "tool": "local", "overrides": { "server": "http://box:11434/v1", "models": { "fast": "a", "balanced": "a", "strong": "b", "max": "b" }, "contexts": { "fast": 4096 } } }""")!.AsObject();
+
+        JsonObject link = new()
+        {
+            ["version"] = version,
+            ["id"] = "4fa79d813fb546d2b3a798e85888d070",
+            ["lastLoaded"] = "2026-11-03T17:25:02.4401399+00:00",
+            ["provider"] = "local",
+            ["workingFolder"] = "/work",
+            ["options"] = Local(),
+            ["earlier"] = new JsonArray(new JsonObject { ["setup"] = Local() }, new JsonObject { ["setup"] = null }),
+            ["retired"] = new JsonArray(new JsonObject { ["setup"] = Local() }),
+            ["helpers"] = new JsonArray(new JsonObject { ["name"] = "local", ["setup"] = Local() }, new JsonObject { ["name"] = "claude", ["setup"] = new JsonObject { ["tool"] = "claude" } })
+        };
+
+        Assert.Equal(version, migration.Upgrade(link));
+
+        foreach (JsonNode? setup in (JsonNode?[])[link["options"], link["earlier"]![0]!["setup"], link["retired"]![0]!["setup"], link["helpers"]![0]!["setup"]])
+        {
+            LocalSetup read = Assert.IsType<LocalSetup>(JsonSerializer.Deserialize<PromptSetup>(setup, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            Assert.Equal((new Uri("http://box:11434/v1"), "b", 4096), (read.Server, read.Models?.Max, read.Contexts?.Fast));
+            Assert.False(setup!.AsObject().ContainsKey("overrides"));
+        }
+    }
+
+    [Fact]
+    public void Upgrade_LeavesALocalSetupThatTookItsModelsFromTheEnvironmentWithoutAny()
+    {
+        JsonObject link = new() { ["version"] = 6, ["provider"] = "local", ["options"] = new JsonObject { ["tool"] = "local", ["overrides"] = new JsonObject() } };
+
+        migration.Upgrade(link);
+
+        Assert.Equal("""{"tool":"local"}""", link["options"]!.ToJsonString());
     }
 }

@@ -4,7 +4,7 @@ namespace Markwardt.LiveAi;
 /// The temporary folder of the session as the AI's file tools see it: a sandbox on the folder, so that no link leads out of it, which makes the folder again for whatever writes into it, reads a missing one as empty and tells it what is used.
 /// </summary>
 /// <param name="temp">The temporary folder of the session.</param>
-internal sealed class SessionTempStore(ISessionTemp temp) : IStore, IStoreTransfer, IDiskBacked
+internal sealed class SessionTempStore(ISessionTemp temp) : IStore, IStoreTransfer, IDiskBacked, IPathIdentity
 {
     /// <inheritdoc />
     public IAsyncEnumerable<StoreEntry> List(string directory, bool recursive = false, CancellationToken cancellation = default)
@@ -94,12 +94,16 @@ internal sealed class SessionTempStore(ISessionTemp temp) : IStore, IStoreTransf
         return disk;
     }
 
+    /// <inheritdoc />
+    public (object? Holder, string Path) Identify(string path)
+        => Disk()?.Identify(path) ?? (temp, path);
+
     private DiskStore? Disk()
-        => temp.Existing is { } folder ? new DiskStore(folder) : null;
+        => temp.Existing is { } folder ? new DiskStore(folder, writesInPlace: false) : null;
 
     private DiskStore Found(string path)
         => Disk() ?? throw new FileNotFoundException($"'{path}' does not exist.");
 
     private DiskStore Made(string path)
-        => temp.Make() is { } folder ? new DiskStore(folder) : throw new IOException($"'{path}' cannot be written: there is no temporary folder.");
+        => temp.Make() is { } folder ? new DiskStore(folder, writesInPlace: false) : throw new IOException($"'{path}' cannot be written: there is no temporary folder.");
 }

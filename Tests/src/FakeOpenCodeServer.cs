@@ -5,7 +5,7 @@ namespace Markwardt.LiveAi.Tests;
 /// </summary>
 public sealed class FakeOpenCodeServer : IAsyncDisposable
 {
-    private readonly HttpListener listener = new();
+    private readonly HttpListener listener;
 
     private readonly CancellationTokenSource stopping = new();
 
@@ -33,18 +33,20 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
 
     private bool running;
 
+    private int plays;
+
+    private bool takesSteered;
+
+    private volatile bool isDown;
+
+    private Task playing = Task.CompletedTask;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="FakeOpenCodeServer" /> class and starts listening on a free port.
     /// </summary>
     public FakeOpenCodeServer()
     {
-        TcpListener probe = new(IPAddress.Loopback, 0);
-        probe.Start();
-        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        Url = $"http://127.0.0.1:{port}";
-        listener.Prefixes.Add($"{Url}/");
-        listener.Start();
+        (listener, Url) = LocalListener.Start();
         serving = Task.Run(Serve);
     }
 
@@ -62,6 +64,11 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     /// Gets or sets the function that makes the identifier of each new session, in place of <see cref="SessionId" />.
     /// </summary>
     public Func<string>? Issue { get; set; }
+
+    /// <summary>
+    /// Gets or sets the function that gives the messages of a session, oldest first, or <see langword="null" /> for none.
+    /// </summary>
+    public Func<string, IReadOnlyList<JsonElement>>? History { get; set; }
 
     /// <summary>
     /// Gets or sets the function that says whether a session exists, besides the other ways it can.
@@ -84,7 +91,7 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     public IReadOnlyList<string> McpStatuses { get; set; } = ["connected"];
 
     /// <summary>
-    /// Gets or sets the names of the MCP servers that are listed besides <c>liveai</c>, which are connected.
+    /// Gets or sets the names of the MCP servers that are listed besides <c>liveai</c>, which are connected but for one called <c>bad</c>.
     /// </summary>
     public IReadOnlyList<string> OtherMcpServers { get; set; } = [];
 
@@ -97,6 +104,11 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     /// Gets or sets a value indicating whether input that is steered into a running prompt is taken from the inbox, as the AI reading it.
     /// </summary>
     public bool DeliversSteered { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether input steered into a running prompt is answered with an error, after which the prompt goes on.
+    /// </summary>
+    public bool RefusesSteered { get; set; }
 
     /// <summary>
     /// Gets or sets the identifiers of the messages that an earlier server left in the inbox of the session.
@@ -140,8 +152,9 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     /// Makes the steps of a plain answer: the execution starts, the text is written in two pieces and ends, and the execution succeeds.
     /// </summary>
     /// <param name="text">The answer.</param>
+    /// <param name="input">The tokens of the conversation that the model was given.</param>
     /// <returns>The steps.</returns>
-    public IReadOnlyList<Step> Reply(string text)
+    public IReadOnlyList<Step> Reply(string text, int input = 10)
         =>
         [
             Step.Event("session.execution.started", new { }),
@@ -150,7 +163,7 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
             Step.Event("session.text.delta", new { ordinal = 0, delta = text[..(text.Length / 2)] }),
             Step.Event("session.text.delta", new { ordinal = 0, delta = text[(text.Length / 2)..] }),
             Step.Event("session.text.ended", new { ordinal = 0, text }),
-            Step.Event("session.step.ended", new { finish = "stop", tokens = new { input = 10, output = 5, reasoning = 0, cache = new { read = 0, write = 0 } }, cost = 0 }),
+            Step.Event("session.step.ended", new { finish = "stop", tokens = new { input, output = 5, reasoning = 0, cache = new { read = 0, write = 0 } }, cost = 0 }),
             Step.Event("session.execution.succeeded", new { })
         ];
 
@@ -195,6 +208,7 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     public void Drop()
     {
         HttpListenerResponse[] cut;
+        isDown = true;
 
         lock (gate)
         {
@@ -249,6 +263,7 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
     private async Task Handle(HttpListenerContext context)
     {
         string path = context.Request.Url!.AbsolutePath;
+        string query = context.Request.Url.Query;
         string method = context.Request.HttpMethod;
         string text = context.Request.HasEntityBody ? await new StreamReader(context.Request.InputStream, Encoding.UTF8).ReadToEndAsync() : string.Empty;
         JsonElement body = JsonDocument.Parse(text.Length > 0 ? text : "{}").RootElement.Clone();
@@ -260,13 +275,21 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
 
         try
         {
+            // A process started later listens to the events before all else.
             if (method == "GET" && path == "/api/event")
             {
+                isDown = false;
                 await Listen(context);
                 return;
             }
 
-            (int status, object? data) = await Answer(method, path, body);
+            if (isDown)
+            {
+                context.Response.Abort();
+                return;
+            }
+
+            (int status, object? data) = await Answer(method, path, query, body);
             context.Response.StatusCode = status;
 
             if (data is not null)
@@ -307,13 +330,13 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
         }
     }
 
-    private async Task<(int Status, object? Data)> Answer(string method, string path, JsonElement body)
+    private async Task<(int Status, object? Data)> Answer(string method, string path, string query, JsonElement body)
     {
         switch (method, path)
         {
             case ("GET", "/api/mcp"):
                 int poll = Interlocked.Increment(ref polls);
-                return (200, new { data = McpStatuses.Count == 0 ? Array.Empty<object>() : (object[])[new { name = "liveai", status = new { status = McpStatuses[Math.Min(poll, McpStatuses.Count) - 1] } }, .. OtherMcpServers.Select(name => new { name, status = new { status = "connected" } })] });
+                return (200, new { data = McpStatuses.Count == 0 ? Array.Empty<object>() : (object[])[new { name = "liveai", status = new { status = McpStatuses[Math.Min(poll, McpStatuses.Count) - 1] } }, .. OtherMcpServers.Select(name => new { name, status = name == "bad" ? (object)new { status = "failed", error = "refused" } : new { status = "connected" } })] });
             case ("POST", var connect) when connect.StartsWith("/api/experimental/mcp/", StringComparison.Ordinal) && connect.EndsWith("/connect", StringComparison.Ordinal):
                 if (ConnectRecovers)
                 {
@@ -342,6 +365,8 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
             case ("GET", var existing) when existing.StartsWith("/api/session/", StringComparison.Ordinal) && existing.Split('/').Length == 4:
                 string id = existing.Split('/')[3];
                 return KnownSessions.Contains(id) || Knows?.Invoke(id) == true || (created > 0 && id == SessionId) ? (200, new { data = new { id } }) : (404, new { _tag = "SessionNotFoundError", message = $"Session not found: {id}" });
+            case ("GET", var history) when history.EndsWith("/message", StringComparison.Ordinal):
+                return (200, new { data = Page(History?.Invoke(history.Split('/')[3]) ?? [], query) });
             case ("POST", var model) when model.EndsWith("/model", StringComparison.Ordinal):
                 return (204, null);
             case ("POST", var cancel) when cancel.EndsWith("/interrupt", StringComparison.Ordinal):
@@ -352,10 +377,16 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                 _ = Task.Run(() => Play(OnPrompt(body)));
                 return (200, new { data = new { id = "msg_compact" } });
             case ("POST", var prompt) when prompt.EndsWith("/prompt", StringComparison.Ordinal):
+                if (RefusesSteered && running)
+                {
+                    steer.TrySetResult();
+                    return (409, new { message = "The session takes no input." });
+                }
+
                 string message = $"msg_{Interlocked.Increment(ref messages)}";
                 Speaking = prompt.Split('/')[3];
 
-                if (running && body.TryGetProperty("delivery", out JsonElement delivery) && delivery.GetString() == "steer")
+                if (running && body.TryGetProperty("delivery", out JsonElement delivery) && delivery.GetString() == "steer" && takesSteered)
                 {
                     OnSteer?.Invoke(Speaking, body);
 
@@ -376,8 +407,11 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                 }
                 else
                 {
-                    _ = Task.Run(async () =>
+                    Task before = playing;
+                    playing = Task.Run(async () =>
                     {
+                        // Input too late for the last step of an execution starts the next one.
+                        await before;
                         await Emit("session.inbox.delivered", new { inboxID = message });
                         await Play(OnPrompt(body));
                     });
@@ -390,8 +424,24 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
         }
     }
 
+    // As the tool does: newest first, at most as many as asked for, and older than the message the cursor names.
+    private JsonElement[] Page(IReadOnlyList<JsonElement> oldestFirst, string query)
+    {
+        IEnumerable<JsonElement> messages = oldestFirst.Reverse();
+
+        if (Regex.Match(query, "cursor=([^&]+)") is { Success: true } cursor)
+        {
+            string newer = JsonDocument.Parse(System.Buffers.Text.Base64Url.DecodeFromChars(cursor.Groups[1].Value)).RootElement.GetProperty("id").GetString()!;
+            messages = messages.SkipWhile(message => message.GetProperty("id").GetString() != newer).Skip(1);
+        }
+
+        return [.. messages.Take(int.Parse(Regex.Match(query, @"limit=(\d+)").Groups[1].Value, CultureInfo.InvariantCulture))];
+    }
+
     private async Task Play(IReadOnlyList<Step> steps)
     {
+        int play = Interlocked.Increment(ref plays);
+        takesSteered = steps.Any(step => step.Held is not null || step.UntilSteered || step.UntilInterrupted);
         running = true;
         interrupt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         steer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -404,6 +454,8 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
                 {
                     await Task.Delay(step.Pause);
                 }
+
+                step.Act?.Invoke();
 
                 if (step.UntilInterrupted)
                 {
@@ -427,7 +479,7 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
 
                     foreach (Step next in await held())
                     {
-                        await Emit(next.Type!, next.Data ?? new { });
+                        await Tell(next);
                     }
 
                     return;
@@ -435,14 +487,22 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
 
                 if (step.Type is not null)
                 {
-                    await Emit(step.Type, step.Data ?? new { });
+                    await Tell(step);
                 }
             }
         }
         finally
         {
-            running = false;
+            // Another may have started since this one told its end.
+            running &= play != plays;
         }
+    }
+
+    // Input that comes once the end was told starts another execution.
+    private Task Tell(Step step)
+    {
+        running &= step.Type is not ("session.execution.succeeded" or "session.execution.failed");
+        return Emit(step.Type!, step.Data ?? new { });
     }
 
     /// <summary>
@@ -474,6 +534,11 @@ public sealed class FakeOpenCodeServer : IAsyncDisposable
         /// Gets how long to wait before the step.
         /// </summary>
         public TimeSpan Pause { get; init; }
+
+        /// <summary>
+        /// Gets what the step does besides, or <see langword="null" /> for nothing.
+        /// </summary>
+        public Action? Act { get; init; }
 
         /// <summary>
         /// Gets a value indicating whether the step waits for an interrupt and then ends the prompt as interrupted.

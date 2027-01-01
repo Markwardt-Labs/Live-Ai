@@ -85,7 +85,7 @@ internal sealed record TranscriptScenario
                 }
             }
         }
-        catch (PromptSessionException exception)
+        catch (PromptException exception)
         {
             events.Add(new JsonObject { ["kind"] = "Threw", ["text"] = exception.Message });
         }
@@ -116,7 +116,9 @@ internal sealed record TranscriptScenario
         if (output.Event is { } happened)
         {
             described["type"] = happened.GetType().Name;
-            described["event"] = JsonSerializer.SerializeToNode(happened, happened.GetType());
+            JsonObject written = JsonSerializer.SerializeToNode(happened, happened.GetType())!.AsObject();
+            written.Remove(nameof(PromptEvent.Work));
+            described["event"] = written;
         }
 
         return described;

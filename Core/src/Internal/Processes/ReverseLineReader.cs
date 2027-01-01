@@ -11,11 +11,12 @@ internal sealed class ReverseLineReader
     /// Reads the lines of a stream from the end, as the stream is when this is called: lines written later are not seen.
     /// </summary>
     /// <param name="stream">The stream, which must be seekable and is not disposed.</param>
+    /// <param name="from">The offset of the line to begin with, or <see langword="null" /> for the last one.</param>
     /// <param name="cancellation">Stops the reading.</param>
     /// <returns>Each non-empty line with the offset in bytes at which it starts, the last line first.</returns>
-    public async IAsyncEnumerable<(long Offset, string Line)> Read(Stream stream, [EnumeratorCancellation] CancellationToken cancellation = default)
+    public async IAsyncEnumerable<(long Offset, string Line)> Read(Stream stream, long? from = null, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
-        long position = stream.Length;
+        long position = from is { } start ? await End(stream, start, cancellation) : stream.Length;
         byte[] tail = [];
 
         while (position > 0)
@@ -51,6 +52,25 @@ internal sealed class ReverseLineReader
         {
             yield return (0, first);
         }
+    }
+
+    private async Task<long> End(Stream stream, long position, CancellationToken cancellation = default)
+    {
+        byte[] buffer = new byte[4096];
+        position = Math.Clamp(position, 0, stream.Length);
+        stream.Seek(position, SeekOrigin.Begin);
+
+        while (await stream.ReadAsync(buffer, cancellation) is > 0 and int read)
+        {
+            if (buffer.AsSpan(0, read).IndexOf((byte)'\n') is >= 0 and int index)
+            {
+                return position + index + 1;
+            }
+
+            position += read;
+        }
+
+        return position;
     }
 
     private string Decode(ReadOnlySpan<byte> bytes)

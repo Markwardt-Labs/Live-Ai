@@ -12,8 +12,19 @@ internal interface IPromptSessionOpener
     /// <param name="service">The tool service that opens the session.</param>
     /// <param name="engine">The command line tool the session runs on.</param>
     /// <param name="apiKey">The API key to run with, or <see langword="null" /> to use the configured subscription.</param>
+    /// <param name="hold">The lock of the session, which the session lets go when it is closed, or <see langword="null" /> for none. When the session cannot be opened, the caller still holds it.</param>
+    /// <param name="environment">The environment the session runs in until it is closed, or <see langword="null" /> for an empty one.</param>
     /// <returns>The session.</returns>
-    IPromptSession Open(PromptSessionLink link, IPromptToolService service, IPromptEngine engine, string? apiKey);
+    IPromptSession Open(PromptSessionLink link, IPromptToolService service, IPromptEngine engine, string? apiKey, IPromptSessionLock? hold = null, PromptEnvironment? environment = null);
+
+    /// <summary>
+    /// Refuses options that cannot be given to a session.
+    /// </summary>
+    /// <param name="options">The options, or <see langword="null" /> for none.</param>
+    /// <param name="link">What is stored about the session, or <see langword="null" /> for a new one.</param>
+    /// <exception cref="ArgumentException">Something in them is not allowed.</exception>
+    /// <exception cref="PromptException">They allow a shell where the workspace is not to be changed.</exception>
+    void Check(PromptSessionOptions? options, PromptSessionLink? link);
 }
 
 /// <inheritdoc />
@@ -23,19 +34,37 @@ internal interface IPromptSessionOpener
 /// <param name="libraryTools">Builds the library's file tools.</param>
 /// <param name="logger">The caller's logger, or <see langword="null" /> for none.</param>
 /// <param name="time">The clock the sessions run on, or <see langword="null" /> for the system's.</param>
-/// <param name="images">Gives the image generation setup of the environment as it is when a prompt starts, or <see langword="null" /> for an environment without one.</param>
-/// <param name="starter">Gives the starter of the environment that runs the shell commands of the session, or <see langword="null" /> to run them here.</param>
-internal sealed class PromptSessionOpener(IPromptSessionStore store, ITurnRunner runner, IPromptToolHost toolHost, IPromptLibraryTools libraryTools, ILogger? logger = null, TimeProvider? time = null, Func<PromptImageSetup?>? images = null, Func<IToolProcessStarter?>? starter = null) : IPromptSessionOpener
+internal sealed class PromptSessionOpener(IPromptSessionStore store, ITurnRunner runner, IPromptToolHost toolHost, IPromptLibraryTools libraryTools, ILogger? logger = null, TimeProvider? time = null) : IPromptSessionOpener
 {
     /// <inheritdoc />
-    public IPromptSession Open(PromptSessionLink link, IPromptToolService service, IPromptEngine engine, string? apiKey)
+    public IPromptSession Open(PromptSessionLink link, IPromptToolService service, IPromptEngine engine, string? apiKey, IPromptSessionLock? hold = null, PromptEnvironment? environment = null)
     {
         if (link.WorkspacePath is not null && !Directory.Exists(link.WorkspacePath))
         {
-            throw new DirectoryNotFoundException($"The workspace folder '{link.WorkspacePath}' does not exist.");
+            throw PromptException.NoWorkspace(link.WorkspacePath);
         }
 
         PromptSessionRecord record = link.ToRecord(engine);
-        return new PromptSession(record, apiKey, store, service, engine, runner, toolHost, libraryTools, this, logger, time, null, images, starter);
+        PromptSession session = new(record, apiKey, store, service, engine, runner, toolHost, libraryTools, this, logger, time, null, environment, hold);
+
+        if (hold is not null)
+        {
+            hold.Session = session;
+        }
+
+        return session;
+    }
+
+    /// <inheritdoc />
+    public void Check(PromptSessionOptions? options, PromptSessionLink? link)
+    {
+        if (options is null)
+        {
+            return;
+        }
+
+        PromptSessionRules rules = new([.. libraryTools.GetReservedNames(), LibraryToolNames.Respond]);
+        rules.Check(options);
+        rules.CheckAccess(options.IsShellAllowed ?? link?.IsShellAllowed ?? false, options.IsWorkspaceWriteAllowed ?? link?.IsWorkspaceWriteAllowed ?? true);
     }
 }

@@ -34,6 +34,12 @@ internal interface IPromptLog
     void ProcessStarted(string sessionId, string engine);
 
     /// <summary>
+    /// Reports that the process of the tool is ended because the session was idle.
+    /// </summary>
+    /// <param name="sessionId">The identifier of the session.</param>
+    void ProcessReleased(string sessionId);
+
+    /// <summary>
     /// Reports that the server that offers the session's tools to the AI was started.
     /// </summary>
     /// <param name="sessionId">The identifier of the session.</param>
@@ -46,6 +52,20 @@ internal interface IPromptLog
     /// <param name="sessionId">The identifier of the session.</param>
     /// <param name="exception">The failure.</param>
     void WorkFailed(string sessionId, Exception exception);
+
+    /// <summary>
+    /// Reports that a watcher of a session's events threw. It is still given the events that follow.
+    /// </summary>
+    /// <param name="sessionId">The identifier of the session.</param>
+    /// <param name="exception">What it threw.</param>
+    void WatcherFailed(string sessionId, Exception exception);
+
+    /// <summary>
+    /// Reports a part of closing a session that failed, after which the others were still done.
+    /// </summary>
+    /// <param name="sessionId">The identifier of the session.</param>
+    /// <param name="exception">The failure.</param>
+    void CloseFailed(string sessionId, Exception exception);
 
     /// <summary>
     /// Reports that a session was branched, rewound or attached to another conversation.
@@ -72,14 +92,14 @@ internal interface IPromptLog
 /// <inheritdoc />
 internal sealed partial class PromptLog : IPromptLog
 {
-    private readonly ILogger logger;
-
     /// <summary>
     /// Initializes a new instance of the <see cref="PromptLog" /> class.
     /// </summary>
     /// <param name="logger">The caller's logger, or <see langword="null" /> to report nothing.</param>
     public PromptLog(ILogger? logger)
         => this.logger = logger ?? NullLogger.Instance;
+
+    private readonly ILogger logger;
 
     /// <inheritdoc />
     public IPromptTrace? Trace(string sessionId)
@@ -101,12 +121,40 @@ internal sealed partial class PromptLog : IPromptLog
     public partial void ProcessStarted(string sessionId, string engine);
 
     /// <inheritdoc />
+    [LoggerMessage(EventId = 20, Level = LogLevel.Debug, Message = "Session {SessionId} was idle, so its process is ended until it is needed.")]
+    public partial void ProcessReleased(string sessionId);
+
+    /// <inheritdoc />
     [LoggerMessage(EventId = 4, Level = LogLevel.Debug, Message = "Session {SessionId} started the tool server with {Tools} tools.")]
     public partial void ToolServerStarted(string sessionId, int tools);
 
     /// <inheritdoc />
+    public void WorkFailed(string sessionId, Exception exception)
+    {
+        // What is wrong with an answer is told in the words of the answer, which are not for the log.
+        if (exception is PromptException { Failure.Kind: PromptFailureKind.InvalidOutput })
+        {
+            AnswerRefused(sessionId);
+        }
+        else
+        {
+            Failed(sessionId, exception);
+        }
+    }
+
     [LoggerMessage(EventId = 5, Level = LogLevel.Warning, Message = "Work of session {SessionId} failed.")]
-    public partial void WorkFailed(string sessionId, Exception exception);
+    private partial void Failed(string sessionId, Exception exception);
+
+    [LoggerMessage(EventId = 21, Level = LogLevel.Warning, Message = "Work of session {SessionId} failed: the AI wrote no answer that follows the schema.")]
+    private partial void AnswerRefused(string sessionId);
+
+    /// <inheritdoc />
+    [LoggerMessage(EventId = 12, Level = LogLevel.Warning, Message = "A part of closing session {SessionId} failed.")]
+    public partial void CloseFailed(string sessionId, Exception exception);
+
+    /// <inheritdoc />
+    [LoggerMessage(EventId = 18, Level = LogLevel.Warning, Message = "A watcher of session {SessionId} threw.")]
+    public partial void WatcherFailed(string sessionId, Exception exception);
 
     /// <inheritdoc />
     [LoggerMessage(EventId = 8, Level = LogLevel.Information, Message = "Session {SessionId}: {What}.")]

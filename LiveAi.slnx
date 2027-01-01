@@ -1,4 +1,6 @@
 <Solution>
   <Project Path="Core/Core.csproj" />
+  <Project Path="Files/Files.csproj" />
+  <Project Path="Speech/Speech.csproj" />
   <Project Path="Tests/Tests.csproj" />
 </Solution>

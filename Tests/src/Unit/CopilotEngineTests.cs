@@ -152,7 +152,7 @@ public sealed class CopilotEngineTests : IDisposable
         }
 
         Assert.Equal(
-            [new PromptMessageEvent { Text = "answer" }, new PromptToolResultEvent { Id = "1", Output = "gone", IsError = true }, new PromptToolCallEvent { Id = "1", Server = "liveai", Name = "read_file", Input = """{"path":"x"}""" }, new PromptInputEvent { Text = "ask" }],
+            [new PromptMessageEvent { Text = "answer" }, new PromptToolResultEvent { Id = "1", Output = "gone", IsError = true }, new PromptToolCallEvent { Id = "1", Server = "liveai", Name = "read_file", Input = JsonElement.Parse("""{"path":"x"}""") }, new PromptInputEvent { Text = "ask" }],
             events);
     }
 
@@ -173,9 +173,14 @@ public sealed class CopilotEngineTests : IDisposable
 
         await engine.DeleteSession("../..");
         Assert.True(engine.HasSession(id));
+        string sessions = Directory.GetDirectories(temp.Path, "session-state", SearchOption.AllDirectories).Single();
+        string held = Path.Combine(Directory.CreateDirectory(Path.Combine(sessions, ".session-operation-locks")).FullName, $"{id}.lock");
+        File.WriteAllText(held, string.Empty);
+
         await engine.DeleteSession(id);
 
         Assert.False(engine.HasSession(id));
+        Assert.False(File.Exists(held));
     }
 
     [Theory]
@@ -221,6 +226,117 @@ public sealed class CopilotEngineTests : IDisposable
         Assert.Equal(new PromptModelChangedEvent { From = "a", To = "b", Reason = "rate_limit_auto_switch" }, Assert.Single(events.Select(output => output.Event).OfType<PromptModelChangedEvent>()));
     }
 
+    [Fact]
+    public async Task AnAnswerToASchemaOnlyAskedForInThePromptLosesItsCodeFence()
+    {
+        await using CopilotStandIn tool = new();
+        await using IPromptProcess process = Open(tool);
+
+        IReadOnlyList<PromptEngineEvent> events = await Run(process, "mk-fenced-a", schema: """{"type":"object","properties":{"word":{"type":"string"}}}""");
+
+        Assert.Equal("""{"word":"mk-fenced-a"}""", Assert.Single(events, output => output.Kind == PromptEngineEventKind.Reply).Text);
+    }
+
+    [Fact]
+    public async Task ReadingTheContextLeavesTheModelOfTheLastPrompt()
+    {
+        await using CopilotStandIn tool = new();
+        await using IPromptProcess process = Open(tool, "claude-sonnet-5");
+        await Run(process, "mk-say-a");
+
+        await process.GetContext();
+
+        Assert.DoesNotContain("session.model.switchTo", tool.Given(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ATurnThatGoesIdleWithInputThatIsNeverRecordedEndsAllTheSame()
+    {
+        await using CopilotStandIn tool = new();
+        await using IPromptProcess process = Open(tool);
+        Task<IReadOnlyList<PromptEngineEvent>> running = Run(process, "mk-hold-a");
+
+        while (!tool.IsBusy)
+        {
+            Assert.False(running.IsCompleted);
+            await Task.Delay(20);
+        }
+
+        Assert.True(await process.Steer(new PromptInput { Text = "mk-lost-b", Id = "b", Model = "claude-haiku-5", Settings = new Dictionary<string, string>() }));
+        IReadOnlyList<PromptEngineEvent> events = await running;
+
+        Assert.Equal(PromptEngineEventKind.Finished, events[^1].Kind);
+
+        // The queue is cleared without the turn waiting for it.
+        using CancellationTokenSource limit = new(TimeSpan.FromSeconds(30));
+
+        while (!tool.Given().Contains("session.queue.clear", StringComparison.Ordinal))
+        {
+            await Task.Delay(20, limit.Token);
+        }
+    }
+
+    [Fact]
+    public async Task ACompactionWhoseProcessDiesSaysWhatTheProcessWrote()
+    {
+        await using CopilotStandIn tool = new();
+        await using IPromptProcess process = Open(tool);
+        await Run(process, "mk-say-a");
+        await File.WriteAllTextAsync(tool.Temp.Combine("dies"), string.Empty);
+
+        PromptEngineEvent last = await process.Compact().LastAsync();
+
+        Assert.Equal((PromptEngineEventKind.Failed, "it broke"), (last.Kind, last.Text));
+        Assert.False(process.IsRunning);
+    }
+
+    [Fact]
+    public async Task WhatACompactionUsedIsReportedAlsoWhenTheAnswerFollowsAtOnce()
+    {
+        await using CopilotStandIn tool = new();
+        await using IPromptProcess process = Open(tool);
+        await Run(process, "mk-say-a");
+
+        for (int round = 0; round < 300; round++)
+        {
+            List<PromptEngineEvent> events = await process.Compact().ToListAsync();
+
+            Assert.Equal(new PromptUsage { InputTokens = 7, OutputTokens = 3 }, Assert.Single(events.Select(output => output.Event).OfType<PromptUsageEvent>()).Usage);
+        }
+    }
+
+    [Fact]
+    public async Task AProcessThatWasStoppedCountsAsEndedAtOnce()
+    {
+        await using CopilotStandIn tool = new();
+        await using IPromptProcess process = Open(tool);
+        await Run(process, "mk-say-a");
+        Assert.True(process.IsRunning);
+
+        process.Stop();
+
+        Assert.False(process.IsRunning);
+    }
+
+    private IPromptProcess Open(CopilotStandIn tool, string? model = null)
+    {
+        PromptEngineStart given = new() { WorkingFolder = tool.Temp.Path, Instructions = string.Empty, Model = model };
+        return new TurnRunner().Open(tool.Engine, tool.Engine.CreatePersistentStart(given), given);
+    }
+
+    private async Task<IReadOnlyList<PromptEngineEvent>> Run(IPromptProcess process, string text, string? schema = null)
+    {
+        using CancellationTokenSource limit = new(TimeSpan.FromSeconds(30));
+        List<PromptEngineEvent> events = [];
+
+        await foreach (PromptEngineEvent output in process.Run(new PromptInput { Text = text, Model = "claude-haiku-5", Schema = schema, Settings = new Dictionary<string, string>() }, limit.Token))
+        {
+            events.Add(output);
+        }
+
+        return events;
+    }
+
     private string Store(params string[] lines)
     {
         string id = Guid.NewGuid().ToString();
@@ -233,15 +349,7 @@ public sealed class CopilotEngineTests : IDisposable
     {
         await using CopilotStandIn tool = new();
         await File.WriteAllLinesAsync(tool.Temp.Combine("script.jsonl"), script);
-        PromptEngineStart given = new() { WorkingFolder = tool.Temp.Path, Instructions = string.Empty };
-        await using IPromptProcess process = new TurnRunner().Open(tool.Engine, tool.Engine.CreatePersistentStart(given), given);
-        List<PromptEngineEvent> events = [];
-
-        await foreach (PromptEngineEvent output in process.Run(new PromptInput { Text = "go", Model = "claude-haiku-5", Settings = new Dictionary<string, string>() }).WithCancellation(new CancellationTokenSource(TimeSpan.FromSeconds(30)).Token))
-        {
-            events.Add(output);
-        }
-
-        return events;
+        await using IPromptProcess process = Open(tool);
+        return await Run(process, "go");
     }
 }

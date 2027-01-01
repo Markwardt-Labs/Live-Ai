@@ -105,7 +105,7 @@ public sealed class StableDiffusionImageGeneratorTests
     {
         answer = _ => Json(body, HttpStatusCode.InternalServerError);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Unknown, () => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
 
         Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
     }
@@ -117,7 +117,7 @@ public sealed class StableDiffusionImageGeneratorTests
     {
         answer = _ => Json(body);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Unknown, () => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
 
         Assert.Contains("without any image", exception.Message, StringComparison.Ordinal);
     }
@@ -127,7 +127,7 @@ public sealed class StableDiffusionImageGeneratorTests
     {
         answer = _ => throw new HttpRequestException("refused");
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Connection, () => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
 
         Assert.Contains("http://localhost:7860", exception.Message, StringComparison.Ordinal);
         Assert.Contains("API turned on", exception.Message, StringComparison.Ordinal);

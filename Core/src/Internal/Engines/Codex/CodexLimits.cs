@@ -27,7 +27,7 @@ internal sealed class CodexLimits(string command, string? configFolder, ICodexWi
     /// </summary>
     /// <param name="cancellation">Cancels the read.</param>
     /// <returns>The windows.</returns>
-    /// <exception cref="PromptSessionException">The tool reported no limits, did not answer in time or could not be started.</exception>
+    /// <exception cref="PromptException">The tool reported no limits, did not answer in time or could not be started.</exception>
     public async Task<IReadOnlyList<PromptWindow>> Read(CancellationToken cancellation = default)
     {
         using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -45,10 +45,10 @@ internal sealed class CodexLimits(string command, string? configFolder, ICodexWi
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw new PromptSessionException("Codex did not report its usage in time.");
+            throw new PromptException("Codex did not report its usage in time.");
         }
 
-        throw new PromptSessionException("Codex stopped before it reported its usage.");
+        throw new PromptException("Codex stopped before it reported its usage.");
     }
 
     private ProcessStartInfo CodexStart()
@@ -84,12 +84,12 @@ internal sealed class CodexLimits(string command, string? configFolder, ICodexWi
 
             if (root.TryGetProperty("error", out JsonElement error))
             {
-                throw new PromptSessionException(error.TryGetProperty("message", out JsonElement message) && message.GetString() is { Length: > 0 } text ? text : "Codex could not report its usage.");
+                throw new PromptException(error.TryGetProperty("message", out JsonElement message) && message.GetString() is { Length: > 0 } text ? text : "Codex could not report its usage.");
             }
 
             IReadOnlyList<PromptWindow> windows = root.TryGetProperty("result", out JsonElement result) && result.ValueKind == JsonValueKind.Object ? kept.Replace(result) : [];
 
-            return windows.Count == 0 ? throw new PromptSessionException("Codex reported no subscription limits. It needs a ChatGPT login: an API key has none.") : windows;
+            return windows.Count == 0 ? throw new PromptException("Codex reported no subscription limits. It needs a ChatGPT login: an API key has none.") : windows;
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException or FormatException or ArgumentOutOfRangeException)
         {

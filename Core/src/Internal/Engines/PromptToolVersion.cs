@@ -48,7 +48,7 @@ internal sealed class PromptToolVersion(string name, Func<ProcessStartInfo> star
                 }
             }
         }
-        catch (PromptSessionException)
+        catch (PromptException)
         {
             // The start of the tool for the work itself says what is wrong with it.
         }

@@ -9,6 +9,9 @@ internal interface IStrictSchema
     /// Writes a schema in its strict form, where a property that may be left out may be <see langword="null" />.
     /// </summary>
     /// <param name="schema">The schema, whose root is an object.</param>
+    /// <remarks>
+    /// The limits of numbers, texts and lists are refused by some providers, each others, so they are told in the description instead, and the library checks them.
+    /// </remarks>
     /// <returns>The strict schema, or <see langword="null" /> when the schema has something strict mode does not take, so that it has to be asked for in the prompt.</returns>
     string? Format(JsonElement schema);
 }
@@ -16,6 +19,18 @@ internal interface IStrictSchema
 /// <inheritdoc />
 internal sealed class StrictSchema : IStrictSchema
 {
+    private readonly (string Keyword, string Text)[] limits =
+    [
+        ("minimum", "at least {0}"),
+        ("exclusiveMinimum", "more than {0}"),
+        ("maximum", "at most {0}"),
+        ("exclusiveMaximum", "less than {0}"),
+        ("minLength", "at least {0} characters"),
+        ("maxLength", "at most {0} characters"),
+        ("minItems", "at least {0} entries"),
+        ("maxItems", "at most {0} entries")
+    ];
+
     /// <inheritdoc />
     public string? Format(JsonElement schema)
     {
@@ -55,6 +70,17 @@ internal sealed class StrictSchema : IStrictSchema
             }
         }
 
+        // Every property has to be given, so there is nothing a default would stand for, and the keyword is refused.
+        schema.Remove("default");
+
+        Tell(schema);
+
+        // Nothing may stand beside a reference.
+        if (schema["$ref"] is not null)
+        {
+            schema.Remove("description");
+        }
+
         if (schema["properties"] is JsonObject properties)
         {
             HashSet<string> required = schema["required"] is JsonArray names ? [.. names.Select(name => name!.GetValue<string>())] : [];
@@ -73,12 +99,32 @@ internal sealed class StrictSchema : IStrictSchema
         }
     }
 
+    private void Tell(JsonObject schema)
+    {
+        List<string> told = [];
+
+        foreach ((string keyword, string text) in limits)
+        {
+            if (schema[keyword] is JsonValue limit)
+            {
+                told.Add(string.Format(CultureInfo.InvariantCulture, text, limit.ToJsonString()));
+                schema.Remove(keyword);
+            }
+        }
+
+        if (told.Count > 0)
+        {
+            string? description = schema["description"]?.GetValue<string>();
+            schema["description"] = $"{(description is null ? string.Empty : $"{description} ")}({string.Join(", ", told)})";
+        }
+    }
+
     // Changes a property in place where it can, so that a $ref to something inside it still leads there.
     private void Nullable(JsonObject properties, string name, JsonObject property)
     {
         if (property["anyOf"] is JsonArray alternatives)
         {
-            alternatives.Add(new JsonObject { ["type"] = "null" });
+            alternatives.Add((JsonNode)new JsonObject { ["type"] = "null" });
             return;
         }
 
@@ -95,7 +141,7 @@ internal sealed class StrictSchema : IStrictSchema
         }
         else if (property["type"] is JsonArray types && !types.Any(entry => entry!.GetValue<string>() == "null"))
         {
-            types.Add("null");
+            types.Add((JsonNode)"null");
         }
 
         if (property["enum"] is JsonArray choices && !choices.Any(choice => choice is null))

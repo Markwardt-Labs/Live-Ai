@@ -20,29 +20,13 @@ public sealed class PromptHistoryPointTests
         => Assert.True(new PromptHistoryPoint(100, 3).CompareTo(new PromptHistoryPoint(1, 0, 1)) < 0);
 
     [Fact]
-    public void AnEntry_HasThePointItWasGiven()
-    {
-        PromptHistoryEntry entry = new() { Event = new PromptInputEvent { Text = "x" }, Point = new PromptHistoryPoint(5, 1) };
-
-        Assert.Equal(new PromptHistoryPoint(5, 1), entry.Point);
-    }
-
-    [Fact]
-    public async Task TheSessionTakesAPointAndTheExtensionsTakeAnEntry()
+    public async Task NewerThan_GivesWhatCameAfterAPoint()
     {
         FakePromptSession session = new FakePromptSession().Reply("a").Reply("b");
         await session.Request("first");
         await session.Request("second");
-        IReadOnlyList<PromptHistoryEntry> history = await session.GetHistory().Take(100).ToListAsync();
-        PromptHistoryEntry first = history.Single(entry => entry.Text == "first");
+        PromptHistoryPoint first = (await session.GetHistory().ToListAsync()).Single(entry => entry.Text == "first").Point;
 
-        FakePromptSession byPoint = (FakePromptSession)await session.Fork(first.Point);
-        FakePromptSession byEntry = (FakePromptSession)await session.Fork(first);
-        IReadOnlyList<PromptHistoryEntry> newer = await session.GetHistory().NewerThan(first.Point).ToListAsync();
-
-        Assert.Equal((await byPoint.GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text), (await byEntry.GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text));
-        Assert.Equal(await session.GetHistory().TakeWhile(entry => entry.Point.CompareTo(first.Point) > 0).ToListAsync(), newer);
-        Assert.DoesNotContain(newer, entry => entry.Text == "first");
-        await Assert.ThrowsAsync<ArgumentNullException>(() => session.Rewind((PromptHistoryEntry)null!));
+        Assert.Equal(["b", "second", "a"], await session.GetHistory().NewerThan(first).Select(entry => entry.Text).ToListAsync());
     }
 }

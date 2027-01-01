@@ -20,15 +20,26 @@ internal interface IPromptToolServer : IAsyncDisposable
     /// </summary>
     /// <returns>A task that completes once the tools have stopped, or after a few seconds for one that does not heed the cancellation.</returns>
     Task Finish();
+
+    /// <summary>
+    /// Takes tools with other handlers for the ones that are offered. What the AI's tool was told of them stays, so they have to be the same in everything else.
+    /// </summary>
+    /// <param name="tools">The tools, in the same order.</param>
+    void Replace(IReadOnlyList<PromptTool> tools);
 }
 
 /// <inheritdoc />
 /// <param name="tools">The tools to offer.</param>
 /// <param name="listener">The started listener to serve on.</param>
 /// <param name="endpoint">How the tool reaches the listener.</param>
-internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpListener listener, ToolEndpoint endpoint) : IPromptToolServer
+/// <param name="reported">Ties the calls to what the AI's tool reports of them.</param>
+internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpListener listener, ToolEndpoint endpoint, IPromptToolCalls reported) : IPromptToolServer
 {
     private readonly CancellationTokenSource stopping = new();
+
+    private readonly IPromptToolRunner runner = new PromptToolRunner();
+
+    private readonly string[] identities = ["claudecode/toolUseId", "callId", "com.github.copilot/toolCallId"];
 
     private readonly JsonElement noArguments = JsonDocument.Parse("{}").RootElement;
 
@@ -43,6 +54,8 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
     private readonly HashSet<Task> running = [];
 
     private readonly ResultLimit results = new();
+
+    private volatile IReadOnlyList<PromptTool> offered = tools;
 
     private bool interrupted;
 
@@ -81,6 +94,10 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
     }
 
     /// <inheritdoc />
+    public void Replace(IReadOnlyList<PromptTool> tools)
+        => offered = tools;
+
+    /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) == 1)
@@ -108,7 +125,8 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
         {
             try
             {
-                call.Cancel();
+                // Whoever interrupts can hold a lock that what ends with the call waits for, so none of that runs here.
+                _ = call.CancelAsync().ContinueWith(static task => task.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             }
             catch (ObjectDisposedException)
             {
@@ -209,7 +227,7 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
         switch (method)
         {
             case "initialize":
-                string version = parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("protocolVersion", out JsonElement requested) && requested.GetString() is { Length: > 0 } text ? text : "2025-06-18";
+                string version = parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("protocolVersion", out JsonElement requested) && requested.ValueKind == JsonValueKind.String && requested.GetString() is { Length: > 0 } text ? text : "2025-06-18";
                 return Success(id, new JsonObject
                 {
                     ["protocolVersion"] = version,
@@ -219,7 +237,7 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
             case "ping":
                 return Success(id, new JsonObject());
             case "tools/list":
-                return Success(id, new JsonObject { ["tools"] = new JsonArray(tools.Select(Describe).ToArray()) });
+                return Success(id, new JsonObject { ["tools"] = new JsonArray(offered.Select(Describe).ToArray()) });
             case "tools/call":
                 return await Call(parameters, id, request);
             default:
@@ -229,21 +247,27 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
 
     private async Task<JsonObject> Call(JsonElement parameters, JsonNode? id, string request)
     {
-        string? name = parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("name", out JsonElement found) ? found.GetString() : null;
+        string? name = parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("name", out JsonElement found) && found.ValueKind == JsonValueKind.String ? found.GetString() : null;
 
-        if (tools.FirstOrDefault(candidate => candidate.Name == name) is not { } tool)
+        if (offered.FirstOrDefault(candidate => candidate.Name == name) is not { } tool)
         {
             return Failure(id, -32602, $"Unknown tool: {name}");
         }
 
         // Cloned, since a call that is cancelled is answered while its tool may still be reading them.
-        JsonElement arguments = parameters.TryGetProperty("arguments", out JsonElement given) && given.ValueKind == JsonValueKind.Object ? given.Clone() : noArguments;
+        JsonElement sent = parameters.TryGetProperty("arguments", out JsonElement given) && given.ValueKind == JsonValueKind.Object ? given.Clone() : noArguments;
+        (JsonElement arguments, PromptToolResult? refusal) = runner.Read(tool, sent);
 
-        string output;
-        bool failed;
+        if (refusal is not null)
+        {
+            return Success(id, Content(refusal));
+        }
+
+        PromptToolResult result;
         using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
         CancellationToken token = call.Token;
-        Task<string>? work = null;
+        using ILiveOutput live = reported.Begin(Identity(parameters), tool.Name, sent);
+        Task<PromptToolResult>? work = null;
 
         lock (calling)
         {
@@ -255,7 +279,7 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
             }
             else
             {
-                work = Task.Run(() => tool.Handler(arguments, token), CancellationToken.None);
+                work = Task.Run(() => runner.Run(tool, new PromptToolCall { Arguments = arguments, Output = live }, reported.ShowsImages, token), CancellationToken.None);
                 running.Add(work);
             }
         }
@@ -267,13 +291,11 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
 
         try
         {
-            output = work is null ? throw new OperationCanceledException(token) : await work.WaitAsync(token);
-            failed = false;
+            result = work is null ? throw new OperationCanceledException(token) : await work.WaitAsync(token);
         }
         catch (Exception exception)
         {
-            output = token.IsCancellationRequested ? "The call was cancelled." : exception.Message;
-            failed = true;
+            result = runner.Fail(exception, token);
         }
         finally
         {
@@ -283,8 +305,14 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
             }
         }
 
-        return Success(id, Content(output, failed));
+        return Success(id, Content(result));
     }
+
+    // The name each provider's tool gives the identifier its own report of the call has. OpenCode sends none.
+    private string? Identity(JsonElement parameters)
+        => parameters.TryGetProperty("_meta", out JsonElement meta) && meta.ValueKind == JsonValueKind.Object
+            ? identities.Select(name => meta.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null).FirstOrDefault(value => value is { Length: > 0 })
+            : null;
 
     private void Ran(Task work)
     {
@@ -307,12 +335,12 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
             ["_meta"] = new JsonObject { ["anthropic/maxResultSizeChars"] = results.ToolCharacters }
         };
 
-    private JsonObject Content(string text, bool isError)
-        => new()
-        {
-            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = results.Cut(text) }),
-            ["isError"] = isError
-        };
+    private JsonObject Content(PromptToolResult result)
+    {
+        JsonNode[] images = [.. result.Files.Select(image => new JsonObject { ["type"] = "image", ["data"] = Convert.ToBase64String(image.Content.Span), ["mimeType"] = image.MediaType })];
+        JsonNode[] text = result.Text.Length > 0 || images.Length == 0 ? [new JsonObject { ["type"] = "text", ["text"] = result.Text }] : [];
+        return new JsonObject { ["content"] = new JsonArray([.. text, .. images]), ["isError"] = result.IsError };
+    }
 
     private JsonObject Success(JsonNode? id, JsonObject result)
         => new() { ["jsonrpc"] = "2.0", ["id"] = id, ["result"] = result };

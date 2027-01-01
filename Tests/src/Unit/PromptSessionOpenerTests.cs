@@ -57,5 +57,5 @@ public sealed class PromptSessionOpenerTests : IDisposable
 
     [Fact]
     public void ALinkWhoseWorkspaceIsGone_Throws()
-        => Assert.Throws<DirectoryNotFoundException>(() => Open(Link(Path.Combine(temp.Path, "gone"))));
+        => PromptAssert.Refuses(PromptFailureKind.WorkspaceMissing, () => Open(Link(Path.Combine(temp.Path, "gone"))));
 }

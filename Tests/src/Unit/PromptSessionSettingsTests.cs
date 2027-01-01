@@ -12,7 +12,7 @@ public sealed class PromptSessionSettingsTests
     }
 
     private PromptTool Tool(string name)
-        => new() { Name = name, Description = "d", InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult("ok") };
+        => new() { Name = name, Description = "d", InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult<PromptToolResult>("ok") };
 
     [Fact]
     public void ItStartsWithWhatIsStored()
@@ -293,11 +293,11 @@ public sealed class PromptSessionSettingsTests
         settings.Tools.Add(Tool("alpha"));
         settings.Close();
 
-        Assert.Throws<ObjectDisposedException>(() => settings.Instructions = "x");
-        Assert.Throws<ObjectDisposedException>(() => settings.Effort = PromptEffort.High);
-        Assert.Throws<ObjectDisposedException>(() => settings.Tools.Add(Tool("beta")));
-        Assert.Throws<ObjectDisposedException>(() => settings.Tools.Clear());
-        Assert.Throws<ObjectDisposedException>(() => settings.McpServers.Clear());
+        PromptAssert.Refuses(PromptFailureKind.Disposed, () => settings.Instructions = "x");
+        PromptAssert.Refuses(PromptFailureKind.Disposed, () => settings.Effort = PromptEffort.High);
+        PromptAssert.Refuses(PromptFailureKind.Disposed, () => settings.Tools.Add(Tool("beta")));
+        PromptAssert.Refuses(PromptFailureKind.Disposed, () => settings.Tools.Clear());
+        PromptAssert.Refuses(PromptFailureKind.Disposed, () => settings.McpServers.Clear());
         Assert.Equal(["alpha"], settings.Snapshot().Tools.Select(tool => tool.Name));
     }
 
@@ -350,6 +350,22 @@ public sealed class PromptSessionSettingsTests
 
         Assert.Equal("reviewer", Assert.Single(branch.Helpers).Name);
         Assert.Equal(PromptDelegation.ChoicesOnly, branch.Delegation);
+    }
+
+    [Fact]
+    public void Generalize_ReplacesOnlyNamesAndWorksAfterClosingWithoutReportingAChange()
+    {
+        PromptSessionSettings settings = Settings();
+        settings.Model = PromptModelTarget.Named("opus");
+        settings.Effort = PromptEffort.Low;
+        settings.Close();
+        int before = changes;
+
+        settings.Generalize();
+
+        Assert.Equal(PromptCapability.Strong, settings.Model);
+        Assert.Equal(PromptEffort.Low, settings.Effort);
+        Assert.Equal(before, changes);
     }
 
     [Fact]

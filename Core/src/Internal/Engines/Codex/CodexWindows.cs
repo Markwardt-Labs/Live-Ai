@@ -111,7 +111,7 @@ internal sealed class CodexWindows : ICodexWindows
 
         return [.. limits.OrderByDescending(entry => entry.Key == main).SelectMany(entry =>
         {
-            JsonElement limit = JsonSerializer.SerializeToElement(entry.Value);
+            JsonElement limit = PromptJson.Element(entry.Value);
             return Windows(limit, readAt, entry.Key == main ? null : Text(limit, "limitName") ?? entry.Key);
         })];
     }

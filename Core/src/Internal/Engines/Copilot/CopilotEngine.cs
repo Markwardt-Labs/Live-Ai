@@ -40,9 +40,19 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
     internal IToolVariables Variables { get; init; } = new CopilotVariables();
 
     /// <summary>
+    /// Gets whether the folder is an account other than the machine's own, which is not to run on the sign-in of the GitHub command line when it has none.
+    /// </summary>
+    internal bool IsNamedAccount { get; init; }
+
+    /// <summary>
     /// Gets the address of an OpenAI compatible server whose model is used in place of GitHub's, or <see langword="null" />. It is how the installed Copilot is tested without an account.
     /// </summary>
     internal Uri? ModelServer { get; init; }
+
+    /// <summary>
+    /// Gets the names of the models of the <see cref="ModelServer" />.
+    /// </summary>
+    internal IReadOnlyList<string> ServerModels { get; init; } = ["fake-model"];
 
     /// <summary>
     /// Gets what names a new session. A replay of a recording names it as the recording did.
@@ -80,6 +90,16 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
 
     /// <inheritdoc />
     public IReadOnlyList<PromptModel> FallbackModels { get; } = [new PromptModel { Id = "auto", Name = "Auto", CallsTools = true, Settings = [] }];
+
+    /// <summary>
+    /// Gets the note for a prompt that follows an interrupted one.
+    /// </summary>
+    internal string Interrupted => "The user interrupted your work on the previous request before it was finished. Do not go back to that request unless you are asked to.";
+
+    /// <summary>
+    /// Gets the notice for a compaction.
+    /// </summary>
+    internal string Compacting => notices.Compacting;
 
     /// <inheritdoc />
     public Task<Version?> ReadVersion(bool fresh = false, CancellationToken cancellation = default)
@@ -157,7 +177,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
 
         if (!HasSession(origin))
         {
-            throw new PromptSessionException($"The Copilot session {origin} to branch from was not found.");
+            throw new PromptException(PromptFailureKind.NotFound, $"The Copilot session {origin} to branch from was not found.", "conversation_missing");
         }
 
         JsonObject parameters = new() { ["sessionId"] = origin };
@@ -169,7 +189,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
         }
 
         JsonElement result = await Call(source.ApiKey, "sessions.fork", parameters, cancellation);
-        return new PromptBranch { AiSessionId = Text(result, "sessionId") ?? throw new PromptSessionException("Copilot did not report the session of the branch.") };
+        return new PromptBranch { AiSessionId = Text(result, "sessionId") ?? throw new PromptException("Copilot did not report the session of the branch.") };
     }
 
     /// <inheritdoc />
@@ -180,13 +200,18 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
         if (IsSessionId(aiSessionId) && Directory.Exists(folder))
         {
             Directory.Delete(folder, true);
+
+            if (Path.Combine(Sessions, ".session-operation-locks", $"{aiSessionId}.lock") is { } held && File.Exists(held))
+            {
+                File.Delete(held);
+            }
         }
 
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
-    public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, [EnumeratorCancellation] CancellationToken cancellation = default)
+    public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, PromptHistoryPoint? before = null, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
         if (!HasSession(aiSessionId))
         {
@@ -195,11 +220,13 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
 
         using FileStream stream = new(Events(aiSessionId), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
-        await foreach ((long offset, string line) in new ReverseLineReader().Read(stream, cancellation))
+        await foreach ((long offset, string line) in new ReverseLineReader().Read(stream, before?.Position, cancellation))
         {
-            if (Entry(line) is { } entry)
+            PromptHistoryPoint point = new(offset);
+
+            if (point.IsBefore(before) && Entry(line) is { } entry)
             {
-                yield return entry with { Point = new PromptHistoryPoint(offset) };
+                yield return entry with { Point = point };
             }
         }
     }
@@ -209,7 +236,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
     {
         if (ModelServer is not null)
         {
-            return Keep([new PromptModel { Id = "fake-model", Name = "fake-model", CallsTools = true, AcceptsImages = true, ContextLimit = 131072, MaxContextLimit = 131072, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high"], "medium")] }], _ => true);
+            return Keep([.. ServerModels.Select(name => new PromptModel { Id = name, Name = name, CallsTools = true, AcceptsImages = true, ContextLimit = 131072, MaxContextLimit = 131072, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high"], "medium")] })], _ => true);
         }
 
         try
@@ -227,7 +254,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
             // Some plans may only let Copilot pick the model, and an account that is signed in can always do that.
             return listed.Count == 0 ? FallbackModels : Keep(Ordered(listed), model => schemas.GetValueOrDefault(model.Id));
         }
-        catch (Exception exception) when (exception is PromptSessionException or JsonException or InvalidOperationException or KeyNotFoundException)
+        catch (Exception exception) when (exception is PromptException or JsonException or InvalidOperationException or KeyNotFoundException)
         {
             return [];
         }
@@ -237,7 +264,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
     public async Task<IReadOnlyList<PromptWindow>> GetWindows(CancellationToken cancellation = default)
     {
         IReadOnlyList<PromptWindow> windows = Windows(Member(await Call(null, "account.getQuota", [], cancellation), "quotaSnapshots"));
-        return windows.Count > 0 ? windows : throw new PromptSessionException("Copilot reported no limits for this account.");
+        return windows.Count > 0 ? windows : throw new PromptException("Copilot reported no limits for this account.");
     }
 
     /// <summary>
@@ -310,7 +337,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
         {
             ["clientName"] = "Markwardt.LiveAi",
             ["workingDirectory"] = start.WorkingFolder,
-            ["streaming"] = true,
+            ["streaming"] = start.IsDetailReported,
             ["availableTools"] = new JsonArray("mcp:*"),
             ["disabledMcpServers"] = new JsonArray("github-mcp-server", "githubiq"),
             ["mcpServers"] = servers,
@@ -345,7 +372,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
             parameters["inference"] = new JsonObject
             {
                 ["providers"] = new JsonArray(new JsonObject { ["name"] = "liveai", ["type"] = "openai", ["wireApi"] = "completions", ["baseUrl"] = address.AbsoluteUri.TrimEnd('/'), ["apiKey"] = "sk-fake" }),
-                ["models"] = new JsonArray(new JsonObject { ["id"] = "fake-model", ["provider"] = "liveai" })
+                ["models"] = new JsonArray([.. ServerModels.Select(name => new JsonObject { ["id"] = name, ["provider"] = "liveai", ["capabilities"] = new JsonObject { ["supports"] = new JsonObject { ["vision"] = true } } })])
             };
         }
 
@@ -386,11 +413,6 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
     }
 
     /// <summary>
-    /// Gets the note for a prompt that follows an interrupted one.
-    /// </summary>
-    internal string Interrupted => "The user interrupted your work on the previous request before it was finished. Do not go back to that request unless you are asked to.";
-
-    /// <summary>
     /// Tells whether the latest prompt of a session ended by being interrupted.
     /// </summary>
     /// <param name="aiSessionId">The session.</param>
@@ -405,7 +427,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
 
         using FileStream stream = new(Events(aiSessionId), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
-        await foreach ((_, string line) in new ReverseLineReader().Read(stream, cancellation))
+        await foreach ((_, string line) in new ReverseLineReader().Read(stream, null, cancellation))
         {
             try
             {
@@ -512,10 +534,17 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
             entry["type"] = "http";
             entry["url"] = url;
 
-            // The session is handed over on the input of the process, so the token is on no command line.
+            // The session is handed over on the input of the process, so neither these nor the token are on a command line.
+            JsonObject headers = new(server.Headers.Select(header => KeyValuePair.Create(header.Key, (JsonNode?)JsonValue.Create(header.Value))));
+
             if ((server.BearerToken ?? (server.BearerTokenVariable is { } variable ? Environment.GetEnvironmentVariable(variable) : null)) is { } token)
             {
-                entry["headers"] = new JsonObject { ["Authorization"] = $"Bearer {token}" };
+                headers["Authorization"] = $"Bearer {token}";
+            }
+
+            if (headers.Count > 0)
+            {
+                entry["headers"] = headers;
             }
         }
         else
@@ -548,6 +577,11 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
 
         start.Environment["COPILOT_HOME"] = homes.Prepare(userHome);
 
+        if (IsNamedAccount)
+        {
+            confinement.BlockGitHub(start);
+        }
+
         if (apiKey is not null)
         {
             foreach (string argument in (string[])["--auth-token-env", TokenVariable, "--no-auto-login", $"--secret-env-vars={TokenVariable}"])
@@ -575,7 +609,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw new PromptSessionException($"{Identifier} did not answer a request in time.");
+            throw new PromptException($"{Identifier} did not answer a request in time.");
         }
     }
 
@@ -634,7 +668,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
                 _ => null
             };
 
-            return happened is null ? null : new PromptHistoryEntry { Event = happened, Time = DateTimeOffset.TryParse(Text(root, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset time) ? time : null };
+            return happened is null ? null : new PromptHistoryEntry { Event = happened, Time = DateTimeOffset.TryParse(Text(root, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset time) ? time : null, Point = default };
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException or KeyNotFoundException)
         {
@@ -653,7 +687,7 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
             Id = Text(data, "toolCallId") ?? string.Empty,
             Server = Text(data, "mcpServerName"),
             Name = Text(data, "mcpToolName") ?? Text(data, "toolName") ?? string.Empty,
-            Input = data.TryGetProperty("arguments", out JsonElement arguments) && arguments.ValueKind == JsonValueKind.Object ? arguments.GetRawText() : "{}"
+            Input = (data.TryGetProperty("arguments", out JsonElement arguments) ? arguments : default).AsInput()
         };
 
     /// <summary>
@@ -668,11 +702,6 @@ internal sealed class CopilotEngine(string command = "copilot", string? configFo
         string output = Text(result, "content") ?? Text(Member(data, "error"), "message") ?? string.Empty;
         return new PromptToolResultEvent { Id = Text(data, "toolCallId") ?? string.Empty, Output = output, IsError = failed };
     }
-
-    /// <summary>
-    /// Gets the notice for a compaction.
-    /// </summary>
-    internal string Compacting => notices.Compacting;
 
     private JsonElement Member(JsonElement element, string name)
         => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) ? value : default;

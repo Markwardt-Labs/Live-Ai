@@ -60,9 +60,14 @@ internal sealed record ToolEndpoint
     /// </summary>
     public bool HasShell { get; init; }
 
+    /// <summary>
+    /// Gets a value indicating whether the workspace is only to be read, which the AI is told.
+    /// </summary>
+    public bool IsReadOnly { get; init; }
+
     /// <inheritdoc />
     public bool Equals(ToolEndpoint? other)
-        => other is not null && Url == other.Url && Token == other.Token && HasShell == other.HasShell && TempName == other.TempName && FileLimit == other.FileLimit && Retention == other.Retention && Names.SequenceEqual(other.Names);
+        => other is not null && Url == other.Url && Token == other.Token && HasShell == other.HasShell && IsReadOnly == other.IsReadOnly && TempName == other.TempName && FileLimit == other.FileLimit && Retention == other.Retention && Names.SequenceEqual(other.Names);
 
     /// <inheritdoc />
     public override int GetHashCode()
@@ -80,7 +85,11 @@ internal static class ToolEndpointExtensions
         string expiry = endpoint.Retention > TimeSpan.Zero ? endpoint.Retention.DescribeDuration() : "a while";
         string download = endpoint.DownloadName.Length > 0 ? $" Save files from the web with {endpoint.DownloadName}, which puts them in {endpoint.TempName}/downloads unless you give a path." : string.Empty;
 
-        return $"A path you give the file tools is relative to your workspace, your working directory, which is kept for the long term, unless it starts with {endpoint.SessionName}, fast storage that lasts as long as this session{limit} (for example {endpoint.SessionName}/notes.txt), or {endpoint.TempName}, a temporary folder of this session outside the workspace, where what was not used for {expiry} is removed; list_directory with no path shows the workspace, {endpoint.SessionName} and {endpoint.TempName}. To keep something from them, copy it into the workspace with copy_file.{download}";
+        string keeping = endpoint.IsReadOnly
+            ? $"You can read the workspace but not change it, in any way: what you write goes to {endpoint.SessionName} or {endpoint.TempName}, and nowhere else."
+            : "To keep something from them, copy it into the workspace with copy_file.";
+
+        return $"A path you give the file tools is relative to your workspace, your working directory, which is kept for the long term, unless it starts with {endpoint.SessionName}, fast storage that lasts as long as this session{limit} (for example {endpoint.SessionName}/notes.txt), or {endpoint.TempName}, a temporary folder of this session outside the workspace, where what was not used for {expiry} is removed; list_directory with no path shows the workspace, {endpoint.SessionName} and {endpoint.TempName}. {keeping}{download}";
     }
 
     private static string Commands(ToolEndpoint endpoint)
@@ -89,7 +98,7 @@ internal static class ToolEndpointExtensions
     extension(ToolEndpoint? tools)
     {
         /// <summary>
-        /// Gets the instructions that tell the AI how it can work, which keeps it from looking for files and programs it has no way to reach, followed by the custom instructions of the session.
+        /// Gets the instructions that tell the AI how it can work, which keeps it from looking for files and programs it has no way to reach, followed by the instructions of the application and of the user.
         /// </summary>
         /// <param name="record">The session, whose external MCP servers and instructions are told about.</param>
         /// <returns>The text.</returns>
@@ -106,7 +115,7 @@ internal static class ToolEndpointExtensions
 
             access = record.NativeSearch ? $"{access} You can also search the web with your own web search tool." : access;
 
-            return string.IsNullOrWhiteSpace(record.Instructions) ? access : $"{access}\n\nInstructions from the user:\n{record.Instructions}";
+            return record.AllInstructions is { } instructions ? $"{access}\n\n{instructions}" : access;
         }
     }
 

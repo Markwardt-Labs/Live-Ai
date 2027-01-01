@@ -7,11 +7,17 @@ namespace Markwardt.LiveAi;
 /// <param name="configFolder">The folder Claude Code keeps its state in, or <see langword="null" /> for its default.</param>
 /// <param name="variables">The variables of the application that the tool is not given.</param>
 /// <param name="baseUrl">The address the API is at, or <see langword="null" /> for the usual one.</param>
-internal sealed class ClaudeUsage(string command, string? configFolder, IToolVariables variables, Uri? baseUrl = null)
+/// <param name="time">Tells the time, or <see langword="null" /> for the clock of the system.</param>
+internal sealed class ClaudeUsage(string command, string? configFolder, IToolVariables variables, Uri? baseUrl = null, TimeProvider? time = null)
 {
+    private readonly TimeProvider clock = time ?? TimeProvider.System;
+
     private readonly ITurnRunner runner = new TurnRunner();
 
     private readonly TimeSpan timeout = TimeSpan.FromSeconds(30);
+
+    // The text gives the time in whole minutes or hours.
+    private readonly TimeSpan rounding = TimeSpan.FromHours(1);
 
     private readonly string[] requests = ["""{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage"}}"""];
 
@@ -29,7 +35,7 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
     /// </summary>
     /// <param name="cancellation">Cancels the read.</param>
     /// <returns>The windows.</returns>
-    /// <exception cref="PromptSessionException">The tool reported no limits, did not answer in time or could not be started.</exception>
+    /// <exception cref="PromptException">The tool reported no limits, did not answer in time or could not be started.</exception>
     public async Task<IReadOnlyList<PromptWindow>> Read(CancellationToken cancellation = default)
         => await Listed(cancellation) ?? await Printed(cancellation);
 
@@ -46,7 +52,7 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
 
             return windows;
         }
-        catch (PromptSessionException exception) when (exception is not PromptToolStartException)
+        catch (PromptException exception) when (exception.Failure.Kind != PromptFailureKind.ToolMissing)
         {
             return null;
         }
@@ -61,7 +67,7 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
         }
 
         IReadOnlyList<PromptWindow>? windows = text is null ? null : ParseClaude(text);
-        return windows ?? throw new PromptSessionException("Claude Code reported no subscription limits. It needs a subscription login: an API key has none.");
+        return windows ?? throw new PromptException("Claude Code reported no subscription limits. It needs a subscription login: an API key has none.");
     }
 
     private async IAsyncEnumerable<string> Lines(IReadOnlyList<string> arguments, IReadOnlyList<string> input, [EnumeratorCancellation] CancellationToken cancellation = default)
@@ -81,7 +87,7 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
             {
-                throw new PromptSessionException("Claude Code did not report its usage in time.");
+                throw new PromptException("Claude Code did not report its usage in time.");
             }
 
             yield return lines.Current;
@@ -100,7 +106,7 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
                 return null;
             }
 
-            DateTimeOffset readAt = DateTimeOffset.UtcNow;
+            DateTimeOffset readAt = clock.GetUtcNow();
             List<PromptWindow> windows = [.. limits.EnumerateArray().Select(row => Row(row, readAt)).OfType<PromptWindow>().GroupBy(window => window.Name).Select(named => named.MaxBy(window => window.Used)!)];
             return windows.Count == 0 ? null : windows;
         }
@@ -119,11 +125,11 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
         }
 
         string group = Text(row, "group") ?? Text(row, "kind") ?? "limit";
-        (string name, TimeSpan length) = group switch
+        (string name, TimeSpan? length) = group switch
         {
             "session" => ("Session", TimeSpan.FromHours(5)),
             "weekly" => ("Week", TimeSpan.FromDays(7)),
-            _ => (char.ToUpperInvariant(group.FirstOrDefault('L')) + group[Math.Min(1, group.Length)..], TimeSpan.Zero)
+            _ => (char.ToUpperInvariant(group.FirstOrDefault('L')) + group[Math.Min(1, group.Length)..], (TimeSpan?)null)
         };
         string? scope = Scope(Member(row, "scope"));
 
@@ -203,7 +209,7 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
             return null;
         }
 
-        DateTimeOffset readAt = DateTimeOffset.UtcNow;
+        DateTimeOffset readAt = clock.GetUtcNow();
         List<PromptWindow> windows = [];
 
         if (Window("Session", TimeSpan.FromHours(5), readAt, current) is { } now)
@@ -218,9 +224,11 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
 
         foreach (Match match in models.Matches(text).Where(match => !match.Groups["name"].Value.Equals("all models", StringComparison.OrdinalIgnoreCase)).DistinctBy(match => match.Groups["name"].Value.Trim()))
         {
-            if (Window($"Week ({match.Groups["name"].Value.Trim()})", TimeSpan.FromDays(7), readAt, match) is { } model)
+            string scope = match.Groups["name"].Value.Trim();
+
+            if (Window($"Week ({scope})", TimeSpan.FromDays(7), readAt, match) is { } model)
             {
-                windows.Add(model);
+                windows.Add(model with { Scope = scope });
             }
         }
 
@@ -228,45 +236,46 @@ internal sealed class ClaudeUsage(string command, string? configFolder, IToolVar
     }
 
     private PromptWindow? Window(string name, TimeSpan length, DateTimeOffset readAt, Match match)
-        => Fraction(match) is { } used ? new PromptWindow { Name = name, Used = used, Length = length, ReadAt = readAt, ResetsAt = Reset(match) } : null;
+        => Fraction(match) is { } used ? new PromptWindow { Name = name, Used = used, Length = length, ReadAt = readAt, ResetsAt = Reset(match, length, readAt) } : null;
 
     private double? Fraction(Match match)
         => match.Success ? double.Parse(match.Groups["percent"].Value, CultureInfo.InvariantCulture) / 100 : null;
 
-    private DateTimeOffset? Reset(Match match)
+    // The text has no year, and without a date no day: it is the next such time, unless that is further away than the window is long, when it is the one that just passed.
+    private DateTimeOffset? Reset(Match match, TimeSpan length, DateTimeOffset now)
     {
-        if (!match.Success || !match.Groups["reset"].Success || reset.Match(match.Groups["reset"].Value.Trim()) is not { Success: true } time)
+        if (!match.Success || !match.Groups["reset"].Success || reset.Match(match.Groups["reset"].Value.Trim()) is not { Success: true } found)
         {
             return null;
         }
 
-        TimeZoneInfo zone = Zone(time.Groups["zone"].Value);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        TimeZoneInfo zone = Zone(found.Groups["zone"].Value);
         DateTime today = TimeZoneInfo.ConvertTime(now, zone).DateTime.Date;
-        int hour = int.Parse(time.Groups["hour"].Value, CultureInfo.InvariantCulture) % 12 + (time.Groups["half"].Value.Equals("pm", StringComparison.OrdinalIgnoreCase) ? 12 : 0);
-        int minute = time.Groups["minute"].Success ? int.Parse(time.Groups["minute"].Value, CultureInfo.InvariantCulture) : 0;
+        int hour = int.Parse(found.Groups["hour"].Value, CultureInfo.InvariantCulture) % 12 + (found.Groups["half"].Value.Equals("pm", StringComparison.OrdinalIgnoreCase) ? 12 : 0);
+        int minute = found.Groups["minute"].Success ? int.Parse(found.Groups["minute"].Value, CultureInfo.InvariantCulture) : 0;
 
         try
         {
-            if (time.Groups["month"].Success)
+            if (found.Groups["month"].Success)
             {
-                if (!DateTime.TryParseExact($"{time.Groups["month"].Value} {time.Groups["day"].Value}", ["MMM d", "MMMM d"], CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime day))
+                if (!DateTime.TryParseExact($"{found.Groups["month"].Value} {found.Groups["day"].Value}", ["MMM d", "MMMM d"], CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime day))
                 {
                     return null;
                 }
 
-                DateTimeOffset at = At(zone, new DateTime(today.Year, day.Month, day.Day, hour, minute, 0));
-                return at < now.AddDays(-1) ? At(zone, new DateTime(today.Year + 1, day.Month, day.Day, hour, minute, 0)) : at;
+                return Nearest([.. new[] { -1, 0, 1 }.Select(years => today.Year + years).Where(year => day.Day <= DateTime.DaysInMonth(year, day.Month)).Select(year => At(zone, new DateTime(year, day.Month, day.Day, hour, minute, 0)))], length, now);
             }
 
-            DateTimeOffset soon = At(zone, today.AddHours(hour).AddMinutes(minute));
-            return soon < now ? At(zone, today.AddDays(1).AddHours(hour).AddMinutes(minute)) : soon;
+            return Nearest([.. new[] { -1, 0, 1 }.Select(days => At(zone, today.AddDays(days).AddHours(hour).AddMinutes(minute)))], length, now);
         }
         catch (ArgumentException)
         {
             return null;
         }
     }
+
+    private DateTimeOffset? Nearest(IReadOnlyList<DateTimeOffset> times, TimeSpan length, DateTimeOffset now)
+        => times.Where(at => at >= now && at - now <= length + rounding).Concat(times.Where(at => at < now).Reverse()).Select(at => (DateTimeOffset?)at).FirstOrDefault();
 
     private TimeZoneInfo Zone(string name)
     {

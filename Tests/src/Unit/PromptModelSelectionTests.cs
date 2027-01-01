@@ -103,10 +103,25 @@ public sealed class PromptModelSelectionTests
     [Fact]
     public async Task ListModels_GroupsWhatTheToolListsAndFallsBackToTheKnownOnes()
     {
-        Assert.Equal(["opus", "sonnet"], (await Subject().ListModels()).Select(choice => choice.Id));
+        Assert.Equal(["opus", "sonnet"], (await Subject().ListModels()).Models.Select(choice => choice.Id));
 
         listed = [];
 
-        Assert.Equal(["sonnet"], (await Subject().ListModels()).Select(choice => choice.Id));
+        Assert.Equal(["sonnet"], (await Subject().ListModels()).Models.Select(choice => choice.Id));
+    }
+
+    [Fact]
+    public async Task ListModels_SaysWhetherTheToolListedThem()
+    {
+        Mock<IPromptEngine> engine = new();
+        engine.Setup(tool => tool.FallbackModels).Returns([new PromptModel { Id = "opus", Name = "Opus" }]);
+        engine.SetupSequence(tool => tool.GetModels(It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]).ReturnsAsync([new PromptModel { Id = "fable", Name = "Fable" }]);
+        PromptToolService service = TestServices.Make(engine.Object);
+
+        PromptModelList built = await service.ListModels();
+        PromptModelList listed = await service.ListModels();
+
+        Assert.Equal((false, "opus"), (built.IsFromTool, Assert.Single(built.Models).Id));
+        Assert.Equal((true, "fable"), (listed.IsFromTool, Assert.Single(listed.Models).Id));
     }
 }

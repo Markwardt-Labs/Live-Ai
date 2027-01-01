@@ -34,6 +34,14 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
     private readonly string home = configFolder ?? Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
 
+    private readonly TimeSpan deleteTimeout = TimeSpan.FromSeconds(10);
+
+    private volatile StrongBox<string?>? catalog;
+
+    private ICodexConnectors? connectors;
+
+    private volatile IReadOnlyList<string> connected = [];
+
     private string Sessions => Path.Combine(home, "sessions");
 
     /// <summary>
@@ -55,6 +63,11 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     /// Gets the address the API is at, or <see langword="null" /> for the usual one.
     /// </summary>
     internal Uri? BaseUrl { get; init; }
+
+    /// <summary>
+    /// Gets the connectors of the account the AI may use, by identifier or name.
+    /// </summary>
+    internal IReadOnlyList<string> Connectors { get; init; } = [];
 
     /// <inheritdoc />
     public string Identifier => "Codex";
@@ -79,6 +92,16 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
     /// <inheritdoc />
     public PromptToolSupport? Support { get; } = new() { Lowest = new(0, 147, 0), Tested = new(0, 180, 0) };
+
+    /// <inheritdoc />
+    public bool TestsThroughProcess => true;
+
+    /// <inheritdoc />
+    public PromptCapabilityModels? PreferredModels { get; init; }
+
+    /// <inheritdoc />
+    public IReadOnlyList<PromptModel> FallbackModels { get; } = [.. new[] { "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol" }
+        .Select(id => new PromptModel { Id = id, Name = id, AcceptsImages = true, CallsTools = true, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high"], "medium")] })];
 
     /// <inheritdoc />
     public Task<Version?> ReadVersion(bool fresh = false, CancellationToken cancellation = default)
@@ -123,11 +146,33 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         => new CodexProcess(this, process, start);
 
     /// <inheritdoc />
+    /// <remarks>It writes the catalog of the models, which Codex may have to be asked for, and finds the connectors. Every start needs it.</remarks>
+    public async Task Prepare(PromptEngineStart start, CancellationToken cancellation = default)
+    {
+        catalog = new StrongBox<string?>(await homes.WriteCatalog(home, command, Variables, cancellation));
+
+        if (Connectors.Count > 0)
+        {
+            connected = await (connectors ??= new CodexConnectors(arguments =>
+            {
+                ProcessStartInfo asking = NewStart(Path.GetTempPath());
+
+                foreach (string argument in arguments)
+                {
+                    asking.ArgumentList.Add(argument);
+                }
+
+                return asking;
+            }, () => homes.Prepare(home))).Find(Connectors, cancellation);
+        }
+    }
+
+    /// <inheritdoc />
     public ProcessStartInfo CreatePersistentStart(PromptEngineStart given)
     {
         ProcessStartInfo start = NewStart(given.WorkingFolder);
 
-        foreach (string argument in (string[])["app-server", .. Isolated(), "-c", $"tool_output_token_limit={results.ToolUnits}", "-c", $"web_search=\"{(given.Search ? "live" : "disabled")}\"", .. given.IsUntrusted || given.IsSandboxed ? Untrusted(given.WorkingFolder) : [], .. given.Servers.SelectMany(Server), .. Addressed()])
+        foreach (string argument in (string[])["app-server", .. Isolated(), "-c", $"tool_output_token_limit={results.ToolUnits}", "-c", $"web_search=\"{(given.Search ? "live" : "disabled")}\"", .. given.IsUntrusted || given.IsSandboxed ? Untrusted(given.WorkingFolder) : [], .. Addressed()])
         {
             start.ArgumentList.Add(argument);
         }
@@ -174,60 +219,68 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
         if (at is not null)
         {
-            parameters["lastTurnId"] = await TurnOf(Find(origin) ?? throw new PromptSessionException($"The Codex session {origin} to branch from was not found."), at.Value.Position, cancellation);
+            parameters["lastTurnId"] = await TurnOf(Find(origin) ?? throw new PromptException(PromptFailureKind.NotFound, $"The Codex session {origin} to branch from was not found.", "conversation_missing"), at.Value.Position, cancellation);
         }
-
-        string[] requests =
-        [
-            """{"id":1,"method":"initialize","params":{"clientInfo":{"name":"Markwardt.LiveAi","version":"1"},"capabilities":{"experimentalApi":true}}}""",
-            """{"method":"initialized"}""",
-            new JsonObject { ["id"] = 2, ["method"] = "thread/fork", ["params"] = parameters }.ToJsonString()
-        ];
 
         using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         limit.CancelAfter(branchTimeout);
 
         try
         {
-            await foreach (string line in turns.Exchange(Identifier, AppServer(source.ApiKey), requests, false, limit.Token))
+            await foreach (string line in turns.Exchange(Identifier, AppServer(source.ApiKey), Requests("thread/fork", parameters), false, limit.Token))
             {
                 (bool answered, string? error, string? id) = Forked(line);
 
                 if (answered)
                 {
-                    return error is not null ? throw new PromptSessionException(error) : new PromptBranch { AiSessionId = id ?? throw new PromptSessionException("Codex did not report the session of the branch.") };
+                    return error is not null ? throw new PromptException(error) : new PromptBranch { AiSessionId = id ?? throw new PromptException("Codex did not report the session of the branch.") };
                 }
             }
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw new PromptSessionException("Codex did not branch the session in time.");
+            throw new PromptException("Codex did not branch the session in time.");
         }
 
-        throw new PromptSessionException("Codex stopped before it branched the session.");
+        throw new PromptException("Codex stopped before it branched the session.");
     }
 
     /// <inheritdoc />
-    public Task DeleteSession(string aiSessionId, CancellationToken cancellation = default)
+    public async Task DeleteSession(string aiSessionId, CancellationToken cancellation = default)
     {
-        if (Find(aiSessionId) is not { } path)
+        // The folder of an account that was forgotten is not made again.
+        if (!Directory.Exists(home) || (!Guid.TryParse(aiSessionId, out _) && Find(aiSessionId) is null))
         {
-            return Task.CompletedTask;
+            return;
         }
 
-        File.Delete(path);
-        string root = Path.GetFullPath(Sessions);
+        await DeleteThread(aiSessionId, cancellation);
 
-        for (string? folder = Path.GetDirectoryName(path); folder is not null && Path.GetFullPath(folder).Length > root.Length && !Directory.EnumerateFileSystemEntries(folder).Any(); folder = Path.GetDirectoryName(folder))
+        if (Find(aiSessionId) is { } path)
         {
-            Directory.Delete(folder);
+            File.Delete(path);
+            string root = Path.GetFullPath(Sessions);
+
+            for (string? folder = Path.GetDirectoryName(path); folder is not null && Path.GetFullPath(folder).Length > root.Length && !Directory.EnumerateFileSystemEntries(folder).Any(); folder = Path.GetDirectoryName(folder))
+            {
+                Directory.Delete(folder);
+            }
         }
 
-        return Task.CompletedTask;
+        foreach ((string folder, string names) in ((string, string)[])[("shell_snapshots", $"{aiSessionId}.*"), ("thread-writer-locks", $"{aiSessionId}.lock")])
+        {
+            foreach (string state in (string[])[home, homes.Folder(home)])
+            {
+                foreach (string file in Directory.Exists(Path.Combine(state, folder)) ? Directory.GetFiles(Path.Combine(state, folder), names) : [])
+                {
+                    File.Delete(file);
+                }
+            }
+        }
     }
 
     /// <inheritdoc />
-    public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, [EnumeratorCancellation] CancellationToken cancellation = default)
+    public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, PromptHistoryPoint? before = null, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
         string? path = Find(aiSessionId);
 
@@ -238,13 +291,18 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
         using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
-        await foreach ((long offset, string line) in new ReverseLineReader().Read(stream, cancellation))
+        await foreach ((long offset, string line) in new ReverseLineReader().Read(stream, before?.Position, cancellation))
         {
             IReadOnlyList<PromptHistoryEntry> entries = [.. Entries(line)];
 
             for (int index = entries.Count - 1; index >= 0; index--)
             {
-                yield return entries[index] with { Point = new PromptHistoryPoint(offset, index) };
+                PromptHistoryPoint point = new(offset, index);
+
+                if (point.IsBefore(before))
+                {
+                    yield return entries[index] with { Point = point };
+                }
             }
         }
     }
@@ -258,7 +316,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     /// </summary>
     /// <param name="cancellation">Cancels the read.</param>
     /// <returns>The limit windows, one or two depending on the plan.</returns>
-    /// <exception cref="PromptSessionException">The tool reported no limits (an API key has none), did not answer in time or could not be started.</exception>
+    /// <exception cref="PromptException">The tool reported no limits (an API key has none), did not answer in time or could not be started.</exception>
     public Task<IReadOnlyList<PromptWindow>> GetWindows(CancellationToken cancellation = default)
         => new CodexLimits(command, configFolder, windowsKept, Variables, Addressed()).Read(cancellation);
 
@@ -294,14 +352,11 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         {
             return [];
         }
-        catch (Exception exception) when (exception is PromptSessionException or JsonException or KeyNotFoundException or InvalidOperationException or InvalidDataException)
+        catch (Exception exception) when (exception is PromptException or JsonException or KeyNotFoundException or InvalidOperationException or InvalidDataException)
         {
             return [];
         }
     }
-
-    /// <inheritdoc />
-    public bool TestsThroughProcess => true;
 
     /// <summary>
     /// Describes the smallest work that proves the tool works: the cheapest model Codex lists (the one it describes as fast, else the first) at its lowest effort, in a thread of the app server that is not stored.
@@ -315,13 +370,6 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         PromptModel? cheapest = models.FirstOrDefault(model => model.Description?.Contains("fast", StringComparison.OrdinalIgnoreCase) == true) ?? models.FirstOrDefault();
         return new PromptEngineStart { Model = cheapest?.Id, Settings = cheapest?.Lowest() ?? [], WorkingFolder = Path.GetTempPath(), ApiKey = apiKey, Instructions = string.Empty, IsEphemeral = true };
     }
-
-    /// <inheritdoc />
-    public PromptCapabilityModels? PreferredModels { get; init; }
-
-    /// <inheritdoc />
-    public IReadOnlyList<PromptModel> FallbackModels { get; } = [.. new[] { "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol" }
-        .Select(id => new PromptModel { Id = id, Name = id, AcceptsImages = true, CallsTools = true, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high"], "medium")] })];
 
     private void Configure(ProcessStartInfo start, string? apiKey)
     {
@@ -417,6 +465,10 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
                     return [Event(Searched(id, query)), Event(new PromptToolResultEvent { Id = id, Output = query, IsError = false })];
                 case "item/started" when values.TryGetProperty("item", out JsonElement started) && ItemKind(started) == "mcpToolCall":
                     return [Event(Call(started))];
+                case "item/started" when values.TryGetProperty("item", out JsonElement begun) && ItemKind(begun) is "agentMessage" or "reasoning":
+                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Working }];
+                case "mcpServer/startupStatus/updated":
+                    return PromptEngineEvent.Server(Text(values, "name"), Text(values, "status"), Text(values, "error"));
                 case "item/completed" when values.TryGetProperty("item", out JsonElement done) && ItemKind(done) == "mcpToolCall":
                     return [Event(Result(done))];
                 default:
@@ -441,11 +493,11 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
             Id = item.GetProperty("id").GetString() ?? string.Empty,
             Server = item.TryGetProperty("server", out JsonElement server) ? server.GetString() : null,
             Name = item.TryGetProperty("tool", out JsonElement tool) ? tool.GetString() ?? string.Empty : string.Empty,
-            Input = item.TryGetProperty("arguments", out JsonElement arguments) && arguments.ValueKind != JsonValueKind.Null ? arguments.GetRawText() : "{}"
+            Input = (item.TryGetProperty("arguments", out JsonElement arguments) ? arguments : default).AsInput()
         };
 
     private PromptToolCallEvent Searched(string id, string query)
-        => new() { Id = id, Server = "liveai", Name = "search_web", Input = new JsonObject { ["query"] = query }.ToJsonString() };
+        => new() { Id = id, Server = "liveai", Name = "search_web", Input = JsonElement.Parse(new JsonObject { ["query"] = query }.ToJsonString()) };
 
     // Opening or looking through a page is reported by Codex as a search too, with the address in place of what was searched for.
     private string Query(JsonElement item)
@@ -481,8 +533,8 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
 
             return (outer.GetString(), kind.GetString()) switch
             {
-                ("event_msg", "user_message") when message is not null => [new PromptHistoryEntry { Event = new PromptInputEvent { Text = message }, Time = time }],
-                ("event_msg", "agent_message") when message is not null => [new PromptHistoryEntry { Event = new PromptMessageEvent { Text = message }, Time = time }],
+                ("event_msg", "user_message") when message is not null => [new PromptHistoryEntry { Event = new PromptInputEvent { Text = message }, Time = time, Point = default }],
+                ("event_msg", "agent_message") when message is not null => [new PromptHistoryEntry { Event = new PromptMessageEvent { Text = message }, Time = time, Point = default }],
                 ("event_msg", "mcp_tool_call_end") => Call(payload, time),
                 ("event_msg", "web_search_end") => Search(payload, time),
                 _ => []
@@ -498,7 +550,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
     {
         string id = Text(payload, "call_id") ?? string.Empty;
         string query = Query(payload);
-        return [new PromptHistoryEntry { Event = Searched(id, query), Time = time }, new PromptHistoryEntry { Event = new PromptToolResultEvent { Id = id, Output = query, IsError = false }, Time = time }];
+        return [new PromptHistoryEntry { Event = Searched(id, query), Time = time, Point = default }, new PromptHistoryEntry { Event = new PromptToolResultEvent { Id = id, Output = query, IsError = false }, Time = time, Point = default }];
     }
 
     private IEnumerable<PromptHistoryEntry> Call(JsonElement payload, DateTimeOffset? time)
@@ -526,20 +578,28 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
                     Id = id,
                     Server = invocation.TryGetProperty("server", out JsonElement server) ? server.GetString() : null,
                     Name = invocation.GetProperty("tool").GetString() ?? string.Empty,
-                    Input = invocation.TryGetProperty("arguments", out JsonElement arguments) ? arguments.GetRawText() : "{}"
+                    Input = (invocation.TryGetProperty("arguments", out JsonElement arguments) ? arguments : default).AsInput()
                 },
-                Time = time
+                Time = time,
+                Point = default
             },
-            new PromptHistoryEntry { Event = new PromptToolResultEvent { Id = id, Output = output, IsError = failed }, Time = time }
+            new PromptHistoryEntry { Event = new PromptToolResultEvent { Id = id, Output = output, IsError = failed }, Time = time, Point = default }
         ];
     }
 
     private string[] Isolated() =>
     [
-        .. withheld.SelectMany(feature => (string[])["-c", $"features.{feature}=false"]),
+        .. withheld.Where(feature => feature != "apps" || Connectors.Count == 0).SelectMany(feature => (string[])["-c", $"features.{feature}=false"]),
+        .. Connected(),
         .. access,
-        .. homes.WriteCatalog(home, command, Variables) is { } catalog ? (string[])["-c", $"model_catalog_json={Toml(catalog)}"] : []
+        .. (catalog ?? throw new InvalidOperationException("Codex was not prepared, so it would keep tools of its own.")).Value is { } file ? (string[])["-c", $"model_catalog_json={Toml(file)}"] : []
     ];
+
+    // Every app but the named ones stays off, and nobody is there to approve a call.
+    private string[] Connected()
+        => Connectors.Count == 0 ? []
+            : connected.Count == 0 ? throw new InvalidOperationException("Codex was not prepared, so its connectors are not known.")
+            : ["-c", "features.apps=true", "-c", $"apps={{\"_default\"={{enabled=false}},{string.Join(',', connected.Select(id => $"{Toml(id)}={{enabled=true,default_tools_approval_mode=\"approve\"}}"))}}}"];
 
     private string[] Untrusted(string folder) => ["-c", $"projects={{{Toml(folder)}={{trust_level=\"untrusted\"}}}}", .. LeadsOut(folder) ? (string[])["-c", "project_doc_max_bytes=0"] : []];
 
@@ -559,38 +619,6 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         }
 
         return false;
-    }
-
-    private string[] Server(PromptEngineServer server)
-    {
-        string prefix = $"mcp_servers.{server.Name}";
-        List<string> arguments = ["-c", $"{prefix}.default_tools_approval_mode=\"approve\""];
-
-        if (server.Url is { } url)
-        {
-            arguments.AddRange(["-c", $"{prefix}.url={Toml(url)}"]);
-
-            if (server.BearerTokenVariable is { } variable)
-            {
-                arguments.AddRange(["-c", $"{prefix}.bearer_token_env_var={Toml(variable)}"]);
-            }
-        }
-        else
-        {
-            arguments.AddRange(["-c", $"{prefix}.command={Toml(server.Command!)}", "-c", $"{prefix}.args=[{string.Join(", ", server.Arguments.Select(Toml))}]"]);
-
-            if (server.EnvironmentVariables.Count > 0)
-            {
-                arguments.AddRange(["-c", $"{prefix}.env={{{string.Join(", ", server.EnvironmentVariables.Select(entry => $"{Toml(entry.Key)} = {Toml(entry.Value)}"))}}}"]);
-            }
-        }
-
-        if (server.BearerToken is not null)
-        {
-            arguments.AddRange(["-c", $"{prefix}.tool_timeout_sec=3700"]);
-        }
-
-        return [.. arguments];
     }
 
     private (bool Answered, string? Error, string? Id) Forked(string line)
@@ -644,9 +672,43 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
             }
         }
 
-        return turn ?? throw new PromptSessionException("The conversation has no turn to branch at.");
+        return turn ?? throw new PromptException(PromptFailureKind.NotFound, "The conversation has no turn to branch at.", "point_missing");
     }
 
+    // Codex keeps a list of its conversations with their first prompts beside them, which only it can take one from.
+    private async Task DeleteThread(string aiSessionId, CancellationToken cancellation = default)
+    {
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        limit.CancelAfter(deleteTimeout);
+
+        try
+        {
+            await foreach (string line in turns.Exchange(Identifier, AppServer(null), Requests("thread/delete", new JsonObject { ["threadId"] = aiSessionId }), false, limit.Token))
+            {
+                if (Forked(line).Answered)
+                {
+                    return;
+                }
+            }
+        }
+        catch (PromptException)
+        {
+            // Without Codex the conversation itself is still deleted.
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+        }
+    }
+
+    private string[] Requests(string method, JsonObject parameters)
+        =>
+        [
+            """{"id":1,"method":"initialize","params":{"clientInfo":{"name":"Markwardt.LiveAi","version":"1"},"capabilities":{"experimentalApi":true}}}""",
+            """{"method":"initialized"}""",
+            new JsonObject { ["id"] = 2, ["method"] = method, ["params"] = parameters }.ToJsonString()
+        ];
+
+    // In the library's own state folder, whose list of conversations is the one that is used.
     private ProcessStartInfo AppServer(string? apiKey)
     {
         ProcessStartInfo start = NewStart(Path.GetTempPath());
@@ -654,10 +716,7 @@ internal sealed class CodexEngine(string command = "codex", string? configFolder
         start.ArgumentList.Add("app-server");
         Address(start);
 
-        if (configFolder is not null)
-        {
-            start.Environment["CODEX_HOME"] = configFolder;
-        }
+        start.Environment["CODEX_HOME"] = homes.Prepare(home);
 
         if (apiKey is not null)
         {

@@ -16,12 +16,27 @@ internal sealed record PromptToolServiceOptions
     public PromptSetup? Setup { get; init; }
 
     /// <summary>
-    /// Gets the environment the session is created in, whose configuration properties are what the configuration of the session starts with, or <see langword="null" /> for the usual ones.
+    /// Gets what the session runs with that came from the environment and not from <see cref="Setup" />, which is stored in place of it.
+    /// </summary>
+    public PromptEnvironmentParts FromEnvironment { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the session is made for one piece of work, after which its maker deletes it.
+    /// </summary>
+    public bool IsTemporary { get; init; }
+
+    /// <summary>
+    /// Gets the environment the session runs in, or <see langword="null" /> for an empty one.
     /// </summary>
     public PromptEnvironment? Environment { get; init; }
 
     /// <summary>
-    /// Gets the folder the session works in, or <see langword="null" /> for none.
+    /// Gets what the session is given, or <see langword="null" /> for nothing.
+    /// </summary>
+    public PromptSessionOptions? Given { get; init; }
+
+    /// <summary>
+    /// Gets the folder the session works in, or <see langword="null" /> for none, which for a stored session is the one it has.
     /// </summary>
     public string? WorkspacePath { get; init; }
 
@@ -34,7 +49,10 @@ internal sealed record PromptToolServiceOptions
     {
         builder.Append("ApiKey = ").Append(ApiKey is null ? string.Empty : "***");
         builder.Append(", Environment = ").Append(Environment);
+        builder.Append(", Given = ").Append(Given);
         builder.Append(", Setup = ").Append(Setup);
+        builder.Append(", FromEnvironment = ").Append(FromEnvironment);
+        builder.Append(", IsTemporary = ").Append(IsTemporary);
         builder.Append(", WorkspacePath = ").Append(WorkspacePath);
         return true;
     }

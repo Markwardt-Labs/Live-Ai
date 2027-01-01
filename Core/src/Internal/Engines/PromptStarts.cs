@@ -30,7 +30,8 @@ internal static class PromptStarts
                 Instructions = tools.Guidance(record),
                 Schema = schema is null ? null : JsonDocument.Parse(schema).RootElement.Clone(),
                 Servers = [.. Servers(record, tools)],
-                Files = files ?? []
+                Files = files ?? [],
+                IsDetailReported = record.IsDetailReported
             };
     }
 
@@ -43,7 +44,7 @@ internal static class PromptStarts
 
         foreach ((string name, PromptMcpServer server) in record.McpServers)
         {
-            yield return new PromptEngineServer { Name = name, Url = server.Url, BearerTokenVariable = server.BearerTokenVariable, Command = server.Command, Arguments = server.Arguments, EnvironmentVariables = server.EnvironmentVariables };
+            yield return new PromptEngineServer { Name = name, Url = server.Url, BearerTokenVariable = server.BearerTokenVariable, Headers = server.Headers, Command = server.Command, Arguments = server.Arguments, EnvironmentVariables = server.EnvironmentVariables };
         }
     }
 }

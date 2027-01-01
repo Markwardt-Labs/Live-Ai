@@ -11,6 +11,16 @@ internal interface IPromptProcess : IAsyncDisposable
     bool IsRunning { get; }
 
     /// <summary>
+    /// Gets a value indicating whether work failed because the process had ended by itself, rather than being ended by the library.
+    /// </summary>
+    bool HasDied { get; }
+
+    /// <summary>
+    /// Gets the identifier of the conversation the tool holds, from the moment it can have stored something of it, which is before a <see cref="PromptEngineEventKind.Session" /> event tells of it, or <see langword="null" /> when none is known.
+    /// </summary>
+    string? Conversation { get; }
+
+    /// <summary>
     /// Runs one prompt and reports what happens until the AI has answered it. When the enumeration is stopped or cancelled before that, the process is ended, since it cannot take another prompt in the middle of one.
     /// </summary>
     /// <param name="input">The prompt.</param>
@@ -19,7 +29,7 @@ internal interface IPromptProcess : IAsyncDisposable
     IAsyncEnumerable<PromptEngineEvent> Run(PromptInput input, CancellationToken cancellation = default);
 
     /// <summary>
-    /// Gives input to the AI while it works on a prompt that <see cref="Run" /> is reporting, so that it takes it into the work it is doing, as a person's message sent to a colleague who is busy. The reply to it is part of the events of that <see cref="Run" />, which does not end before the AI has dealt with the input.
+    /// Gives input to the AI while it works on a prompt that <see cref="Run" /> is reporting, so that it takes it into the work it is doing, as a person's message sent to a colleague who is busy. The reply to it is part of the events of that <see cref="Run" />, which does not end before the AI has dealt with the input. While the prompt itself is being sent this waits until the tool has taken it.
     /// </summary>
     /// <param name="input">The input.</param>
     /// <param name="cancellation">Cancels the request.</param>
@@ -38,7 +48,7 @@ internal interface IPromptProcess : IAsyncDisposable
     /// </summary>
     /// <param name="cancellation">Cancels the read.</param>
     /// <returns>The size of the conversation and of the window.</returns>
-    /// <exception cref="PromptSessionException">The tool did not report it.</exception>
+    /// <exception cref="PromptException">The tool did not report it.</exception>
     Task<PromptContext> GetContext(CancellationToken cancellation = default);
 
     /// <summary>

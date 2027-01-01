@@ -11,9 +11,14 @@ internal sealed record PromptSegment
     public required PromptProvider Provider { get; init; }
 
     /// <summary>
-    /// Gets the setup the segment ran with, which holds what its provider needs of it, the API key too.
+    /// Gets the setup the segment ran with, as it was given, with the API key if it named one.
     /// </summary>
     public PromptSetup? Setup { get; init; }
+
+    /// <summary>
+    /// Gets what the segment ran with that came from the environment and not from <see cref="Setup" />.
+    /// </summary>
+    public PromptEnvironmentParts FromEnvironment { get; init; }
 
     /// <summary>
     /// Gets the identifier of the provider's conversation, or <see langword="null" /> when the provider has not made it.
@@ -50,19 +55,4 @@ internal sealed record PromptSegment
     /// </summary>
     [JsonIgnore]
     public string? Conversation => AiSessionId ?? ForkedFrom;
-}
-
-/// <summary>
-/// A list that cannot change and equals another with the same items in the same order, so that what is stored can be compared.
-/// </summary>
-/// <param name="items">The items, which are copied.</param>
-internal sealed class PromptStoredList<T>(IEnumerable<T> items) : ReadOnlyCollection<T>([.. items])
-{
-    /// <inheritdoc />
-    public override bool Equals(object? obj)
-        => obj is PromptStoredList<T> other && this.SequenceEqual(other);
-
-    /// <inheritdoc />
-    public override int GetHashCode()
-        => Count;
 }

@@ -33,7 +33,7 @@ public sealed class PromptSchemaTests
     [InlineData("""{"type":"object","additionalProperties":{"type":"integer"}}""", """{"a":"1"}""", false)]
     [InlineData("""{"$defs":{"n":{"type":"integer"}},"type":"object","properties":{"a":{"$ref":"#/$defs/n"}}}""", """{"a":"1"}""", false)]
     [InlineData("""{"type":"object","properties":{"next":{"anyOf":[{"$ref":"#"},{"type":"null"}]},"v":{"type":"integer"}},"required":["v"]}""", """{"v":1,"next":{"v":2,"next":{"v":"3"}}}""", false)]
-    [InlineData("""{"type":"string","minLength":5,"pattern":"x"}""", "\"a\"", true)]
+    [InlineData("""{"type":"string","maxLength":5,"pattern":"x"}""", "\"a\"", true)]
     public void Read_ChecksTheAnswerAgainstTheSchema(string schema, string answer, bool fits)
         => Assert.Equal(fits, schemas.Read(Json(schema), answer).Problem is null);
 
@@ -88,7 +88,7 @@ public sealed class PromptSchemaTests
     [Fact]
     public void Check_TheSchemaOfAWrappedRecursiveType_IsTaken()
     {
-        (JsonElement schema, bool wrapped) = PromptJson.Output(typeof(List<Node>));
+        (JsonElement schema, bool wrapped) = PromptJson.Output(PromptJson.Reflected<List<Node>>());
 
         Assert.True(wrapped);
         schemas.Check(schema);
@@ -106,4 +106,57 @@ public sealed class PromptSchemaTests
         => Assert.Equal(bare, schemas.Bare(reply));
 
     private sealed record Node(List<Node> Children);
+
+    [Fact]
+    public void Read_APropertyGivenTwice_IsWrongInsteadOfAnException()
+        => Assert.NotNull(schemas.Read(Json("""{"type":"object","properties":{"a":{"type":"string"}}}"""), """{"a":null,"a":"x"}""").Problem);
+
+    [Fact]
+    public void ReadArguments_TakesNamesAndChoicesThatDifferInCaseOnlyAsTheSchemaWritesThem()
+    {
+        JsonElement schema = Json("""{"type":"object","properties":{"old_path":{"type":"string"},"level":{"enum":["Low","High"]},"list":{"type":"array","items":{"enum":["a"]}}},"required":["old_path"]}""");
+
+        (JsonElement arguments, string? problem) = schemas.ReadArguments(schema, Json("""{"Old_Path":"X","level":"high","list":["A"],"other":1}"""));
+
+        Assert.Null(problem);
+        Assert.True(JsonElement.DeepEquals(Json("""{"old_path":"X","level":"High","list":["a"],"other":1}"""), arguments));
+        Assert.NotNull(schemas.Read(schema, """{"old_path":"X","level":"high"}""").Problem);
+    }
+
+    [Theory]
+    [InlineData("""{"type":5}""")]
+    [InlineData("""{"type":"object","properties":[]}""")]
+    [InlineData("""{"type":"object","properties":{"a":{"enum":"x"}}}""")]
+    [InlineData("""{"type":"object","required":[1]}""")]
+    [InlineData("""{"type":"object","properties":{"a":{"$ref":1}}}""")]
+    [InlineData("""{"type":"object","properties":{"a":{"anyOf":{}}}}""")]
+    public void Check_RefusesAKeywordWithAValueItCannotHave(string schema)
+        => Assert.Throws<ArgumentException>(() => schemas.Check(Json(schema)));
+
+    [Fact]
+    public void Narrow_AllowsOnlyTheGivenValues_ThroughListsReferencesAndNulls()
+    {
+        PromptSchema schemas = new();
+        JsonElement schema = PromptJson.Schema(PromptJson.Reflected<Order>());
+        JsonElement narrowed = schemas.Narrow(schema, new Dictionary<string, IReadOnlyList<string>> { ["customer"] = ["ann", "bob"], ["lines.product"] = ["tea"], ["next.customer"] = ["cat"] });
+
+        schemas.Check(narrowed);
+        Assert.Null(schemas.Read(narrowed, """{"customer":"ann","lines":[{"product":"tea"}],"next":{"customer":"cat","lines":[],"next":null}}""").Problem);
+        Assert.Equal("$.customer: has to be one of \"ann\", \"bob\", null.", schemas.Read(narrowed, """{"customer":"cat","lines":[],"next":null}""").Problem);
+        Assert.Equal("$.lines[0].product: has to be one of \"tea\".", schemas.Read(narrowed, """{"customer":null,"lines":[{"product":"milk"}],"next":null}""").Problem);
+        Assert.Contains("$.next.customer: has to be one of \"cat\"", schemas.Read(narrowed, """{"customer":"ann","lines":[],"next":{"customer":"ann","lines":[],"next":null}}""").Problem, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Narrow_APropertyThatIsNotThere_IsRefused()
+    {
+        JsonElement schema = PromptJson.Schema(PromptJson.Reflected<Order>());
+
+        Assert.Throws<ArgumentException>(() => new PromptSchema().Narrow(schema, new Dictionary<string, IReadOnlyList<string>> { ["lines.price"] = ["1"] }));
+        Assert.Throws<ArgumentException>(() => new PromptSchema().Narrow(schema, new Dictionary<string, IReadOnlyList<string>> { ["customer"] = [] }));
+    }
+
+    private sealed record Order(string? Customer, IReadOnlyList<Line> Lines, Order? Next);
+
+    private sealed record Line(string Product);
 }

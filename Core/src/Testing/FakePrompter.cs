@@ -5,27 +5,43 @@ namespace Markwardt.LiveAi.Testing;
 /// </summary>
 public sealed class FakePrompter : IPrompter
 {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="FakePrompter" /> class.
+    /// </summary>
+    /// <param name="environment">The environment, or <see langword="null" /> for a default one.</param>
+    public FakePrompter(PromptEnvironment? environment = null)
+    {
+        Environment = environment ?? new();
+        Accounts = new FakePromptAccounts(() => Environment, () => Time ?? TimeProvider.System);
+    }
+
     private readonly object gate = new();
 
     private readonly List<FakePromptSession> sessions = [];
+
+    private readonly List<FakePromptSession> asked = [];
+
+    private readonly IPending asks = new Pending();
 
     private readonly List<PromptSetup> tests = [];
 
     private readonly List<PromptSetup> created = [];
 
-    private readonly Dictionary<string, (DateTimeOffset LastLoaded, string WorkspacePath)> made = [];
+    private readonly Dictionary<string, DateTimeOffset> loaded = [];
 
-    private PromptTestResult testResult = new() { IsAvailable = true };
+    private readonly IProviderDefinition.IFactory definitions = new IProviderDefinition.Factory();
+
+    private readonly ConcurrentDictionary<string, IPromptPlaces> places = new();
+
+    private bool disposed;
+
+    private PromptTestResult testResult = new();
 
     /// <inheritdoc />
-    public PromptEnvironment Environment
-    {
-        get;
-        set => field = value ?? throw new ArgumentNullException(nameof(value));
-    } = new();
+    public PromptEnvironment Environment { get; private set; }
 
     /// <summary>
-    /// Gets or sets an action that is called with every session this prompter makes, before it is returned, to script its answers.
+    /// Gets or sets an action that is called with every session this prompter makes, also the temporary one of each <see cref="Ask" />, before it is used, to script its answers.
     /// </summary>
     public Action<FakePromptSession>? OnCreate { get; set; }
 
@@ -35,7 +51,7 @@ public sealed class FakePrompter : IPrompter
     public TimeProvider? Time { get; set; }
 
     /// <summary>
-    /// Gets or sets what <see cref="Test" /> returns: the tool is available by default.
+    /// Gets or sets what <see cref="Test" /> returns for a setup that can be used: the tool is available by default. A setup the library refuses gives a failed result, as it does there.
     /// </summary>
     public PromptTestResult TestResult
     {
@@ -85,6 +101,20 @@ public sealed class FakePrompter : IPrompter
     }
 
     /// <summary>
+    /// Gets the temporary sessions of <see cref="Ask" />, one for each question, in order. They are closed once it has returned, and tell what was asked (<see cref="FakePromptSession.Prompts" />) and how (<see cref="FakePromptSession.Setup" />, <see cref="FakePromptSession.Configuration" />).
+    /// </summary>
+    public IReadOnlyList<FakePromptSession> Asked
+    {
+        get
+        {
+            lock (gate)
+            {
+                return [.. asked];
+            }
+        }
+    }
+
+    /// <summary>
     /// Gets the sessions this prompter made and has not deleted, in the order they were made.
     /// </summary>
     public IReadOnlyList<FakePromptSession> Sessions
@@ -99,9 +129,38 @@ public sealed class FakePrompter : IPrompter
     }
 
     /// <summary>
-    /// Gets or sets what <see cref="ListModels" /> returns for each tool: nothing by default.
+    /// Gets the accounts, none of which is signed in by default.
+    /// </summary>
+    public FakePromptAccounts Accounts { get; }
+
+    IPromptAccounts IPrompter.Accounts => Accounts;
+
+    /// <summary>
+    /// Gets the tools, all of which are found by default.
+    /// </summary>
+    public FakePromptTools Tools { get; } = new();
+
+    IPromptTools IPrompter.Tools => Tools;
+
+    /// <summary>
+    /// Gets or sets what <see cref="GetWindows" /> returns for a setup without an API key: nothing by default.
+    /// </summary>
+    public Func<PromptSetup, IReadOnlyList<PromptWindow>> Windows { get; set; } = _ => [];
+
+    /// <summary>
+    /// Gets or sets whether <see cref="ListModels(PromptSetup, CancellationToken)" /> reports the models as listed by the tool, as it does by default.
+    /// </summary>
+    public bool IsModelsFromTool { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets what <see cref="ListModels(PromptSetup, CancellationToken)" /> returns for each tool: nothing by default. Throw a <see cref="PromptException" /> for a server that does not answer.
     /// </summary>
     public Func<PromptSetup, IReadOnlyList<PromptModelChoice>> Models { get; set; } = _ => [];
+
+    /// <summary>
+    /// Gets or sets what <see cref="ListModels(PromptImageSetup, CancellationToken)" /> returns for each image service: nothing by default.
+    /// </summary>
+    public Func<PromptImageSetup, IReadOnlyList<string>> ImageModels { get; set; } = _ => [];
 
     /// <summary>
     /// Gets or sets what <see cref="Resolve" /> returns: by default the model asked for, or <c>Fake</c> and the capability, at the level asked for.
@@ -111,6 +170,22 @@ public sealed class FakePrompter : IPrompter
         string name = model.Name ?? $"Fake {model.Capability}";
         return new PromptModelResolution { ModelId = name, Name = name, EffortLevel = effort.Level ?? $"{effort.Effort}".ToLowerInvariant() };
     };
+
+    /// <summary>
+    /// Gets a value indicating whether the prompter was disposed.
+    /// </summary>
+    public bool IsDisposed
+    {
+        get
+        {
+            lock (gate)
+            {
+                return disposed;
+            }
+        }
+    }
+
+    private DateTimeOffset Now => (Time ?? TimeProvider.System).GetUtcNow();
 
     /// <summary>
     /// Makes <see cref="Test" /> report that the tool is not available.
@@ -127,47 +202,76 @@ public sealed class FakePrompter : IPrompter
     /// <returns>This prompter, for chaining.</returns>
     public FakePrompter FailTests(PromptFailure failure)
     {
-        TestResult = new PromptTestResult { IsAvailable = false, Failure = failure };
+        TestResult = new PromptTestResult { Failure = failure };
         return this;
     }
 
     /// <inheritdoc />
-    public Task<IPromptSession> Create(PromptSetup setup, CancellationToken cancellation = default)
+    public void Reconfigure(PromptEnvironment environment)
+        => Environment = environment ?? throw new ArgumentNullException(nameof(environment));
+
+    /// <inheritdoc />
+    public Task<IPromptSession> Create(PromptSetup setup, PromptSessionOptions? options = null, CancellationToken cancellation = default)
     {
-        ArgumentNullException.ThrowIfNull(setup);
-        cancellation.ThrowIfCancellationRequested();
-        (PromptProvider provider, string? apiKey) = setup switch
-        {
-            ClaudeSetup claude => (PromptProvider.Claude, claude.ApiKey ?? Environment.ClaudeApiKey),
-            CodexSetup codex => (PromptProvider.Codex, codex.ApiKey ?? Environment.CodexApiKey),
-            LocalSetup => (PromptProvider.Local, (string?)null),
-            CopilotSetup copilot => (PromptProvider.Copilot, copilot.ApiKey ?? Environment.CopilotApiKey),
-            _ => throw new ArgumentException($"{setup.GetType().Name} is not a kind of session setup the library knows.", nameof(setup))
-        };
-
-        FakePromptSession session = new(apiKey, Time, provider);
-        session.UseWorkspace(setup.WorkspacePath is { } path ? Path.GetFullPath(path) : null);
-        session.Configuration.Model = Environment.Capability;
-        session.Configuration.Effort = Environment.Effort;
-        session.Configuration.IsShellAllowed = Environment.IsShellAllowed;
-        session.Configuration.IsSystemAccessAllowed = Environment.IsSystemAccessAllowed;
-        session.Configuration.IsWebAllowed = Environment.IsWebAllowed;
-        session.Configuration.IsImageGenerationAllowed = Environment.IsImageGenerationAllowed;
-        session.Configuration.Instructions = Environment.Instructions;
-        session.Configuration.Storage = Environment.Storage;
-        string workspacePath = session.WorkspacePath;
-
+        FakePromptSession session = Make(setup, options, cancellation);
         session.Branched = Keep;
 
         lock (gate)
         {
             created.Add(setup);
             sessions.Add(session);
-            made[session.Id] = ((Time ?? TimeProvider.System).GetUtcNow(), workspacePath);
+            loaded[session.Id] = Now;
         }
 
         OnCreate?.Invoke(session);
         return Task.FromResult<IPromptSession>(session);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>The answer is scripted in <see cref="OnCreate" />, and <see cref="Asked" /> has what was asked.</remarks>
+    public async Task<PromptResult> Ask(PromptSetup setup, string prompt, PromptAskOptions? options = null, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(prompt);
+        using IDisposable pending = asks.Begin();
+        FakePromptSession session = Make(setup, options?.Session, cancellation);
+        session.IsTemporary = true;
+
+        lock (gate)
+        {
+            asked.Add(session);
+        }
+
+        try
+        {
+            CheckOpen();
+            OnCreate?.Invoke(session);
+            return await session.Ask(prompt, options?.Request, cancellation);
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+    }
+
+    private FakePromptSession Make(PromptSetup setup, PromptSessionOptions? options, CancellationToken cancellation)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        cancellation.ThrowIfCancellationRequested();
+        CheckOpen();
+        IProviderDefinition definition = definitions.Create(setup, Environment);
+        definition.Check();
+        Environment.CheckImages(options?.IsImageGenerationAllowed == true);
+        CheckAccount(definition);
+
+        if (setup.WorkspacePath is { } given && !Directory.Exists(given))
+        {
+            throw PromptException.NoWorkspace(given);
+        }
+
+        FakePromptSession session = new(definition.KeyWith(definition.Taken), Time, definition.Provider) { Environment = () => Environment, Places = Places, Setup = setup, FromEnvironment = definition.Taken };
+        session.UseWorkspace(setup.WorkspacePath is { } path ? Path.GetFullPath(path) : null);
+        session.Apply(options ?? new());
+        return session;
     }
 
     /// <inheritdoc />
@@ -177,80 +281,195 @@ public sealed class FakePrompter : IPrompter
 
         lock (gate)
         {
-            return Task.FromResult<IReadOnlyList<PromptSessionInfo>>([.. sessions
-                .Select(session => new PromptSessionInfo { Id = session.Id, Provider = session.Provider, LastLoaded = made[session.Id].LastLoaded, WorkspacePath = session.WorkspacePath })
-                .OrderByDescending(info => info.LastLoaded)]);
+            return Task.FromResult<IReadOnlyList<PromptSessionInfo>>([.. sessions.Select(Describe).OrderByDescending(info => info.LastLoaded)]);
         }
     }
 
     /// <inheritdoc />
-    public Task<bool> Delete(string id, CancellationToken cancellation = default)
+    public async Task<bool> Delete(string id, CancellationToken cancellation = default)
     {
+        if (Find(id) is not { } session)
+        {
+            return false;
+        }
+
+        session.Dispose();
+        await session.Closed.WaitAsync(cancellation);
+
         lock (gate)
         {
-            made.Remove(id);
-            return Task.FromResult(sessions.RemoveAll(session => session.Id == id) > 0);
+            loaded.Remove(session.Id);
+            return sessions.RemoveAll(kept => kept.Id == session.Id) > 0;
         }
     }
 
     /// <inheritdoc />
-    public async Task Move(string id, string workspacePath, CancellationToken cancellation = default)
+    public async Task Move(string id, string? workspacePath, CancellationToken cancellation = default)
     {
-        ArgumentNullException.ThrowIfNull(workspacePath);
-        DateTimeOffset? before = null;
+        FakePromptSession session = await Closed(id, cancellation);
+        string? workspace = workspacePath is null ? null : Path.GetFullPath(workspacePath);
 
-        lock (gate)
+        if (workspace is not null && !Directory.Exists(workspace))
         {
-            if (made.TryGetValue(id, out (DateTimeOffset LastLoaded, string WorkspacePath) known))
-            {
-                before = known.LastLoaded;
-            }
+            throw PromptException.NoWorkspace(workspacePath);
         }
 
-        IPromptSession session = await Load(id, cancellation);
-        await session.Move(workspacePath, cancellation);
-        await session.DisposeAsync();
-
-        lock (gate)
-        {
-            if (before is { } time && made.TryGetValue(id, out (DateTimeOffset LastLoaded, string WorkspacePath) current))
-            {
-                made[id] = (time, current.WorkspacePath);
-            }
-        }
+        session.UseWorkspace(workspace);
     }
 
     /// <inheritdoc />
-    public Task<IPromptSession> Load(string id, CancellationToken cancellation = default)
+    public async Task<IPromptSession> Load(string id, PromptSessionOptions? options = null, CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
+        CheckOpen();
+        FakePromptSession session = await Closed(id, cancellation);
+        PromptEnvironment environment = Environment;
+        IProviderDefinition definition = definitions.Create(session.Setup, environment);
+        definition.Check();
+        environment.CheckImages(options?.IsImageGenerationAllowed ?? session.Configuration.IsImageGenerationAllowed);
+
+        if (definition.Missing(session.FromEnvironment) is { } missing)
+        {
+            throw new PromptException(missing);
+        }
+
+        CheckAccount(definition);
+
+        if (session.HasWorkspace && !Directory.Exists(session.WorkspacePath))
+        {
+            throw PromptException.NoWorkspace(session.WorkspacePath);
+        }
 
         lock (gate)
         {
-            int index = sessions.FindIndex(session => session.Id == id);
+            int index = sessions.IndexOf(session);
 
             if (index < 0)
             {
-                return Task.FromException<IPromptSession>(new PromptSessionNotFoundException(id));
+                throw Find(id) is null ? PromptException.NotStored(id) : PromptException.Open(id);
             }
 
-            if (sessions[index].IsDisposed)
-            {
-                sessions[index] = sessions[index].Resume();
-            }
-
-            made[id] = ((Time ?? TimeProvider.System).GetUtcNow(), made[id].WorkspacePath);
-
-            return Task.FromResult<IPromptSession>(sessions[index]);
+            FakePromptSession resumed = session.Resume(definition.KeyWith(session.FromEnvironment));
+            resumed.Apply(options ?? new());
+            sessions[index] = resumed;
+            loaded[session.Id] = Now;
+            return sessions[index];
         }
     }
 
     /// <inheritdoc />
-    public Task<IReadOnlyList<PromptModelChoice>> ListModels(PromptSetup setup, CancellationToken cancellation = default)
+    public async Task<PromptOpened> LoadOrCreate(string? id, PromptSetup setup, PromptSessionOptions? options = null, CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(setup);
         cancellation.ThrowIfCancellationRequested();
-        return Task.FromResult(Models(setup));
+        CheckOpen();
+
+        if (id is null || Find(id) is null)
+        {
+            return new PromptOpened { Session = await Create(setup, options, cancellation), IsNew = true };
+        }
+
+        PromptEnvironment environment = Environment;
+        IProviderDefinition definition = definitions.Create(setup, environment);
+        definition.Check();
+        FakePromptSession session = await Closed(id, cancellation);
+        environment.CheckImages(options?.IsImageGenerationAllowed ?? session.Configuration.IsImageGenerationAllowed);
+        CheckAccount(definition);
+        string? workspace = setup.WorkspaceOtherThan(session.WorkspacePath);
+
+        if (workspace is null && session.HasWorkspace && !Directory.Exists(session.WorkspacePath))
+        {
+            throw PromptException.NoWorkspace(session.WorkspacePath);
+        }
+
+        bool isSwitched = !setup.IsStoredAs(session.Setup) || session.FromEnvironment != definition.Taken;
+
+        lock (gate)
+        {
+            int index = sessions.IndexOf(session);
+
+            if (index < 0)
+            {
+                throw PromptException.Open(id);
+            }
+
+            FakePromptSession resumed = session.Resume(definition.KeyWith(definition.Taken));
+
+            if (workspace is not null)
+            {
+                resumed.UseWorkspace(workspace);
+            }
+
+            if (isSwitched)
+            {
+                resumed.Enter(definition, setup, definition.Taken);
+            }
+
+            resumed.Apply(options ?? new());
+            sessions[index] = resumed;
+            loaded[session.Id] = Now;
+            return new PromptOpened { Session = resumed, IsMoved = workspace is not null, IsSwitched = isSwitched };
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<PromptSessionDetails> Read(string id, CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        FakePromptSession session = Find(id) ?? throw PromptException.NotStored(id);
+
+        lock (gate)
+        {
+            return Task.FromResult(new PromptSessionDetails { Info = Describe(session), Setup = session.Setup with { WorkspacePath = session.HasWorkspace ? session.WorkspacePath : null }, Options = session.Stored });
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<PromptSessionInfo>> Prune(TimeSpan unused, Func<PromptSessionInfo, bool>? filter = null, CancellationToken cancellation = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(unused, TimeSpan.Zero);
+        List<PromptSessionInfo> removed = [];
+
+        foreach (PromptSessionInfo info in await List(cancellation))
+        {
+            if (Now - info.LastUsed < unused || Find(info.Id) is not { IsDisposed: true } session || filter?.Invoke(info) == false)
+            {
+                continue;
+            }
+
+            await session.Closed.WaitAsync(cancellation);
+
+            lock (gate)
+            {
+                // Another object is there when it was loaded meanwhile.
+                if (sessions.Remove(session))
+                {
+                    loaded.Remove(info.Id);
+                    removed.Add(info);
+                }
+            }
+        }
+
+        return removed;
+    }
+
+    /// <inheritdoc />
+    public Task<PromptModelList> ListModels(PromptSetup setup, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        cancellation.ThrowIfCancellationRequested();
+        IProviderDefinition definition = definitions.Create(setup, Environment);
+        definition.CheckAccount();
+        CheckAccount(definition);
+        return Task.FromResult(new PromptModelList { Models = Models(setup), IsFromTool = IsModelsFromTool });
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<string>> ListModels(PromptImageSetup setup, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        cancellation.ThrowIfCancellationRequested();
+        return setup is CustomImageSetup ? throw new PromptException(PromptFailureKind.Unsupported, "An image generator of the application's own lists no models.") : Task.FromResult(ImageModels(setup));
     }
 
     /// <inheritdoc />
@@ -258,7 +477,10 @@ public sealed class FakePrompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         cancellation.ThrowIfCancellationRequested();
-        return Task.FromResult(Resolutions(setup, model ?? Environment.Capability, effort ?? Environment.Effort));
+        IProviderDefinition definition = definitions.Create(setup, Environment);
+        definition.Check();
+        CheckAccount(definition);
+        return Task.FromResult(Resolutions(setup, model ?? PromptCapability.Balanced, effort ?? PromptEffort.High));
     }
 
     /// <inheritdoc />
@@ -270,7 +492,125 @@ public sealed class FakePrompter : IPrompter
         lock (gate)
         {
             tests.Add(setup);
-            return Task.FromResult(testResult);
+
+            try
+            {
+                IProviderDefinition definition = definitions.Create(setup, Environment);
+                definition.Check();
+                return Task.FromResult(Accounts.Missing(definition) is { } missing ? new PromptTestResult { Failure = missing } : testResult);
+            }
+            catch (PromptException exception)
+            {
+                return Task.FromResult(new PromptTestResult { Failure = exception.Failure });
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>A tool is installed when <see cref="Tools" /> finds it, and signed in when the setup has a key or <see cref="Accounts" /> has its account.</remarks>
+    public async Task<PromptToolStatus> GetStatus(PromptSetup setup, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        cancellation.ThrowIfCancellationRequested();
+        IProviderDefinition definition = definitions.Create(setup, Environment);
+        definition.Check();
+
+        if (Tools.Find(definition.Provider) is not { } path)
+        {
+            return new PromptToolStatus { IsInstalled = false, Failure = new PromptFailure { Kind = PromptFailureKind.ToolMissing, Message = $"There is no program '{definition.Command}'.", IsRetryable = false } };
+        }
+
+        PromptToolStatus status = new() { IsInstalled = true, Path = path, Version = Tools.Version };
+
+        if (definition.KeyWith(definition.Taken) is not null)
+        {
+            return status with { IsSignedIn = true };
+        }
+
+        if (definition.Provider == PromptProvider.Local)
+        {
+            return status;
+        }
+
+        PromptAccount? account = await Accounts.Get(setup, cancellation);
+        return status with { IsSignedIn = account is not null, Account = account };
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<PromptWindow>> GetWindows(PromptSetup setup, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(setup);
+        cancellation.ThrowIfCancellationRequested();
+        IProviderDefinition definition = definitions.Create(setup, Environment);
+        definition.Check();
+        CheckAccount(definition);
+        return Task.FromResult(definition.KeyWith(definition.Taken) is null ? Windows(setup) : []);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        List<FakePromptSession> open;
+
+        lock (gate)
+        {
+            disposed = true;
+            open = [.. sessions, .. asked];
+        }
+
+        await Task.WhenAll(open.Select(session => session.DisposeAsync().AsTask()));
+        await asks.Ended();
+    }
+
+    // The caller holds the lock.
+    private PromptSessionInfo Describe(FakePromptSession session)
+        => new() { Id = session.Id, Provider = session.Provider, LastLoaded = loaded[session.Id], LastUsed = session.LastPrompted is { } prompted && prompted > loaded[session.Id] ? prompted : loaded[session.Id], WorkspacePath = session.WorkspacePath, Labels = session.Configuration.Labels };
+
+    private IPromptPlaces? Places(PromptSetup setup)
+        => places.Of(definitions.Create(setup, Environment), () => Environment.LocalPrompts);
+
+    private void CheckOpen()
+    {
+        if (IsDisposed)
+        {
+            throw new PromptException(PromptFailureKind.Disposed, "The prompter was closed.");
+        }
+    }
+
+    private void CheckAccount(IProviderDefinition definition)
+    {
+        if (Accounts.Missing(definition) is { } missing)
+        {
+            throw new PromptException(missing);
+        }
+    }
+
+    // The real library keeps a session open once, and waits for one that is just being closed.
+    private async Task<FakePromptSession> Closed(string id, CancellationToken cancellation)
+    {
+        FakePromptSession session = Find(id) ?? throw PromptException.NotStored(id);
+
+        if (!session.IsDisposed)
+        {
+            throw PromptException.Open(id);
+        }
+
+        await session.Closed.WaitAsync(cancellation);
+        return session;
+    }
+
+    private FakePromptSession? Find(string id)
+    {
+        if (!Guid.TryParse(id, out Guid guid))
+        {
+            return null;
+        }
+
+        string known = guid.ToString("N");
+
+        lock (gate)
+        {
+            return sessions.Find(session => session.Id == known);
         }
     }
 
@@ -280,7 +620,7 @@ public sealed class FakePrompter : IPrompter
         lock (gate)
         {
             sessions.Add(fork);
-            made[fork.Id] = ((Time ?? TimeProvider.System).GetUtcNow(), fork.WorkspacePath);
+            loaded[fork.Id] = Now;
         }
     }
 }

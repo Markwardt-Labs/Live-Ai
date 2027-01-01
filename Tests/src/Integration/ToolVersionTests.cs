@@ -81,7 +81,7 @@ public sealed class ToolVersionTests : IDisposable
         ClaudeEngine engine = Claude("2.0.1");
         await using IPromptSession session = temp.Track(await TestServices.Make(engine, temp.Combine("data")).Create());
 
-        PromptSessionException exception = await Assert.ThrowsAnyAsync<PromptSessionException>(() => session.Request("hello"));
+        PromptException exception = await Assert.ThrowsAnyAsync<PromptException>(() => session.Request("hello"));
         Assert.Contains("2.0.1 is not supported", exception.Message, StringComparison.Ordinal);
 
         await File.WriteAllTextAsync(temp.Combine("version"), "2.1.358");

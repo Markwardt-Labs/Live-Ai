@@ -24,6 +24,7 @@ internal sealed class PromptSessionRecordBuilder
         => new()
         {
             LastLoaded = TestModels.Loaded,
+            LastPrompted = DateTimeOffset.UtcNow,
             Id = Guid.NewGuid(),
             Engine = engine,
             Model = Model,

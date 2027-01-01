@@ -49,10 +49,29 @@ internal static class ProcessStartInfoExtensions
     extension(ProcessStartInfo start)
     {
         /// <summary>
+        /// Sets variables for the process, or removes those without a value.
+        /// </summary>
+        /// <param name="variables">The variables by their names.</param>
+        public void Give(IReadOnlyDictionary<string, string?> variables)
+        {
+            foreach ((string name, string? value) in variables)
+            {
+                if (value is null)
+                {
+                    start.Environment.Remove(name);
+                }
+                else
+                {
+                    start.Environment[name] = value;
+                }
+            }
+        }
+
+        /// <summary>
         /// Changes how the process is started, so that a signal it sends to its process group or its parent, or an event it sends to its console, does not reach this program; it restricts nothing else.
         /// </summary>
         /// <remarks>
-        /// Outside Windows the program runs in a session of its own, below a process that waits for it: Perl, which also passes the signals that end a program on to it, or else the shell with <c>setsid</c>, which does not. On Windows it gets a hidden console of its own. A program that cannot be found, or a system with neither Perl nor <c>setsid</c>, is left as it is.
+        /// Outside Windows the program runs in a session of its own, below a process that waits for it: Perl, which also passes the signals that end a program on to it, or else the shell with <c>setsid</c>, which does not. On Windows it gets a hidden console of its own. The program is given by its full path. One that is not there, or a system with neither Perl nor <c>setsid</c>, is left as it is.
         /// <para>With <paramref name="isTied" />, the program also ends when this one is gone, however it went: Perl notices that and ends the program's whole group, and on Windows the caller puts the started process in a <see cref="IProcessJob" /> instead. A system without Perl has no such safeguard.</para>
         /// </remarks>
         /// <param name="isTied">Whether the program may not outlive this one.</param>
@@ -68,7 +87,9 @@ internal static class ProcessStartInfoExtensions
             }
 
             // A wrapper starts even when the program is missing, which would hide that from the caller.
-            if (Find(start.FileName) is not { } program)
+            string program = start.FileName;
+
+            if (!IsExecutable(program))
             {
                 return start;
             }
@@ -98,19 +119,6 @@ internal static class ProcessStartInfoExtensions
         start.FileName = wrapper;
     }
 
-    // Looks where Process.Start does: beside this program, in the current folder, then on the PATH.
-    private static string? Find(string name)
-    {
-        if (Path.IsPathRooted(name))
-        {
-            return IsExecutable(name) ? name : null;
-        }
-
-        IEnumerable<string> folders = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
-        IEnumerable<string> local = new[] { Path.GetDirectoryName(Environment.ProcessPath) ?? string.Empty, Directory.GetCurrentDirectory() };
-        return local.Concat(folders).Select(folder => Path.GetFullPath(Path.Combine(folder, name))).FirstOrDefault(IsExecutable);
-    }
-
     private static bool IsExecutable(string path)
-        => !OperatingSystem.IsWindows() && File.Exists(path) && (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+        => !OperatingSystem.IsWindows() && Path.IsPathFullyQualified(path) && File.Exists(path) && (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
 }

@@ -138,7 +138,13 @@ internal sealed class MemoryStore : IStore, IStoreTransfer
                 throw new IOException($"'{path}' already exists.");
             }
 
-            if (mode != StoreOpenMode.Open)
+            if (mode == StoreOpenMode.Replace)
+            {
+                // What the file has stays until the new content is complete.
+                Refuse(path);
+                _ = Missing(path);
+            }
+            else if (mode != StoreOpenMode.Open)
             {
                 Put(path, mode == StoreOpenMode.Append && exists ? content! : []);
             }
@@ -149,7 +155,7 @@ internal sealed class MemoryStore : IStore, IStoreTransfer
                 {
                     Put(path, bytes);
                 }
-            }));
+            }, mode == StoreOpenMode.Replace));
         }
     }
 
@@ -241,13 +247,17 @@ internal sealed class MemoryStore : IStore, IStoreTransfer
     private string Parent(string path)
         => path.Contains('/') ? path[..path.LastIndexOf('/')] : string.Empty;
 
-    private void Put(string path, byte[] content)
+    private void Refuse(string path)
     {
         if (path.Length == 0 || folders.Contains(path))
         {
             throw new IOException($"'{path}' is a folder.");
         }
+    }
 
+    private void Put(string path, byte[] content)
+    {
+        Refuse(path);
         Parents(path);
         files[path] = content;
     }

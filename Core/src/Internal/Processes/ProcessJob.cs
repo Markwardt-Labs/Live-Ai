@@ -13,10 +13,28 @@ internal interface IProcessJob
 }
 
 /// <inheritdoc />
-/// <remarks>The job is never closed: the system closes it when this program ends, which is what ends the processes in it.</remarks>
+/// <remarks>A job that is not ended is closed by the system when this program ends, which is what ends the processes in it.</remarks>
 internal sealed class ProcessJob : IProcessJob
 {
-    private readonly Lazy<nint> job;
+    /// <summary>
+    /// Gets the job of this program, as one is enough for all of its processes.
+    /// </summary>
+    public static IProcessJob Shared { get; } = new ProcessJob();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint CreateJobObject(nint attributes, string? name);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetInformationJobObject(nint job, int kind, ref ExtendedLimits information, int length);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool AssignProcessToJobObject(nint job, nint process);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool QueryInformationJobObject(nint job, int kind, out Accounting information, int length, nint returned);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(nint handle);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ProcessJob" /> class.
@@ -24,10 +42,14 @@ internal sealed class ProcessJob : IProcessJob
     public ProcessJob()
         => job = new(Create);
 
+    private readonly Lazy<nint> job;
+
+    private bool ended;
+
     /// <summary>
-    /// Gets the job of this program, as one is enough for all of its processes.
+    /// Gets a value indicating whether a process of the job still runs.
     /// </summary>
-    public static IProcessJob Shared { get; } = new ProcessJob();
+    public bool IsActive => OperatingSystem.IsWindows() && !ended && job.Value != 0 && QueryInformationJobObject(job.Value, 1, out Accounting accounting, Marshal.SizeOf<Accounting>(), 0) && accounting.ActiveProcesses > 0;
 
     /// <inheritdoc />
     public void Add(Process process)
@@ -47,14 +69,16 @@ internal sealed class ProcessJob : IProcessJob
         }
     }
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint CreateJobObject(nint attributes, string? name);
-
-    [DllImport("kernel32.dll")]
-    private static extern bool SetInformationJobObject(nint job, int kind, ref ExtendedLimits information, int length);
-
-    [DllImport("kernel32.dll")]
-    private static extern bool AssignProcessToJobObject(nint job, nint process);
+    /// <summary>
+    /// Ends every process in the job, by closing it. Nothing can be added afterwards.
+    /// </summary>
+    public void End()
+    {
+        if (OperatingSystem.IsWindows() && !Interlocked.Exchange(ref ended, true) && job.Value != 0)
+        {
+            CloseHandle(job.Value);
+        }
+    }
 
     private nint Create()
     {
@@ -63,6 +87,19 @@ internal sealed class ProcessJob : IProcessJob
         // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, set through JobObjectExtendedLimitInformation.
         ExtendedLimits limits = new() { Basic = new BasicLimits { Flags = 0x2000 } };
         return created != 0 && SetInformationJobObject(created, 9, ref limits, Marshal.SizeOf<ExtendedLimits>()) ? created : 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Accounting
+    {
+        public long UserTime;
+        public long KernelTime;
+        public long PeriodUserTime;
+        public long PeriodKernelTime;
+        public uint PageFaults;
+        public uint Processes;
+        public uint ActiveProcesses;
+        public uint TerminatedProcesses;
     }
 
     [StructLayout(LayoutKind.Sequential)]

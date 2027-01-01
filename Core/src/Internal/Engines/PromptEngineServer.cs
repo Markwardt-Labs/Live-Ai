@@ -26,6 +26,11 @@ internal sealed record PromptEngineServer
     public string? BearerToken { get; init; }
 
     /// <summary>
+    /// Gets the headers sent to an HTTP server with every request, which can hold secrets.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Headers { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>
     /// Gets the program to start for a server that talks over its standard input and output, or <see langword="null" /> for an HTTP server.
     /// </summary>
     public string? Command { get; init; }

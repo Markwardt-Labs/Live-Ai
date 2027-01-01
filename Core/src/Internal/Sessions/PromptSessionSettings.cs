@@ -5,13 +5,35 @@ namespace Markwardt.LiveAi;
 /// </summary>
 internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IPromptSessionTransientConfiguration
 {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PromptSessionSettings" /> class with the settings a session starts with.
+    /// </summary>
+    /// <param name="record">The session as it is opened: its settings start from the values in it.</param>
+    /// <param name="reservedToolNames">The names a caller's tool cannot use.</param>
+    public PromptSessionSettings(PromptSessionRecord record, IReadOnlyList<string> reservedToolNames)
+    {
+        rules = new PromptSessionRules(reservedToolNames);
+        model = string.IsNullOrWhiteSpace(record.ModelChoice) ? record.Capability : PromptModelTarget.Named(record.ModelChoice, record.ModelVersion, record.Capability);
+        effort = string.IsNullOrWhiteSpace(record.EffortLevel) ? record.Effort : PromptEffortTarget.Named(record.EffortLevel);
+        isShellAllowed = record.IsShellAllowed;
+        isSystemAccessAllowed = record.IsSystemAccessAllowed;
+        isWorkspaceWriteAllowed = record.IsWorkspaceWriteAllowed;
+        isWebAllowed = record.IsWebAllowed;
+        isImageGenerationAllowed = record.IsImageGenerationAllowed;
+        isTaskFollowUpAllowed = record.IsTaskFollowUpAllowed;
+        instructions = record.Instructions;
+        storage = record.Storage;
+        delegation = record.Delegation;
+        helpers = record.Helpers;
+        labels = record.Labels;
+        idleRelease = record.IdleRelease;
+        Tools = new GuardedList<PromptTool>(gate, rules.CheckTool, Begin, Notify);
+        McpServers = new GuardedDictionary<PromptMcpServer>(gate, rules.CheckServer, Begin, Notify, record.McpServers);
+    }
+
     private readonly object gate = new();
 
-    private readonly Regex toolName = new("^[A-Za-z0-9_-]{1,64}$");
-
-    private readonly IReadOnlyList<string> reservedToolNames;
-
-    private readonly string reservedServerName = "liveai";
+    private readonly IPromptSessionRules rules;
 
     private PromptModelTarget model;
 
@@ -20,6 +42,8 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     private bool isShellAllowed;
 
     private bool isSystemAccessAllowed;
+
+    private bool isWorkspaceWriteAllowed;
 
     private bool isWebAllowed;
 
@@ -33,36 +57,21 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
     private IReadOnlyList<PromptHelper> helpers;
 
+    private IReadOnlyDictionary<string, string> labels;
+
+    private TimeSpan? idleRelease;
+
     private PromptAsker? asker;
 
     private IPromptSearch? search;
 
     private string? instructions;
 
-    private bool closed;
+    private string? applicationInstructions;
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="PromptSessionSettings" /> class with the settings a session starts with.
-    /// </summary>
-    /// <param name="record">The session as it is opened: its settings start from the values in it.</param>
-    /// <param name="reservedToolNames">The names a caller's tool cannot use.</param>
-    public PromptSessionSettings(PromptSessionRecord record, IReadOnlyList<string> reservedToolNames)
-    {
-        this.reservedToolNames = reservedToolNames;
-        model = string.IsNullOrWhiteSpace(record.ModelChoice) ? record.Capability : PromptModelTarget.Named(record.ModelChoice, record.ModelVersion, record.Capability);
-        effort = string.IsNullOrWhiteSpace(record.EffortLevel) ? record.Effort : PromptEffortTarget.Named(record.EffortLevel);
-        isShellAllowed = record.IsShellAllowed;
-        isSystemAccessAllowed = record.IsSystemAccessAllowed;
-        isWebAllowed = record.IsWebAllowed;
-        isImageGenerationAllowed = record.IsImageGenerationAllowed;
-        isTaskFollowUpAllowed = record.IsTaskFollowUpAllowed;
-        instructions = record.Instructions;
-        storage = record.Storage;
-        delegation = record.Delegation;
-        helpers = record.Helpers;
-        Tools = new GuardedList<PromptTool>(gate, CheckTool, Begin, Notify);
-        McpServers = new GuardedDictionary<PromptMcpServer>(gate, CheckServer, Begin, Notify, record.McpServers);
-    }
+    private bool isDetailReported = true;
+
+    private bool closed;
 
     /// <summary>
     /// Occurs after a setting changed, on the thread that changed it and without a lock held.
@@ -116,7 +125,11 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
             }
         }
 
-        set => Set(() => isShellAllowed = value);
+        set => Set(() =>
+        {
+            rules.CheckAccess(value, isWorkspaceWriteAllowed);
+            isShellAllowed = value;
+        });
     }
 
     /// <inheritdoc />
@@ -131,6 +144,24 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         }
 
         set => Set(() => isSystemAccessAllowed = value);
+    }
+
+    /// <inheritdoc />
+    public bool IsWorkspaceWriteAllowed
+    {
+        get
+        {
+            lock (gate)
+            {
+                return isWorkspaceWriteAllowed;
+            }
+        }
+
+        set => Set(() =>
+        {
+            rules.CheckAccess(isShellAllowed, value);
+            isWorkspaceWriteAllowed = value;
+        });
     }
 
     /// <inheritdoc />
@@ -233,7 +264,35 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
             }
         }
 
-        set => Set(() => instructions = string.IsNullOrWhiteSpace(value) ? null : value);
+        set => Set(() => instructions = Given(value));
+    }
+
+    /// <inheritdoc />
+    public string? ApplicationInstructions
+    {
+        get
+        {
+            lock (gate)
+            {
+                return applicationInstructions;
+            }
+        }
+
+        set => Set(() => applicationInstructions = Given(value));
+    }
+
+    /// <inheritdoc />
+    public bool IsDetailReported
+    {
+        get
+        {
+            lock (gate)
+            {
+                return isDetailReported;
+            }
+        }
+
+        set => Set(() => isDetailReported = value);
     }
 
     /// <inheritdoc />
@@ -249,11 +308,7 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
         set
         {
-            if (!Enum.IsDefined(value))
-            {
-                throw new ArgumentOutOfRangeException(nameof(value), value, "The delegation is not a defined value.");
-            }
-
+            rules.CheckDelegation(value);
             Set(() => delegation = value);
         }
     }
@@ -273,9 +328,47 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
         {
             ArgumentNullException.ThrowIfNull(value);
             PromptHelper[] given = [.. value];
-            CheckHelpers(given);
+            rules.CheckHelpers(given);
             PromptHelperList copy = new(given);
             Set(() => helpers = copy);
+        }
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, string> Labels
+    {
+        get
+        {
+            lock (gate)
+            {
+                return labels;
+            }
+        }
+
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            PromptLabels copy = new(value);
+            rules.CheckLabels(copy);
+            Set(() => labels = copy);
+        }
+    }
+
+    /// <inheritdoc />
+    public TimeSpan? IdleRelease
+    {
+        get
+        {
+            lock (gate)
+            {
+                return idleRelease;
+            }
+        }
+
+        set
+        {
+            rules.CheckIdleRelease(value);
+            Set(() => idleRelease = value?.Limit);
         }
     }
 
@@ -307,15 +400,20 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
                 Effort = effort,
                 IsShellAllowed = isShellAllowed,
                 IsSystemAccessAllowed = isSystemAccessAllowed,
+                IsWorkspaceWriteAllowed = isWorkspaceWriteAllowed,
                 IsWebAllowed = isWebAllowed,
                 IsImageGenerationAllowed = isImageGenerationAllowed,
                 IsTaskFollowUpAllowed = isTaskFollowUpAllowed,
                 Asker = asker,
                 Search = search,
                 Instructions = instructions,
+                ApplicationInstructions = applicationInstructions,
+                IsDetailReported = isDetailReported,
                 Storage = storage,
                 Delegation = delegation,
                 Helpers = helpers,
+                Labels = labels,
+                IdleRelease = idleRelease,
                 McpServers = McpServers.Copy(),
                 Tools = Tools.Copy()
             };
@@ -323,7 +421,64 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
     }
 
     /// <summary>
-    /// Stops accepting changes, which then throw <see cref="ObjectDisposedException" />.
+    /// Sets everything the options hold, and nothing when something in them is not allowed.
+    /// </summary>
+    /// <param name="options">The options, of which <see langword="null" /> leaves a setting as it is.</param>
+    public void Apply(PromptSessionOptions options)
+    {
+        // Copied first, so that what is checked is what is set.
+        options = options with { Helpers = options.Helpers?.ToArray(), Labels = options.Labels is null ? null : new PromptLabels(options.Labels), Tools = options.Tools?.ToArray(), McpServers = options.McpServers?.ToDictionary(StringComparer.Ordinal) };
+        rules.Check(options);
+
+        Set(() =>
+        {
+            rules.CheckAccess(options.IsShellAllowed ?? isShellAllowed, options.IsWorkspaceWriteAllowed ?? isWorkspaceWriteAllowed);
+            model = options.Model ?? model;
+            effort = options.Effort ?? effort;
+            instructions = options.Instructions is null ? instructions : Given(options.Instructions);
+            applicationInstructions = options.ApplicationInstructions is null ? applicationInstructions : Given(options.ApplicationInstructions);
+            isDetailReported = options.IsDetailReported ?? isDetailReported;
+            isShellAllowed = options.IsShellAllowed ?? isShellAllowed;
+            isSystemAccessAllowed = options.IsSystemAccessAllowed ?? isSystemAccessAllowed;
+            isWorkspaceWriteAllowed = options.IsWorkspaceWriteAllowed ?? isWorkspaceWriteAllowed;
+            isWebAllowed = options.IsWebAllowed ?? isWebAllowed;
+            isImageGenerationAllowed = options.IsImageGenerationAllowed ?? isImageGenerationAllowed;
+            isTaskFollowUpAllowed = options.IsTaskFollowUpAllowed ?? isTaskFollowUpAllowed;
+            storage = options.Storage ?? storage;
+            delegation = options.Delegation ?? delegation;
+            helpers = options.Helpers is null ? helpers : new PromptHelperList(options.Helpers);
+            labels = options.Labels ?? labels;
+            idleRelease = options.IdleRelease is { } idle ? idle.Limit : idleRelease;
+            asker = options.Asker ?? asker;
+            search = options.Search ?? search;
+
+            if (options.Tools is not null)
+            {
+                Tools.Replace(options.Tools);
+            }
+
+            if (options.McpServers is not null)
+            {
+                McpServers.Replace(options.McpServers);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Puts the general choice in place of a model or effort level asked for by name, for a session that now runs on another provider. It is done after <see cref="Close" /> too and without raising <see cref="Changed" />, since the move is not a change of the caller's.
+    /// </summary>
+    public void Generalize()
+    {
+        lock (gate)
+        {
+            PromptSessionSettingsSnapshot general = Snapshot().Generalized();
+            model = general.Model;
+            effort = general.Effort;
+        }
+    }
+
+    /// <summary>
+    /// Stops accepting changes, which then throw a <see cref="PromptException" />.
     /// </summary>
     public void Close()
     {
@@ -332,6 +487,9 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
             closed = true;
         }
     }
+
+    private string? Given(string? text)
+        => string.IsNullOrWhiteSpace(text) ? null : text;
 
     private void Set(Action assign)
     {
@@ -346,41 +504,9 @@ internal sealed class PromptSessionSettings : IPromptSessionConfiguration, IProm
 
     private void Begin()
     {
-        if (closed)
-        {
-            throw new ObjectDisposedException("The session was disposed.");
-        }
+        PromptException.ThrowIfClosed(closed);
     }
 
     private void Notify()
         => Changed?.Invoke();
-
-    private void CheckTool(PromptTool tool, IReadOnlyList<PromptTool> others)
-    {
-        if (!toolName.IsMatch(tool.Name) || reservedToolNames.Contains(tool.Name, StringComparer.OrdinalIgnoreCase) || others.Any(other => string.Equals(other.Name, tool.Name, StringComparison.OrdinalIgnoreCase)))
-        {
-            throw new ArgumentException("Tool names must be 1 to 64 letters, digits, underscores and hyphens, unique, and not the name of a library tool.", nameof(tool));
-        }
-    }
-
-    private void CheckHelpers(IReadOnlyList<PromptHelper> given)
-    {
-        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
-
-        foreach (PromptHelper helper in given)
-        {
-            if (helper is null || helper.Name is null || !toolName.IsMatch(helper.Name) || !names.Add(helper.Name) || string.IsNullOrWhiteSpace(helper.Description) || helper.Setup is null || helper.Model is null || helper.Effort is null)
-            {
-                throw new ArgumentException("A helper needs a unique name of 1 to 64 letters, digits, underscores and hyphens, a description, a setup, a model and an effort.", nameof(given));
-            }
-        }
-    }
-
-    private void CheckServer(string name, PromptMcpServer server)
-    {
-        if (!toolName.IsMatch(name) || name == reservedServerName || server is null || (server.Command is null) == (server.Url is null) || (server.Command is null ? !(Uri.TryCreate(server.Url, UriKind.Absolute, out Uri? address) && address.Scheme is "http" or "https") : string.IsNullOrWhiteSpace(server.Command)))
-        {
-            throw new ArgumentException("An MCP server needs a name of 1 to 64 letters, digits, underscores and hyphens that is not liveai, and either a command or an http(s) address.", nameof(name));
-        }
-    }
 }

@@ -150,7 +150,31 @@ public sealed class SessionTempTests : IAsyncLifetime
 
         item.Dispose();
 
-        Assert.Empty(Directory.GetFileSystemEntries(Shared));
+        // The look for leftovers that making the folder began can hold the lock for a moment, and then it is the one that removes the folder.
+        Assert.True(SpinWait.SpinUntil(() => Directory.GetFileSystemEntries(Shared).Length == 0, TimeSpan.FromSeconds(30)));
+    }
+
+    [Fact]
+    public async Task WhileOthersClearTheSharedFolder_ItIsAlwaysMade()
+    {
+        using CancellationTokenSource stop = new();
+        Task clearing = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                SessionTemp.ClearOrphans(Shared);
+            }
+        });
+
+        for (int round = 0; round < 200; round++)
+        {
+            SessionTemp item = Make(temp.Combine("file/session"), noData: true);
+            Assert.NotNull(item.Make());
+            item.Dispose();
+        }
+
+        await stop.CancelAsync();
+        await clearing;
     }
 
     [Fact]
@@ -281,6 +305,58 @@ public sealed class SessionTempTests : IAsyncLifetime
         time.Advance(TimeSpan.FromMinutes(11));
         item.Sweep();
         Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public void Sweep_RemovesAnUnusedFolderThatIsReadOnly()
+    {
+        SessionTemp item = Make();
+        string folder = System.IO.Path.GetDirectoryName(Put(item, "cache/mod/a.txt"))!;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+
+        item.Sweep();
+        time.Advance(TimeSpan.FromMinutes(11));
+        item.Sweep();
+
+        Assert.Empty(Directory.GetFileSystemEntries(Folder));
+        Assert.Empty(Directory.GetFileSystemEntries(System.IO.Path.Combine(Data, StoragePool.RemovedName)));
+        Assert.Empty(reports);
+    }
+
+    [Fact]
+    public async Task Commands_AreCountedWhileSweepsRun_AndKeepWhatTheyUse()
+    {
+        SessionTemp item = Make();
+
+        for (int index = 0; index < 200; index++)
+        {
+            Put(item, $"old/{index}/a.txt");
+        }
+
+        using CancellationTokenSource stop = new();
+        Task sweeping = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                item.Sweep();
+            }
+        });
+
+        for (int round = 0; round < 50; round++)
+        {
+            using ICommandHold command = item.Command();
+            string path = System.IO.Path.Combine(command.TempFolder!, "work.txt");
+            await File.WriteAllTextAsync(path, $"{round}");
+            time.Advance(TimeSpan.FromMinutes(11));
+            Assert.True(File.Exists(path));
+        }
+
+        await stop.CancelAsync();
+        await sweeping;
     }
 
     [Fact]

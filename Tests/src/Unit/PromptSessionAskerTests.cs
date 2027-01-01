@@ -18,11 +18,13 @@ public sealed class PromptSessionAskerTests
 
     public PromptSessionAskerTests()
     {
-        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{id:N}"));
+        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => TestWorkspaces.Of(id));
+        store.SetupGet(mock => mock.Locks).Returns(new PromptSessionLocks(null));
+        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions([], true));
         engine.SetupGet(mock => mock.Identifier).Returns("Fake");
         engine.Setup(mock => mock.Plain(It.IsAny<PromptInput>())).Returns((PromptInput turn) => turn.Text);
         engine.Setup(mock => mock.CreateStart(It.IsAny<PromptEngineStart>())).Returns(new ProcessStartInfo("tool"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Callback<IReadOnlyList<PromptTool>>(tools => served.Add(tools)).Returns(() => Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Callback<IReadOnlyList<PromptTool>, IPromptToolCalls?>((tools, _) => served.Add(tools)).Returns(() => Server().Object);
         runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events());
         provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptModelSelection { Model = TestModels.Model, Settings = new Dictionary<string, string>() });
     }
@@ -45,7 +47,7 @@ public sealed class PromptSessionAskerTests
     }
 
     private Task<string> Call(PromptTool tool, string arguments)
-        => tool.Handler(JsonDocument.Parse(arguments).RootElement, CancellationToken.None);
+        => tool.Run(JsonDocument.Parse(arguments).RootElement, CancellationToken.None);
 
     [Fact]
     public async Task WithoutAnAsker_TheAiIsOfferedNoQuestionTool()
@@ -189,7 +191,7 @@ public sealed class PromptSessionAskerTests
 
         foreach (string name in new[] { "ask_user", "ASK_USER", "respond", "Respond", "shell", "Read_File" })
         {
-            Assert.Throws<ArgumentException>(() => session.Transient.Tools.Add(new PromptTool { Name = name, Description = "x", InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult("ok") }));
+            Assert.Throws<ArgumentException>(() => session.Transient.Tools.Add(new PromptTool { Name = name, Description = "x", InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult<PromptToolResult>("ok") }));
         }
     }
 }

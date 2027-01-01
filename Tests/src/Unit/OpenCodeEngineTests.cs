@@ -251,11 +251,11 @@ public sealed class OpenCodeEngineTests
         Assert.Empty(engine.Entries(empty));
     }
 
-    private IReadOnlyList<JsonElement> Messages()
-        => [.. JsonDocument.Parse("""
+    private IAsyncEnumerable<JsonElement> Messages()
+        => JsonDocument.Parse("""
             [{"id":"u1","type":"user","time":{"created":1000}},{"id":"a1","type":"assistant","time":{"created":2000}},{"id":"i1","type":"idle","time":{"created":2500}},
              {"id":"u2","type":"user","time":{"created":3000}},{"id":"a2","type":"assistant","time":{"created":4000}}]
-            """).RootElement.EnumerateArray().Select(message => message.Clone())];
+            """).RootElement.EnumerateArray().Reverse().ToAsyncEnumerable();
 
     [Theory]
     [InlineData(1000, "u2")]
@@ -263,12 +263,12 @@ public sealed class OpenCodeEngineTests
     [InlineData(2600, "u2")]
     [InlineData(3000, null)]
     [InlineData(4000, null)]
-    public void TheBranchAtAPointStopsBeforeTheNextInputAndTakesAllWhenThereIsNone(long position, string? expected)
-        => Assert.Equal(expected, engine.Boundary(Messages(), new PromptHistoryPoint(position)));
+    public async Task TheBranchAtAPointStopsBeforeTheNextInputAndTakesAllWhenThereIsNone(long position, string? expected)
+        => Assert.Equal(expected, await engine.Boundary(Messages(), new PromptHistoryPoint(position)));
 
     [Fact]
-    public void ThePointBeforeEveryMessageIsNotInTheConversation()
-        => Assert.Throws<PromptSessionException>(() => engine.Boundary(Messages(), new PromptHistoryPoint(500)));
+    public async Task ThePointBeforeEveryMessageIsNotInTheConversation()
+        => await Assert.ThrowsAsync<PromptException>(() => engine.Boundary(Messages(), new PromptHistoryPoint(500)));
 
     [Fact]
     public void ATokenCountThatIsMissingIsZero()

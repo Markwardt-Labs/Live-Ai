@@ -5,23 +5,6 @@ namespace Markwardt.LiveAi;
 /// </summary>
 public sealed record PromptEffortTarget
 {
-    [JsonConstructor]
-    private PromptEffortTarget(PromptEffort? effort, string? level)
-    {
-        Effort = effort;
-        Level = level;
-    }
-
-    /// <summary>
-    /// Gets the general effort, or <see langword="null" /> for a named level.
-    /// </summary>
-    public PromptEffort? Effort { get; }
-
-    /// <summary>
-    /// Gets the name of the level, or <see langword="null" /> for a general effort.
-    /// </summary>
-    public string? Level { get; }
-
     /// <summary>
     /// Makes the general target of an effort.
     /// </summary>
@@ -49,6 +32,28 @@ public sealed record PromptEffortTarget
         ArgumentException.ThrowIfNullOrWhiteSpace(level);
         return new(null, level.Trim());
     }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PromptEffortTarget" /> class.
+    /// </summary>
+    /// <param name="effort">The general effort, or <see langword="null" /> for a named level.</param>
+    /// <param name="level">The name of the level, or <see langword="null" /> for a general effort.</param>
+    [JsonConstructor]
+    internal PromptEffortTarget(PromptEffort? effort, string? level)
+    {
+        Effort = effort;
+        Level = level;
+    }
+
+    /// <summary>
+    /// Gets the general effort, or <see langword="null" /> for a named level.
+    /// </summary>
+    public PromptEffort? Effort { get; }
+
+    /// <summary>
+    /// Gets the name of the level, or <see langword="null" /> for a general effort.
+    /// </summary>
+    public string? Level { get; }
 
     /// <inheritdoc />
     public override string ToString()

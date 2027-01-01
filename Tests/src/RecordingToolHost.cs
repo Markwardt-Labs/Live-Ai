@@ -9,11 +9,17 @@ internal sealed class RecordingToolHost : IPromptToolHost
 
     private readonly ConcurrentQueue<IReadOnlyList<PromptTool>> started = new();
 
+    private readonly ConcurrentQueue<IPromptToolServer> servers = new();
+
+    public IReadOnlyList<IPromptToolServer> Servers => [.. servers];
+
     public IReadOnlyList<IReadOnlyList<PromptTool>> Started => [.. started];
 
-    public IPromptToolServer Start(IReadOnlyList<PromptTool> tools)
+    public IPromptToolServer Start(IReadOnlyList<PromptTool> tools, IPromptToolCalls? calls = null)
     {
         started.Enqueue(tools);
-        return host.Start(tools);
+        IPromptToolServer server = host.Start(tools, calls);
+        servers.Enqueue(server);
+        return server;
     }
 }

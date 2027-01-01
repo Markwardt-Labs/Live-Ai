@@ -13,7 +13,7 @@ public sealed class PromptProviderTests
 
         FakePromptSession claude = (FakePromptSession)await prompter.Create(new ClaudeSetup());
         FakePromptSession codex = (FakePromptSession)await prompter.Create(new CodexSetup());
-        FakePromptSession local = (FakePromptSession)await prompter.Create(new LocalSetup());
+        FakePromptSession local = (FakePromptSession)await prompter.Create(new LocalSetup { Models = PromptCapabilityModels.All("m") });
         IPromptSession fork = await local.Fork();
 
         Assert.Equal([PromptProvider.Claude, PromptProvider.Codex, PromptProvider.Local, PromptProvider.Local], new[] { claude.Provider, codex.Provider, local.Provider, fork.Provider });

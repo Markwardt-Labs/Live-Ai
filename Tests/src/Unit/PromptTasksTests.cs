@@ -75,6 +75,19 @@ public sealed class PromptTasksTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ATaskWhoseEndIsReported_IsNoLongerRunning()
+    {
+        TaskCompletionSource<(bool IsBusy, int Unreported, Task<string> Report)> seen = new();
+        tasks.Ended += _ => seen.TrySetResult((tasks.IsBusy, tasks.TakeUnreported().Count, tasks.Wait(["task-1"], 0, CancellationToken.None)));
+
+        tasks.StartHelper("answer", _ => Task.FromResult("done"));
+
+        (bool isBusy, int unreported, Task<string> report) = await seen.Task;
+        Assert.Equal((false, 1), (isBusy, unreported));
+        Assert.DoesNotContain("running", await report, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task StopAll_NamesWhatRanAndSuchTasksAreNotTakenAsUnreported()
     {
         TaskCompletionSource<PromptTaskEvent> ended = new();
@@ -221,11 +234,35 @@ public sealed class PromptTasksTests : IAsyncLifetime
         InvalidOperationException output = Assert.Throws<InvalidOperationException>(() => tasks.Output("task-1", 5));
         InvalidOperationException stop = Assert.Throws<InvalidOperationException>(() => tasks.Stop(" task-2 "));
 
-        Assert.Equal("task-5 ended and was cleared: only the 20 latest ended tasks are kept once they have been reported.", cleared.Message);
+        Assert.Equal("task-5 ended and was cleared: only the 20 latest ended tasks are kept once they have been reported or stopped.", cleared.Message);
         Assert.StartsWith("task-1 ended and was cleared", output.Message, StringComparison.Ordinal);
         Assert.StartsWith("task-2 ended and was cleared", stop.Message, StringComparison.Ordinal);
         Assert.Equal("Nothing new: every task you asked about was already reported.", await tasks.Wait(["task-6"], 0, CancellationToken.None));
         Assert.Equal("Nothing new: every task you asked about was already reported.", await tasks.Wait(["task-25"], 0, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task StoppedTasksAreClearedLikeReportedOnesWithoutTheAiHavingAskedForThem()
+    {
+        SemaphoreSlim ended = new(0);
+        tasks.Ended += _ => ended.Release();
+
+        for (int index = 1; index <= 25; index++)
+        {
+            Forever();
+            tasks.Stop($"task-{index}");
+            await ended.WaitAsync();
+        }
+
+        for (int attempt = 0; attempt < 500 && tasks.IsBusy; attempt++)
+        {
+            await Task.Delay(10);
+        }
+
+        Forever();
+
+        Assert.StartsWith("task-5 ended and was cleared", Assert.Throws<InvalidOperationException>(() => tasks.Stop("task-5")).Message, StringComparison.Ordinal);
+        Assert.Equal("task-6 had already ended.", tasks.Stop("task-6"));
     }
 
     [Fact]
@@ -345,6 +382,23 @@ public sealed class PromptTasksTests : IAsyncLifetime
         await disposing;
 
         never.SetResult("late");
+    }
+
+    [Fact]
+    public async Task Clear_EndsTheTasksAndWhatCommandsLeftRunningAndLaterOnesStillStart()
+    {
+        Mock<IProcessGroup> left = new();
+        left.SetupGet(mock => mock.IsRunning).Returns(true);
+        tasks.Keep(left.Object);
+        Forever();
+
+        await tasks.Clear().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(tasks.IsBusy);
+        left.Verify(mock => mock.End(), Times.Once);
+        tasks.Keep(left.Object);
+        left.Verify(mock => mock.End(), Times.Once);
+        Assert.StartsWith("Started task-2", Forever());
     }
 
     [Fact]

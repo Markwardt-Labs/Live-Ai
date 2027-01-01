@@ -16,7 +16,7 @@ public enum PromptSessionState
     Working,
 
     /// <summary>
-    /// The AI is answering a <see cref="PromptRequestMode.Direct" /> request in the main conversation. It takes no input meanwhile: giving some throws a <see cref="PromptSessionStateException" />.
+    /// The AI is answering a <see cref="PromptRequestMode.Direct" /> or <see cref="PromptRequestMode.Queued" /> request in the main conversation. Input given meanwhile waits for the work after it.
     /// </summary>
     Responding
 }

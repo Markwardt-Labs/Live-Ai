@@ -11,7 +11,7 @@ public sealed class PromptWebSearchToolTests
     private Func<HttpRequestMessage, HttpResponseMessage> answer = _ => new HttpResponseMessage(HttpStatusCode.NotFound);
 
     private PromptTool Tool()
-        => new PromptLibraryTools(new Answering(request =>
+        => new WebTools(new Answering(request =>
         {
             sent.Add(request);
             bodies.Add(request.Content is null ? string.Empty : request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
@@ -33,14 +33,14 @@ public sealed class PromptWebSearchToolTests
             """;
 
     private async Task<string> Run(string json, PromptTool? tool = null)
-        => await (tool ?? Tool()).Handler(JsonDocument.Parse(json).RootElement, CancellationToken.None);
+        => await (tool ?? Tool()).Run(JsonDocument.Parse(json).RootElement, CancellationToken.None);
 
     [Fact]
     public async Task Run_WithAServiceSearchesThroughItAndNotTheWeb()
     {
         Mock<IPromptSearch> service = new();
         service.Setup(mock => mock.Search("dotnet", It.IsAny<CancellationToken>())).ReturnsAsync([new PromptSearchResult { Title = "First", Address = "https://a.test/", Snippet = "one" }, new PromptSearchResult { Title = "Second", Address = "https://b.test/" }]);
-        PromptTool tool = new PromptLibraryTools(new Answering(_ => throw new InvalidOperationException("No web."))).CreateSearch(service.Object);
+        PromptTool tool = new WebTools(new Answering(_ => throw new InvalidOperationException("No web."))).CreateSearch(service.Object);
 
         string all = await Run("""{"query":" dotnet "}""", tool);
         string one = await Run("""{"query":"dotnet","max_results":1}""", tool);
@@ -57,7 +57,7 @@ public sealed class PromptWebSearchToolTests
         Mock<IPromptSearch> service = new();
         service.Setup(mock => mock.Search(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("search is down"));
 
-        IOException failure = await Assert.ThrowsAsync<IOException>(() => Run("""{"query":"x"}""", new PromptLibraryTools().CreateSearch(service.Object)));
+        IOException failure = await Assert.ThrowsAsync<IOException>(() => Run("""{"query":"x"}""", new WebTools().CreateSearch(service.Object)));
 
         Assert.Equal("search is down", failure.Message);
     }

@@ -11,11 +11,6 @@ internal enum PromptModelSettingKind
     Choice,
 
     /// <summary>
-    /// On or off, written <c>true</c> or <c>false</c>.
-    /// </summary>
-    Toggle,
-
-    /// <summary>
     /// A whole number, within a range.
     /// </summary>
     Number

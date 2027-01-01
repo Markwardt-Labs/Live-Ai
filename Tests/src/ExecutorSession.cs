@@ -11,8 +11,8 @@ internal sealed class ExecutorSession
     {
         requester = new PromptRequester(executor);
         Mock<IPromptSession> mock = new();
-        mock.Setup(session => session.Request(It.IsAny<object>(), It.IsAny<PromptRequestOptions?>(), It.IsAny<CancellationToken>())).Returns(async (object input, PromptRequestOptions? options, CancellationToken cancellation) => (await requester.Collect(input, options ?? new(), cancellation)).Text);
-        mock.As<IPromptCollector>().Setup(session => session.Collect(It.IsAny<object>(), It.IsAny<PromptRequestOptions?>(), It.IsAny<CancellationToken>())).Returns((object input, PromptRequestOptions? options, CancellationToken cancellation) => requester.Collect(input, options ?? new(), cancellation));
+        mock.Setup(session => session.Request(It.IsAny<string>(), It.IsAny<PromptRequestOptions?>(), It.IsAny<CancellationToken>())).Returns((string input, PromptRequestOptions? options, CancellationToken cancellation) => requester.Request(input, options ?? new(), cancellation));
+        mock.Setup(session => session.Start(It.IsAny<string>(), It.IsAny<PromptRequestOptions?>())).Returns((string input, PromptRequestOptions? options) => requester.Start(input, options ?? new()));
         Session = mock.Object;
     }
 

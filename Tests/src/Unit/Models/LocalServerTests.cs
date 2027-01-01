@@ -126,7 +126,7 @@ public sealed class LocalServerTests
         => Assert.Equal("http://localhost:11434/v1", new LocalServer("http://localhost:11434/v1/").BaseUrl);
 
     [Fact]
-    public async Task List_GivesNothingWhenTheServerIsNotRunning()
+    public async Task List_FailsWhenTheServerIsNotRunning()
     {
         string api;
         using (FakeModelServer server = new())
@@ -134,33 +134,33 @@ public sealed class LocalServerTests
             api = server.Api;
         }
 
-        Assert.Empty(await new LocalServer(api).List());
+        await PromptAssert.Fails(PromptFailureKind.Connection, () => new LocalServer(api).List());
     }
 
     [Theory]
     [InlineData("not json")]
     [InlineData("""{ "models": 5 }""")]
     [InlineData("""{ "other": [] }""")]
-    public async Task List_GivesNothingWhenTheAnswerCannotBeRead(string body)
+    public async Task List_FailsWhenTheAnswerCannotBeRead(string body)
     {
         using FakeModelServer server = new FakeModelServer().Answer("/api/tags", body).Answer("/v1/models", body);
 
-        Assert.Empty(await new LocalServer(server.Api).List());
+        await PromptAssert.Fails(PromptFailureKind.Connection, () => new LocalServer(server.Api).List());
     }
 
     [Theory]
     [InlineData("http://")]
     [InlineData("not an address")]
-    public async Task List_GivesNothingForAnAddressThatIsNotOne(string address)
-        => Assert.Empty(await new LocalServer(address).List());
+    public async Task List_FailsForAnAddressThatIsNotOne(string address)
+        => await PromptAssert.Fails(PromptFailureKind.Connection, () => new LocalServer(address).List());
 
     [Fact]
-    public async Task List_GivesNothingWhenTheServerDoesNotAnswerInTime()
+    public async Task List_FailsWhenTheServerDoesNotAnswerInTime()
     {
         using TcpListener silent = new(IPAddress.Loopback, 0);
         silent.Start();
 
-        Assert.Empty(await new LocalServer($"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}/v1") { Timeout = TimeSpan.FromMilliseconds(300) }.List());
+        await PromptAssert.Fails(PromptFailureKind.Connection, () => new LocalServer($"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}/v1") { Timeout = TimeSpan.FromMilliseconds(300) }.List());
     }
 
     [Fact]

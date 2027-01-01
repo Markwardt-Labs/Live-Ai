@@ -24,7 +24,9 @@ public sealed class PromptSessionStructuredTests
 
     public PromptSessionStructuredTests()
     {
-        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{id:N}"));
+        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => TestWorkspaces.Of(id));
+        store.SetupGet(mock => mock.Locks).Returns(new PromptSessionLocks(null));
+        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions([], true));
         engine.SetupGet(mock => mock.Identifier).Returns("Fake");
         engine.Setup(mock => mock.Plain(It.IsAny<PromptInput>())).Returns((PromptInput turn) => turn.Text);
         engine.Setup(mock => mock.FormatSchema(It.IsAny<JsonElement>())).Returns((JsonElement schema) => schema.GetRawText());
@@ -34,7 +36,7 @@ public sealed class PromptSessionStructuredTests
         libraryTools.Setup(mock => mock.Create(It.IsAny<IStore>())).Returns([]);
         Mock<IPromptToolServer> server = new();
         server.SetupGet(mock => mock.Endpoint).Returns(new ToolEndpoint { Url = "http://127.0.0.1:1/mcp", Token = "t", Names = [] });
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(server.Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(server.Object);
         provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptModelSelection { Model = new PromptModel { Id = "model" }, Settings = new Dictionary<string, string>() });
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns((IPromptEngine _, ProcessStartInfo _, string prompt, CancellationToken _) => Turn(prompt));
     }
@@ -63,10 +65,11 @@ public sealed class PromptSessionStructuredTests
         replies.Enqueue("""{"word":"right"}""");
         await using PromptSession session = Session();
 
-        PromptResult result = await session.Result("go", options);
+        IPromptWork work = session.Start("go", options);
+        PromptResult result = await work.Result;
 
         Assert.Equal("""{"word":"right"}""", result.Text);
-        Assert.Equal(["""{"word":1}""", """{"word":"right"}"""], result.Events.OfType<PromptMessageEvent>().Select(message => message.Text));
+        Assert.Equal(["""{"word":1}""", """{"word":"right"}"""], (await work.Events().ToListAsync()).OfType<PromptMessageEvent>().Select(message => message.Text));
         Assert.Equal(2, prompts.Count);
         Assert.Contains("$.word: has to be of type string.", prompts[1]);
         Assert.Equal(2, session.Usage.InputTokens);
@@ -80,7 +83,7 @@ public sealed class PromptSessionStructuredTests
         replies.Enqueue("{}");
         await using PromptSession session = Session();
 
-        PromptSessionOutputException exception = await Assert.ThrowsAsync<PromptSessionOutputException>(() => session.Request("go", options));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go", options));
 
         Assert.Equal("{}", exception.Output);
         Assert.Equal(3, prompts.Count);

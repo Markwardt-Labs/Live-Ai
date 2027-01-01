@@ -60,9 +60,9 @@ public sealed class EngineWindowTests : IDisposable
     [Fact]
     public void Claude_ReadsDecimalPercentsAndADateAsTheNextOneInTheNamedZone()
     {
-        DateTime day = DateTime.UtcNow.Date.AddDays(10);
+        DateTime day = DateTime.UtcNow.Date.AddDays(3);
 
-        IReadOnlyList<PromptWindow> windows = Parsed($"Current session: 12.5% used · resets {day.ToString("MMM d", CultureInfo.InvariantCulture)}, 3:05pm (UTC)");
+        IReadOnlyList<PromptWindow> windows = Parsed($"Current week (all models): 12.5% used · resets {day.ToString("MMM d", CultureInfo.InvariantCulture)}, 3:05pm (UTC)");
 
         PromptWindow session = Assert.Single(windows);
         Assert.Equal(0.125, session.Used);
@@ -82,15 +82,23 @@ public sealed class EngineWindowTests : IDisposable
         Assert.DoesNotContain(Parsed("Current session: 1% used"), window => window.Name.StartsWith("Week", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public void Claude_ReadsATimeWithoutADateAsTheNextTimeItOccurs()
+    [Theory]
+    [InlineData("Current session: 5% used · resets 2pm (UTC)", "2026-01-01T14:00:00Z")]
+    [InlineData("Current session: 5% used · resets 11:59am (UTC)", "2026-01-01T11:59:00Z")]
+    [InlineData("Current session: 5% used · resets 11pm (UTC)", "2025-12-31T23:00:00Z")]
+    [InlineData("Current week (all models): 5% used · resets 11am (UTC)", "2026-01-02T11:00:00Z")]
+    [InlineData("Current week (all models): 5% used · resets Jan 7, 2am (UTC)", "2026-01-07T02:00:00Z")]
+    [InlineData("Current week (all models): 5% used · resets Dec 31, 2am (UTC)", "2025-12-31T02:00:00Z")]
+    [InlineData("Current week (all models): 5% used · resets Jan 1, 11am (UTC)", "2026-01-01T11:00:00Z")]
+    public async Task Claude_ReadsATimeAsTheNextOneWithinTheWindowOrElseTheOneThatJustPassed(string text, string expected)
     {
-        DateTimeOffset before = DateTimeOffset.UtcNow;
+        ManualTime time = new();
+        time.Advance(TimeSpan.FromHours(12));
+        ClaudeUsage usage = new(temp.Script("claude", Usage(text)), temp.Combine("claude-state"), new ClaudeVariables(), time: time);
 
-        IReadOnlyList<PromptWindow> windows = Parsed("Current session: 5% used · resets 11:59pm (UTC)");
+        PromptWindow window = Assert.Single(await usage.Read());
 
-        Assert.Equal((23, 59), (Find(windows, "Session")!.ResetsAt!.Value.Hour, Find(windows, "Session")!.ResetsAt!.Value.Minute));
-        Assert.InRange(Find(windows, "Session")!.ResetsAt!.Value, before, before.AddHours(24).AddMinutes(1));
+        Assert.Equal(DateTimeOffset.Parse(expected, CultureInfo.InvariantCulture), window.ResetsAt);
     }
 
     [Fact]
@@ -115,7 +123,7 @@ public sealed class EngineWindowTests : IDisposable
     {
         ClaudeEngine claude = Claude(Usage("You are using an API key. /usage is only for subscriptions."));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => claude.GetWindows());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => claude.GetWindows());
 
         Assert.Contains("no subscription limits", exception.Message);
     }
@@ -125,7 +133,7 @@ public sealed class EngineWindowTests : IDisposable
     {
         ClaudeEngine claude = Claude("echo not json");
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => claude.GetWindows());
+        await Assert.ThrowsAsync<PromptException>(() => claude.GetWindows());
     }
 
     [Fact]
@@ -133,7 +141,7 @@ public sealed class EngineWindowTests : IDisposable
     {
         ClaudeEngine claude = Claude("echo logged out >&2\nexit 1");
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => claude.GetWindows());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => claude.GetWindows());
 
         Assert.Equal("logged out", exception.Message);
     }
@@ -143,7 +151,7 @@ public sealed class EngineWindowTests : IDisposable
     {
         ClaudeEngine claude = Claude();
 
-        await Assert.ThrowsAsync<PromptToolStartException>(() => claude.GetWindows());
+        await Assert.ThrowsAsync<PromptException>(() => claude.GetWindows());
     }
 
     [Fact]
@@ -171,20 +179,20 @@ public sealed class EngineWindowTests : IDisposable
         Assert.Equal(0.317, Find(windows, "Week")!.Used, 6);
         Assert.Equal(DateTimeOffset.Parse("2027-01-02T07:00:00Z", CultureInfo.InvariantCulture), Find(windows, "Week")!.ResetsAt);
         Assert.Null(Find(windows, "Week (Fable)")!.ResetsAt);
-        Assert.Equal([TimeSpan.FromHours(5), TimeSpan.FromDays(7), TimeSpan.FromDays(7), TimeSpan.FromDays(7), TimeSpan.Zero], windows.Select(window => window.Length));
+        Assert.Equal<TimeSpan?>([TimeSpan.FromHours(5), TimeSpan.FromDays(7), TimeSpan.FromDays(7), TimeSpan.FromDays(7), null], windows.Select(window => window.Length));
         Assert.Equal(["-p", "--input-format", "stream-json"], (await File.ReadAllLinesAsync(temp.Combine("claude-args.txt"))).Take(3));
         Assert.Contains("get_usage", await File.ReadAllTextAsync(temp.Combine("claude-input.txt")));
     }
 
     [Fact]
-    public async Task Claude_WithoutAListOfLimits_ReadsTheTextWithoutScopes()
+    public async Task Claude_WithoutAListOfLimits_ReadsTheTextAndItsScopes()
     {
         ClaudeEngine claude = ListingClaude("case \"$*\" in\n*stream-json*) echo '{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"usage\"}}'; exit 1;;\nesac\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"Current week (all models): 10% used\\nCurrent week (Fable): 7% used\"}'");
 
         IReadOnlyList<PromptWindow> windows = await claude.GetWindows();
 
         Assert.Equal(["Week", "Week (Fable)"], windows.Select(window => window.Name));
-        Assert.All(windows, window => Assert.Null(window.Scope));
+        Assert.Equal([null, "Fable"], windows.Select(window => window.Scope));
     }
 
     [Fact]
@@ -240,7 +248,7 @@ public sealed class EngineWindowTests : IDisposable
     {
         CodexEngine codex = Codex(CodexAnswers("""{"id":2,"result":{"rateLimits":{"primary":null,"secondary":null}}}"""));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => codex.GetWindows());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => codex.GetWindows());
 
         Assert.Contains("no subscription limits", exception.Message);
     }
@@ -250,7 +258,7 @@ public sealed class EngineWindowTests : IDisposable
     {
         CodexEngine codex = Codex(CodexAnswers("""{"id":2,"error":{"code":-1,"message":"not logged in"}}"""));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => codex.GetWindows());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => codex.GetWindows());
 
         Assert.Equal("not logged in", exception.Message);
     }
@@ -268,7 +276,7 @@ public sealed class EngineWindowTests : IDisposable
     {
         CodexEngine codex = Codex("exit 0");
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => codex.GetWindows());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => codex.GetWindows());
 
         Assert.Contains("stopped", exception.Message);
     }
@@ -278,7 +286,7 @@ public sealed class EngineWindowTests : IDisposable
     {
         CodexEngine codex = Codex();
 
-        await Assert.ThrowsAsync<PromptToolStartException>(() => codex.GetWindows());
+        await Assert.ThrowsAsync<PromptException>(() => codex.GetWindows());
     }
 
 }

@@ -32,17 +32,4 @@ public sealed record PromptUsage
             CachedInputTokens = CachedInputTokens + other.CachedInputTokens,
             OutputTokens = OutputTokens + other.OutputTokens
         };
-
-    /// <summary>
-    /// Takes the usage of an earlier point away from this one.
-    /// </summary>
-    /// <param name="earlier">The usage at the earlier point.</param>
-    /// <returns>What was used since.</returns>
-    internal PromptUsage Minus(PromptUsage earlier)
-        => new()
-        {
-            InputTokens = InputTokens - earlier.InputTokens,
-            CachedInputTokens = CachedInputTokens - earlier.CachedInputTokens,
-            OutputTokens = OutputTokens - earlier.OutputTokens
-        };
 }

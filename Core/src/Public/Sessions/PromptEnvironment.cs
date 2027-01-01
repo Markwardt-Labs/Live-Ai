@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// How things run in the environment the library is used in, as opposed to what a session is created with: where each tool is, where it keeps its configuration and the API key that new sessions use by default, the server, models and context sizes of the local models, the service that makes images, and the configuration that new sessions start with. It belongs to the <see cref="IPrompter" /> and applies to all of its sessions. It is not stored with them: a session that is loaded runs with the environment of the prompter that loads it (a folder or command that moved with the machine needs no change to the sessions), except for the API key and the starting configuration, which a session copies when it is created and keeps.
+/// How things run in the environment the library is used in, as opposed to what a session is created with: where each tool is and keeps its configuration, the keys and addresses used where a setup has none, the service that makes images, and where commands run. It belongs to the <see cref="IPrompter" />, is replaced with <see cref="IPrompter.Reconfigure" />, and is taken by a session when it is created or loaded, which then keeps it until it is closed. It is not stored with sessions: one that is loaded runs with the environment of the prompter that loads it, so a folder or command that moved with the machine needs no change to them.
 /// </summary>
 public sealed record PromptEnvironment
 {
@@ -16,12 +16,12 @@ public sealed record PromptEnvironment
     public string? ClaudeConfigFolder { get; init; }
 
     /// <summary>
-    /// Gets the API key that new Claude Code sessions and tests use unless their setup has a key of its own (<see cref="ClaudeSetup.ApiKey" />), or <see langword="null" /> for the subscription already signed in to in <c>claude</c>. A session stores the key it was created with, in plain text like any other.
+    /// Gets the API key that new Claude Code sessions and tests use unless their setup has a key of its own (<see cref="ClaudeSetup.ApiKey" />), or <see langword="null" /> for the subscription already signed in to in <c>claude</c>. It is not stored: a session only notes that it uses it, and takes the one that is here when it is loaded, which fails when there is none.
     /// </summary>
     public string? ClaudeApiKey { get; init; }
 
     /// <summary>
-    /// Gets the address of the API, such as that of a proxy or router, that new Claude Code sessions and tests use unless their setup names one (<see cref="ClaudeSetup.BaseUrl" />), or <see langword="null" /> for the usual one. A session stores the address it was created with, next to its key.
+    /// Gets the address of the API, such as that of a proxy or router, that new Claude Code sessions and tests use unless their setup names one (<see cref="ClaudeSetup.BaseUrl" />), or <see langword="null" /> for the usual one. It is not stored, like the key.
     /// </summary>
     public Uri? ClaudeBaseUrl { get; init; }
 
@@ -36,12 +36,12 @@ public sealed record PromptEnvironment
     public string? CodexConfigFolder { get; init; }
 
     /// <summary>
-    /// Gets the API key that new Codex sessions and tests use unless their setup has a key of its own (<see cref="CodexSetup.ApiKey" />), or <see langword="null" /> for the sign in already configured in <c>codex</c>. A session stores the key it was created with, in plain text like any other.
+    /// Gets the API key that new Codex sessions and tests use unless their setup has a key of its own (<see cref="CodexSetup.ApiKey" />), or <see langword="null" /> for the sign in already configured in <c>codex</c>. It is not stored: a session only notes that it uses it, and takes the one that is here when it is loaded, which fails when there is none.
     /// </summary>
     public string? CodexApiKey { get; init; }
 
     /// <summary>
-    /// Gets the address of the API, such as that of a proxy or router, that new Codex sessions and tests use unless their setup names one (<see cref="CodexSetup.BaseUrl" />), or <see langword="null" /> for the usual one. A session stores the address it was created with, next to its key.
+    /// Gets the address of the API, such as that of a proxy or router, that new Codex sessions and tests use unless their setup names one (<see cref="CodexSetup.BaseUrl" />), or <see langword="null" /> for the usual one. It is not stored, like the key.
     /// </summary>
     public Uri? CodexBaseUrl { get; init; }
 
@@ -56,7 +56,7 @@ public sealed record PromptEnvironment
     public string? CopilotConfigFolder { get; init; }
 
     /// <summary>
-    /// Gets the GitHub token a Copilot session without one of its own uses, or <see langword="null" /> for Copilot's sign in.
+    /// Gets the GitHub token a Copilot session without one of its own uses, or <see langword="null" /> for Copilot's sign in. It is not stored, like the other keys.
     /// </summary>
     public string? CopilotApiKey { get; init; }
 
@@ -66,62 +66,47 @@ public sealed record PromptEnvironment
     public string LocalCommand { get; init; } = "opencode";
 
     /// <summary>
-    /// Gets the server, the model of each capability and the size of each context window that local sessions use unless a session overrides them (<see cref="LocalSetup.Overrides" />). The server is Ollama's usual address (<see cref="PromptServerSettings.DefaultServer" />) by default, and the models are not set. A session fails to be created when neither this nor the session names the models, since which model to run is the one thing the library cannot know about a local server.
+    /// Gets how many prompts the sessions of this prompter run at once on each local server, one by default, as most of them share one graphics card between what they run and answer everything slowly or not at all when there is too much. Those beyond it wait in the order they came, which a <see cref="PromptWaitingEvent" /> says. A prompt gives up its place while one of its tools waits for other work or for the user, and has it back ahead of the others before the tool answers. It is read whenever a place is given out.
     /// </summary>
-    public PromptServerSettings LocalSettings { get; init; } = new() { Server = PromptServerSettings.DefaultServer };
+    /// <exception cref="ArgumentOutOfRangeException">The number is not positive.</exception>
+    public int LocalPrompts
+    {
+        get;
+        init => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value), value, "At least one prompt has to run at once.");
+    } = 1;
 
     /// <summary>
-    /// Gets the service that makes the images the AI asks for and how it is reached (an <see cref="OpenAiImageSetup" /> or a <see cref="LocalImageSetup" />, with its API key if it has one), or <see langword="null" /> for none, which is the default. Only the sessions that allow it (<see cref="IPromptSessionConfiguration.IsImageGenerationAllowed" />) are offered the <c>generate_image</c> tool. It is read when a prompt starts, so the key lives in the environment and is not stored with the sessions. A setup that is not valid (an empty API key, say) only fails the sessions that allow image generation.
+    /// Gets the command lines that start the model servers on this machine, such as <c>ollama serve</c>, by the address of each (<see cref="LocalSetup.Server" />, or <see cref="LocalSetup.DefaultServer" />), none by default. Where nothing listens at the address when a model is to be listed or run, the command is run, and the server waited for. The prompter ends with itself the servers it started, and no others, and so does the end of this program.
+    /// </summary>
+    public IReadOnlyDictionary<Uri, string> LocalServerCommands { get; init; } = FrozenDictionary<Uri, string>.Empty;
+
+    /// <summary>
+    /// Gets the environment variables that the tools' processes have besides those of this program, or without which they run where the value is <see langword="null" />. The MCP servers a tool starts have them too, as do the servers of <see cref="LocalServerCommands" />. What the library gives a tool stays as it is, so keys and addresses belong in the setup or above, and the folder a tool keeps its state in cannot be moved this way.
+    /// </summary>
+    public IReadOnlyDictionary<string, string?> ToolVariables { get; init; } = FrozenDictionary<string, string?>.Empty;
+
+    /// <summary>
+    /// Gets the environment variables that the commands of the AI (the shell tool, background tasks and the <see cref="FileToolCommand" />) have besides those of this program, or without which they run where the value is <see langword="null" />, such as the keys of the application. The commands have all others. A starter of the application's is given these to set (<see cref="PromptToolCommand.Variables" />).
+    /// </summary>
+    public IReadOnlyDictionary<string, string?> CommandVariables { get; init; } = FrozenDictionary<string, string?>.Empty;
+
+    /// <summary>
+    /// Gets the service that makes the images the AI asks for and how it is reached (an <see cref="OpenAiImageSetup" /> or a <see cref="LocalImageSetup" />, with its API key if it has one), or <see langword="null" /> for none, which is the default. Only the sessions that allow it (<see cref="IPromptSessionConfiguration.IsImageGenerationAllowed" />) are offered the <c>generate_image</c> tool. The key lives in the environment and is not stored with the sessions. A setup that is not valid (an empty API key, say) only fails the sessions that allow image generation.
     /// </summary>
     public PromptImageSetup? ImageGeneration { get; init; }
 
     /// <summary>
-    /// Gets the starter of the processes of the shell tool and of background tasks, or <see langword="null" /> to run them on this machine in the workspace folder, which is the default. It is read when a command starts, so a change reaches the sessions that are open.
+    /// Gets the starter of the processes of the shell tool and of background tasks, or <see langword="null" /> to run them on this machine in the workspace folder, which is the default.
     /// </summary>
     public IToolProcessStarter? ToolProcesses { get; init; }
 
     /// <summary>
-    /// Gets the capability that <see cref="IPromptSessionConfiguration.Model" /> has in a session that is created, <see cref="PromptCapability.Balanced" /> by default. Sessions keep the value they were created with, whatever this is set to later.
+    /// Gets the command line that starts the program of the package <c>Markwardt.LiveAi.Files</c> where <see cref="ToolProcesses" /> runs commands, such as <c>dotnet /opt/liveai/Markwardt.LiveAi.Files.dll</c>, or <see langword="null" /> for none, which is the default. With it, finding, searching, listing everything below a folder and copying within a workspace are done there, so that only what the AI gets to see comes to this machine, for a workspace that is a mount of files elsewhere. It has to have the same version as this library. It is started in the workspace folder, and when it does not work, these tools fail and say why.
     /// </summary>
-    public PromptCapability Capability { get; init; } = PromptCapability.Balanced;
+    public string? FileToolCommand { get; init; }
 
     /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.Effort" /> has in a session that is created, <see cref="PromptEffort.High" /> by default.
-    /// </summary>
-    public PromptEffort Effort { get; init; } = PromptEffort.High;
-
-    /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.IsShellAllowed" /> has in a session that is created, <see langword="false" /> by default.
-    /// </summary>
-    public bool IsShellAllowed { get; init; }
-
-    /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.IsSystemAccessAllowed" /> has in a session that is created, <see langword="false" /> by default.
-    /// </summary>
-    public bool IsSystemAccessAllowed { get; init; }
-
-    /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.IsWebAllowed" /> has in a session that is created, <see langword="false" /> by default.
-    /// </summary>
-    public bool IsWebAllowed { get; init; }
-
-    /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.IsImageGenerationAllowed" /> has in a session that is created, <see langword="false" /> by default. It takes effect with the image generation of the environment (<see cref="ImageGeneration" />).
-    /// </summary>
-    public bool IsImageGenerationAllowed { get; init; }
-
-    /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.Instructions" /> has in a session that is created, <see langword="null" /> (none) by default.
-    /// </summary>
-    public string? Instructions { get; init; }
-
-    /// <summary>
-    /// Gets the value <see cref="IPromptSessionConfiguration.Storage" /> has in a session that is created: how much its session storage holds in memory, the largest single file, and how long unused files are kept. The defaults are sensible for most uses.
-    /// </summary>
-    public PromptStorageSettings Storage { get; init; } = new();
-
-    /// <summary>
-    /// Describes the members for <see cref="object.ToString" />, with the API keys hidden, so they do not end up in a log or a failure message.
+    /// Describes the members for <see cref="object.ToString" />, with the API keys and the values of variables hidden, so they do not end up in a log or a failure message.
     /// </summary>
     /// <param name="builder">Receives the text.</param>
     /// <returns><see langword="true" />, since members were written.</returns>
@@ -139,17 +124,13 @@ public sealed record PromptEnvironment
         builder.Append(", CopilotConfigFolder = ").Append(CopilotConfigFolder);
         builder.Append(", CopilotApiKey = ").Append(CopilotApiKey is null ? string.Empty : "***");
         builder.Append(", LocalCommand = ").Append(LocalCommand);
-        builder.Append(", LocalSettings = ").Append(LocalSettings);
+        builder.Append(", LocalPrompts = ").Append(LocalPrompts);
+        builder.Append(", LocalServerCommands = ").Append(string.Join(", ", LocalServerCommands.Keys));
+        builder.Append(", ToolVariables = ").Append(string.Join(", ", ToolVariables.Keys));
+        builder.Append(", CommandVariables = ").Append(string.Join(", ", CommandVariables.Keys));
         builder.Append(", ImageGeneration = ").Append(ImageGeneration);
         builder.Append(", ToolProcesses = ").Append(ToolProcesses);
-        builder.Append(", Capability = ").Append(Capability);
-        builder.Append(", Effort = ").Append(Effort);
-        builder.Append(", IsShellAllowed = ").Append(IsShellAllowed);
-        builder.Append(", IsSystemAccessAllowed = ").Append(IsSystemAccessAllowed);
-        builder.Append(", IsWebAllowed = ").Append(IsWebAllowed);
-        builder.Append(", IsImageGenerationAllowed = ").Append(IsImageGenerationAllowed);
-        builder.Append(", Instructions = ").Append(Instructions);
-        builder.Append(", Storage = ").Append(Storage);
+        builder.Append(", FileToolCommand = ").Append(FileToolCommand);
         return true;
     }
 }

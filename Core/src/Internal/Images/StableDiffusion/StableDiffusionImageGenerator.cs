@@ -56,18 +56,18 @@ internal sealed class StableDiffusionImageGenerator(Uri baseUrl, PromptCapabilit
 
             if (!response.IsSuccessStatusCode)
             {
-                throw new InvalidOperationException(catalog.GetReason(text, response));
+                throw catalog.Refusal(text, response);
             }
 
             return Read(text);
         }
         catch (HttpRequestException exception) when (!cancellation.IsCancellationRequested)
         {
-            throw new InvalidOperationException($"The Stable Diffusion server at {baseUrl} could not be reached ({exception.Message}). Start it with its API turned on.");
+            throw exception.Unanswered($"The Stable Diffusion server at {baseUrl} could not be reached ({exception.Message}). Start it with its API turned on.");
         }
         catch (Exception exception) when ((exception is TaskCanceledException or JsonException or FormatException) && !cancellation.IsCancellationRequested)
         {
-            throw new InvalidOperationException($"The Stable Diffusion server could not be used: {exception.Message}");
+            throw exception.Unanswered($"The Stable Diffusion server could not be used: {exception.Message}");
         }
     }
 
@@ -80,7 +80,7 @@ internal sealed class StableDiffusionImageGenerator(Uri baseUrl, PromptCapabilit
 
         if (!document.RootElement.TryGetProperty("images", out JsonElement images) || images.ValueKind != JsonValueKind.Array || images.GetArrayLength() == 0)
         {
-            throw new InvalidOperationException("The Stable Diffusion server answered without any image.");
+            throw new PromptException("The Stable Diffusion server answered without any image.");
         }
 
         long[] seeds = [];

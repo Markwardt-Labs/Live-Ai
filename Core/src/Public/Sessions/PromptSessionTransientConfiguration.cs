@@ -1,12 +1,12 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// What an application plugs into an <see cref="IPromptSession" /> object, besides its stored <see cref="IPromptSessionConfiguration" />: code and connections that cannot be written to a file. None of it is stored, so a session that is loaded starts without them and the application sets them again. Like the configuration, they can be changed at any time and are taken together when the next prompt starts, and once the session is disposed every change throws <see cref="ObjectDisposedException" />.
+/// What an application plugs into an <see cref="IPromptSession" /> object, besides its stored <see cref="IPromptSessionConfiguration" />: code, connections and what is the application's own matter and not the user's. None of it is stored, so a session that is loaded starts without them and the application sets them again. Like the configuration, they can be changed at any time and are taken together when the next prompt starts, and once the session is disposed every change fails as <see cref="PromptFailureKind.Disposed" />.
 /// </summary>
 public interface IPromptSessionTransientConfiguration
 {
     /// <summary>
-    /// Gets the functions of the caller's that the AI can call, which can be added to, removed from and cleared. The names of the library's file tools (<c>list_directory</c>, <c>find_files</c>, <c>search_files</c>, <c>read_file</c>, <c>write_file</c>, <c>edit_file</c>, <c>delete_file</c>, <c>move_file</c>, <c>copy_file</c>) <c>shell</c> and <c>ask_user</c> are taken. The library serves them to the AI's tool on a local port, protected by a secret that only that tool gets. A name that is not 1 to 64 letters, digits, underscores and hyphens, is taken or is the name of another tool throws <see cref="ArgumentException" /> when it is added.
+    /// Gets the functions of the caller's that the AI can call, which can be added to, removed from and cleared. The names of the library's own tools, such as <c>read_file</c>, <c>shell</c> and <c>ask_user</c>, are taken. The library serves them to the AI's tool on a local port, protected by a secret that only that tool gets. A name that is not 1 to 64 letters, digits, underscores and hyphens, is taken or is the name of another tool, and an input schema that arguments cannot be checked against, throw <see cref="ArgumentException" /> when the tool is added. The process of the AI is started again only when a name, a description or a schema changed, not for another handler.
     /// </summary>
     IList<PromptTool> Tools { get; }
 
@@ -21,7 +21,17 @@ public interface IPromptSessionTransientConfiguration
     PromptAsker? Asker { get; set; }
 
     /// <summary>
-    /// Gets or sets the application's own web search, <see langword="null" /> by default. While it is set, every provider searches through it and the tool's own search is switched off: the AI is given <c>search_web</c>, backed by it, and an exception from it reaches the AI as the tool's error. Without it each provider uses the best search it has. <see cref="IPromptSessionConfiguration.IsWebAllowed" /> still decides whether the AI can search at all. Helpers use the same search, and a change applies from the next prompt, ending a kept process.
+    /// Gets or sets the application's own web search, <see langword="null" /> by default. While it is set, every provider searches through it and the tool's own search is switched off: the AI is given <c>search_web</c>, backed by it, and an exception from it reaches the AI as the tool's error. Without it each provider uses the best search it has. <see cref="IPromptSessionConfiguration.IsWebAllowed" /> still decides whether the AI can search at all. Helpers use the same search, and a change applies from the next prompt, ending a kept process when the search is set or cleared.
     /// </summary>
     IPromptSearch? Search { get; set; }
+
+    /// <summary>
+    /// Gets or sets instructions of the application's own for the AI, <see langword="null" /> by default, such as how its tools are to be used or how answers are shown; blank instructions mean none. They come before those of the user (<see cref="IPromptSessionConfiguration.Instructions" />), from which they are kept apart, so that a user who sees and edits theirs does not see these. They are followed like those: from the next prompt on, and by helpers and branches too.
+    /// </summary>
+    string? ApplicationInstructions { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the session reports what the AI does in detail, which is the default: the text as it is written (<see cref="PromptDeltaEvent" />), the reasoning (<see cref="PromptThinkingEvent" />), the tool calls with their results (<see cref="PromptToolCallEvent" />, <see cref="PromptToolResultEvent" />) and the live output of commands (<see cref="PromptToolOutputEvent" />). Turning it off saves processor time where the tool can leave the text out, for an application that only wants the messages; what was written of a message that is cut off is then missing where the tool does not tell of it. Everything else is reported as before, and the history keeps the tool calls. A change takes effect with the next prompt, and holds for helpers and branches too.
+    /// </summary>
+    bool IsDetailReported { get; set; }
 }

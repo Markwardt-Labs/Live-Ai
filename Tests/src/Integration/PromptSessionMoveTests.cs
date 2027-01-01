@@ -11,7 +11,7 @@ public sealed class PromptSessionMoveTests : IDisposable
         => System.Text.RegularExpressions.Regex.Replace(Path.GetFullPath(folder), "[^a-zA-Z0-9]", "-");
 
     private Prompter Subject()
-        => new(temp.Path) { Environment = new PromptEnvironment { ClaudeCommand = "/no/such/claude", ClaudeConfigFolder = temp.Combine("claude") } };
+        => new(temp.Path, environment: new PromptEnvironment { ClaudeCommand = "/no/such/claude", ClaudeConfigFolder = temp.Combine("claude") });
 
     private async Task<string> Started(Prompter prompter, string folder)
     {
@@ -37,7 +37,7 @@ public sealed class PromptSessionMoveTests : IDisposable
         string id = await Started(prompter, old);
         Directory.Move(old, moved);
 
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => prompter.Load(id));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => prompter.Load(id));
         await prompter.Move(id, moved);
 
         Assert.True(File.Exists(temp.Combine($"claude/projects/{Encoded(moved)}/tool-session.jsonl")));
@@ -54,7 +54,7 @@ public sealed class PromptSessionMoveTests : IDisposable
         Directory.CreateDirectory(folder);
         string id = await Started(prompter, folder);
 
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => prompter.Move(id, temp.Combine("missing")));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => prompter.Move(id, temp.Combine("missing")));
 
         Assert.Equal(folder, Assert.Single(await prompter.List()).WorkspacePath);
         Assert.False(Directory.Exists(temp.Combine($"claude/projects/{Encoded(temp.Combine("missing"))}")));
@@ -69,8 +69,7 @@ public sealed class PromptSessionMoveTests : IDisposable
         Directory.CreateDirectory(old);
         Directory.CreateDirectory(moved);
         string id;
-        prompter.Environment = prompter.Environment with { IsSystemAccessAllowed = true, IsShellAllowed = true, Instructions = "keep" };
-        await using (IPromptSession created = await prompter.Create(new ClaudeSetup { WorkspacePath = old }))
+        await using (IPromptSession created = await prompter.Create(new ClaudeSetup { WorkspacePath = old }, new PromptSessionOptions { IsSystemAccessAllowed = true, IsShellAllowed = true, Instructions = "keep" }))
         {
             id = created.Id;
         }

@@ -20,7 +20,9 @@ public sealed class PromptSetupTests
 
     public PromptSetupTests()
     {
-        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{id:N}"));
+        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => TestWorkspaces.Of(id));
+        store.SetupGet(mock => mock.Locks).Returns(new PromptSessionLocks(null));
+        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions([], true));
         libraryTools.SetupGet(mock => mock.Names).Returns(["read_file"]);
         engine.SetupGet(mock => mock.Identifier).Returns("Fake");
         provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptModelSelection { Model = TestModels.Model, Settings = new Dictionary<string, string> { ["effort"] = "medium" } });
@@ -30,8 +32,10 @@ public sealed class PromptSetupTests
         libraryTools.Setup(mock => mock.CreateShell(It.IsAny<string>(), It.IsAny<IPromptTasks>())).Returns(() => Tool("shell"));
         libraryTools.Setup(mock => mock.Create(It.IsAny<IStore>())).Returns(() => [Tool("read_file")]);
         engine.Setup(mock => mock.CreateStart(It.IsAny<PromptEngineStart>())).Returns(new ProcessStartInfo("tool"));
+        engine.Setup(mock => mock.ReadHistory(It.IsAny<string>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns(() => Newest([Entry()]));
+        engine.Setup(mock => mock.Materialize(It.IsAny<PromptEngineStart>(), It.IsAny<CancellationToken>())).ReturnsAsync((PromptEngineStart start, CancellationToken _) => new PromptBranch { ForkedFrom = start.ForkedFrom, ForkedAt = start.ForkedAt });
         engine.Setup(mock => mock.CreatePersistentStart(It.IsAny<PromptEngineStart>())).Returns(new ProcessStartInfo("tool"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(() => Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(() => Server().Object);
         runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events());
         runner.Setup(mock => mock.Open(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<PromptEngineStart>())).Returns(process.Object);
         process.SetupGet(mock => mock.IsRunning).Returns(true);
@@ -61,7 +65,7 @@ public sealed class PromptSetupTests
         => new() { Kind = kind, Text = text };
 
     private PromptTool Tool(string name)
-        => new() { Name = name, Description = name, InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult("ok") };
+        => new() { Name = name, Description = name, InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult<PromptToolResult>("ok") };
 
     private Mock<IPromptToolServer> Server()
     {
@@ -112,7 +116,7 @@ public sealed class PromptSetupTests
         await session.Request("go");
 
         engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.Instructions.EndsWith("Be brief.") && start.Servers.Any(server => server.Name == "db") && start.ApiKey == null && start.Schema == null && start.OffersOnlyRespond())), Times.Once);
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Instructions == "Be brief."), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Instructions == "Be brief." && link.Unfinished != null), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
@@ -162,7 +166,7 @@ public sealed class PromptSetupTests
 
         await session.Request("go");
 
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(record => record.AiSessionId == "own" && record.ForkedFrom == null), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(record => record.AiSessionId == "own" && record.ForkedFrom == null && record.Unfinished != null), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -172,7 +176,7 @@ public sealed class PromptSetupTests
         engine.Setup(mock => mock.Branch(It.Is<PromptEngineStart>(start => start.AiSessionId == "origin"), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { AiSessionId = "copy" });
         Mock<IPromptSession> opened = new();
         PromptSessionLink? stored = null;
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "key")).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _) =>
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _) =>
         {
             stored = record;
             return opened.Object;
@@ -206,19 +210,19 @@ public sealed class PromptSetupTests
             throw new IOException("disk full");
         });
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Fork());
+        await Assert.ThrowsAsync<PromptException>(() => session.Fork());
 
         Assert.NotNull(attempted);
         Assert.False(Directory.Exists(attempted));
     }
 
     [Fact]
-    public async Task Fork_WhenTheToolBranchesByItself_RemembersTheOriginalForTheFirstPrompt()
+    public async Task Fork_WhenNoCopyCouldBeMade_RemembersTheOriginalForTheFirstPrompt()
     {
         PromptSession session = Session(Record(builder => builder.AiSessionId = "origin"));
         engine.Setup(mock => mock.Branch(It.Is<PromptEngineStart>(start => start.AiSessionId == "origin"), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
         PromptSessionLink? stored = null;
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _) =>
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _) =>
         {
             stored = record;
             return OpenedSession();
@@ -236,7 +240,7 @@ public sealed class PromptSetupTests
     {
         PromptSession session = Session();
         PromptSessionLink? stored = null;
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _) =>
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns((PromptSessionLink record, IPromptToolService _, IPromptEngine _, string? _, IPromptSessionLock? _, PromptEnvironment? _) =>
         {
             stored = record;
             return OpenedSession();
@@ -256,7 +260,7 @@ public sealed class PromptSetupTests
         PromptSession session = Session(Record(builder => builder.AiSessionId = "origin"));
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("disk full"));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Fork());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Fork());
 
         Assert.Contains("disk full", exception.Message);
     }
@@ -279,8 +283,8 @@ public sealed class PromptSetupTests
     [Fact]
     public async Task History_ReadsTheProvidersConversationOfTheSessionOrItsOriginalNewestFirst()
     {
-        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<CancellationToken>())).Returns(() => Newest(ThreeEntries()));
-        engine.Setup(mock => mock.ReadHistory("origin", It.IsAny<CancellationToken>())).Returns(() => Newest(ThreeEntries()));
+        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns(() => Newest(ThreeEntries()));
+        engine.Setup(mock => mock.ReadHistory("origin", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns(() => Newest(ThreeEntries()));
 
         Assert.Equal(["three", "two", "one"], (await Session(Record(builder => builder.AiSessionId = "own")).GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text));
         Assert.Equal(["three", "two", "one"], (await Session(Record(builder => builder.ForkedFrom = "origin")).GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text));
@@ -295,7 +299,7 @@ public sealed class PromptSetupTests
     [InlineData(10, new[] { "three", "two", "one" })]
     public async Task History_WithACount_ReturnsOnlyTheNewestEntries(int count, string[] expected)
     {
-        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<CancellationToken>())).Returns(() => Newest(ThreeEntries()));
+        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns(() => Newest(ThreeEntries()));
 
         Assert.Equal(expected, (await Session(Record(builder => builder.AiSessionId = "own")).GetHistory().Take(count).ToListAsync()).Select(entry => entry.Text));
     }
@@ -304,7 +308,7 @@ public sealed class PromptSetupTests
     public async Task History_ReadsNoMoreOfTheConversationThanItNeeds()
     {
         int read = 0;
-        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<CancellationToken>())).Returns(() => Counted(ThreeEntries(), () => read++));
+        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns(() => Counted(ThreeEntries(), () => read++));
 
         await Session(Record(builder => builder.AiSessionId = "own")).GetHistory().Take(1).ToListAsync();
 
@@ -314,24 +318,24 @@ public sealed class PromptSetupTests
     [Fact]
     public async Task History_Before_ContinuesWithTheEntriesOlderThanTheOneGiven()
     {
-        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<CancellationToken>())).Returns(() => Newest(ThreeEntries()));
+        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns((string _, PromptHistoryPoint? before, CancellationToken _) => Newest([.. ThreeEntries().Where(entry => entry.Point.IsBefore(before))]));
         PromptSession session = Session(Record(builder => builder.AiSessionId = "own"));
 
         IReadOnlyList<PromptHistoryEntry> page = await session.GetHistory().Take(1).ToListAsync();
-        IReadOnlyList<PromptHistoryEntry> next = await session.GetHistory().OlderThan(page[^1].Point).Take(1).ToListAsync();
-        IReadOnlyList<PromptHistoryEntry> last = await session.GetHistory().OlderThan(next[^1].Point).Take(5).ToListAsync();
+        IReadOnlyList<PromptHistoryEntry> next = await session.GetHistory(page[^1].Point).Take(1).ToListAsync();
+        IReadOnlyList<PromptHistoryEntry> last = await session.GetHistory(next[^1].Point).Take(5).ToListAsync();
 
         Assert.Equal(["three"], page.Select(entry => entry.Text));
         Assert.Equal(["two"], next.Select(entry => entry.Text));
         Assert.Equal(["one"], last.Select(entry => entry.Text));
-        Assert.Empty(await session.GetHistory().OlderThan(last[^1].Point).Take(5).ToListAsync());
+        Assert.Empty(await session.GetHistory(last[^1].Point).Take(5).ToListAsync());
     }
 
     [Fact]
     public async Task History_After_ReturnsOnlyTheEntriesNewerThanTheOneGivenAndReadsNoFurther()
     {
         int read = 0;
-        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<CancellationToken>())).Returns(() => Counted(ThreeEntries(), () => read++));
+        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns(() => Counted(ThreeEntries(), () => read++));
         PromptSession session = Session(Record(builder => builder.AiSessionId = "own"));
 
         IReadOnlyList<PromptHistoryEntry> news = await session.GetHistory().NewerThan(new PromptHistoryPoint(0)).Take(10).ToListAsync();
@@ -345,19 +349,19 @@ public sealed class PromptSetupTests
     public async Task History_ComparesEntriesOfOneRecordByTheirIndex()
     {
         PromptHistoryEntry[] entries = [Entry("a", 5, 0), Entry("b", 5, 1), Entry("c", 5, 2)];
-        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<CancellationToken>())).Returns(() => Newest(entries));
+        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns((string _, PromptHistoryPoint? before, CancellationToken _) => Newest([.. entries.Where(entry => entry.Point.IsBefore(before))]));
         PromptSession session = Session(Record(builder => builder.AiSessionId = "own"));
 
-        Assert.Equal(["a"], (await session.GetHistory().OlderThan(entries[1].Point).Take(10).ToListAsync()).Select(entry => entry.Text));
+        Assert.Equal(["a"], (await session.GetHistory(entries[1].Point).Take(10).ToListAsync()).Select(entry => entry.Text));
         Assert.Equal(["c"], (await session.GetHistory().NewerThan(entries[1].Point).Take(10).ToListAsync()).Select(entry => entry.Text));
     }
 
     [Fact]
     public async Task History_WhenTheFileCannotBeRead_FailsWithASessionError()
     {
-        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<CancellationToken>())).Returns(() => Broken());
+        engine.Setup(mock => mock.ReadHistory("own", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns(() => Broken());
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => Session(Record(builder => builder.AiSessionId = "own")).GetHistory().Take(100).ToListAsync().AsTask());
+        await Assert.ThrowsAsync<PromptException>(() => Session(Record(builder => builder.AiSessionId = "own")).GetHistory().Take(100).ToListAsync().AsTask());
     }
 
     private async IAsyncEnumerable<PromptHistoryEntry> Counted(PromptHistoryEntry[] oldestFirst, Action onRead)
@@ -408,7 +412,7 @@ public sealed class PromptSetupTests
         PromptSession session = Session();
         await session.DisposeAsync();
 
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Interrupt());
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => session.Interrupt());
     }
 
     [Fact]
@@ -477,7 +481,7 @@ public sealed class PromptSetupTests
         PromptSession session = Session();
         process.Setup(mock => mock.Compact(It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Failed, "Not enough messages to compact")));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Compact());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Compact());
 
         Assert.Equal("Not enough messages to compact", exception.Message);
         process.Verify(mock => mock.DisposeAsync(), Times.Never);
@@ -502,8 +506,8 @@ public sealed class PromptSetupTests
         engine.SetupGet(mock => mock.CanPersist).Returns(false);
         PromptSession session = Session();
 
-        await Assert.ThrowsAsync<NotSupportedException>(() => session.Compact());
-        await Assert.ThrowsAsync<NotSupportedException>(() => session.GetContext());
+        await PromptAssert.Fails(PromptFailureKind.Unsupported, () => session.Compact());
+        await PromptAssert.Fails(PromptFailureKind.Unsupported, () => session.GetContext());
     }
 
     [Fact]
@@ -512,8 +516,8 @@ public sealed class PromptSetupTests
         PromptSession session = Session();
         await session.DisposeAsync();
 
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Compact());
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.GetContext());
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => session.Compact());
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => session.GetContext());
     }
 
     [Fact]
@@ -524,9 +528,9 @@ public sealed class PromptSetupTests
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), entry.Point, It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin", ForkedAt = "message" });
         Mock<IPromptSession> opened = new();
         opened.SetupGet(mock => mock.Configuration).Returns(new PromptSessionSettings(Record(), []));
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(opened.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(opened.Object);
 
-        IPromptSession fork = await session.Fork(entry);
+        IPromptSession fork = await session.Fork(new PromptForkOptions { At = entry.Point });
 
         Assert.Same(opened.Object, fork);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.AiSessionId == null && link.ForkedFrom == "origin" && link.ForkedAt == "message"), It.IsAny<CancellationToken>()), Times.Once);
@@ -537,7 +541,7 @@ public sealed class PromptSetupTests
     {
         PromptSession session = Session();
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Fork(Entry()));
+        await Assert.ThrowsAsync<PromptException>(() => session.Fork(new PromptForkOptions { At = Entry().Point }));
         engine.Verify(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -550,10 +554,10 @@ public sealed class PromptSetupTests
         PromptHistoryEntry entry = Entry();
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), entry.Point, It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { AiSessionId = "earlier" });
 
-        await session.Rewind(entry);
+        await session.Rewind(entry.Point);
         await session.Request("two");
 
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.AiSessionId == "earlier" && link.ForkedFrom == null), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.AiSessionId == "earlier" && link.ForkedFrom == null), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
         runner.Verify(mock => mock.Open(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.Is<PromptEngineStart>(start => start.AiSessionId == "earlier")), Times.Once);
         process.Verify(mock => mock.Stop(), Times.Once);
     }
@@ -570,7 +574,7 @@ public sealed class PromptSetupTests
         await session.Request("two");
 
         engine.Verify(mock => mock.MoveSession("old", folder.Path, It.IsAny<CancellationToken>()), Times.Once);
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.AiSessionId == "old" && link.WorkingFolder == folder.Path && link.WorkspacePath == folder.Path), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.AiSessionId == "old" && link.WorkingFolder == folder.Path && link.WorkspacePath == folder.Path), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
         Assert.Equal(folder.Path, session.WorkspacePath);
         runner.Verify(mock => mock.Open(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.Is<PromptEngineStart>(start => start.WorkingFolder == folder.Path && start.AiSessionId == "old")), Times.Once);
         process.Verify(mock => mock.Stop(), Times.Once);
@@ -593,7 +597,7 @@ public sealed class PromptSetupTests
         using TempFolder folder = new();
         PromptSessionRecord record = Record(builder => builder.AiSessionId = "old") with { WorkingFolder = folder.Path, WorkspacePath = folder.Path };
         PromptSession session = Session(record);
-        string scratch = Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{record.Id:N}");
+        string scratch = TestWorkspaces.Of(record.Id);
 
         try
         {
@@ -643,7 +647,7 @@ public sealed class PromptSetupTests
     {
         using TempFolder automatic = new();
         PromptSessionRecord record = Record(builder => builder.AiSessionId = "old") with { WorkingFolder = Path.Combine(Path.GetTempPath(), "x"), WorkspacePath = null };
-        record = record with { WorkingFolder = Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{record.Id:N}") };
+        record = record with { WorkingFolder = TestWorkspaces.Of(record.Id) };
         Directory.CreateDirectory(record.WorkingFolder);
         await File.WriteAllTextAsync(Path.Combine(record.WorkingFolder, "kept.txt"), "x");
         PromptSession session = Session(record);
@@ -689,7 +693,7 @@ public sealed class PromptSetupTests
     {
         PromptSession session = Session(Record(builder => builder.AiSessionId = "old"));
 
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => session.Move(Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}")));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => session.Move(Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}")));
 
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.Equal("/work", session.WorkspacePath);
@@ -700,9 +704,9 @@ public sealed class PromptSetupTests
     {
         using TempFolder folder = new();
         PromptSession session = Session(Record(builder => builder.AiSessionId = "old"));
-        engine.Setup(mock => mock.MoveSession("old", folder.Path, It.IsAny<CancellationToken>())).ThrowsAsync(new PromptSessionException("gone"));
+        engine.Setup(mock => mock.MoveSession("old", folder.Path, It.IsAny<CancellationToken>())).ThrowsAsync(new PromptException("gone"));
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Move(folder.Path));
+        await Assert.ThrowsAsync<PromptException>(() => session.Move(folder.Path));
 
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.Equal("/work", session.WorkspacePath);
@@ -714,10 +718,10 @@ public sealed class PromptSetupTests
         using TempFolder given = new();
         PromptSessionRecord record = Record(builder => builder.AiSessionId = "old") with { WorkingFolder = given.Path, WorkspacePath = given.Path };
         PromptSession session = Session(record);
-        string automatic = Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{record.Id:N}");
-        engine.Setup(mock => mock.MoveSession("old", automatic, It.IsAny<CancellationToken>())).ThrowsAsync(new PromptSessionException("gone"));
+        string automatic = TestWorkspaces.Of(record.Id);
+        engine.Setup(mock => mock.MoveSession("old", automatic, It.IsAny<CancellationToken>())).ThrowsAsync(new PromptException("gone"));
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Move(null));
+        await Assert.ThrowsAsync<PromptException>(() => session.Move(null));
 
         Assert.False(Directory.Exists(automatic));
         Assert.Equal(given.Path, session.WorkspacePath);
@@ -729,10 +733,10 @@ public sealed class PromptSetupTests
         using TempFolder given = new();
         PromptSessionRecord record = Record(builder => builder.AiSessionId = "old") with { WorkingFolder = given.Path, WorkspacePath = given.Path };
         PromptSession session = Session(record);
-        string automatic = Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{record.Id:N}");
+        string automatic = TestWorkspaces.Of(record.Id);
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Returns(Task.FromException(new IOException("disk full")));
 
-        await Assert.ThrowsAsync<IOException>(() => session.Move(null));
+        await PromptAssert.Fails(PromptFailureKind.Unknown, () => session.Move(null));
 
         Assert.Equal(given.Path, session.WorkspacePath);
         Assert.False(Directory.Exists(automatic));
@@ -745,7 +749,7 @@ public sealed class PromptSetupTests
         PromptSession session = Session();
         await session.DisposeAsync();
 
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Move(null));
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => session.Move(null));
     }
 
     [Fact]
@@ -756,7 +760,7 @@ public sealed class PromptSetupTests
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), entry.Point, It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { AiSessionId = "earlier" });
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Returns(Task.FromException(new IOException("disk full")));
 
-        await Assert.ThrowsAsync<IOException>(() => session.Rewind(entry));
+        await PromptAssert.Fails(PromptFailureKind.Unknown, () => session.Rewind(entry.Point));
         await session.Request("again");
 
         engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.AiSessionId == "origin")), Times.Once);
@@ -764,12 +768,12 @@ public sealed class PromptSetupTests
     }
 
     [Fact]
-    public async Task Rewind_ToAPointOfALazyBranch_StoresTheOriginAndThePoint()
+    public async Task Rewind_WhenNoCopyCouldBeMade_StoresTheOriginAndThePoint()
     {
         PromptSession session = Session(Record(builder => builder.AiSessionId = "origin"));
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin", ForkedAt = "message" });
 
-        await session.Rewind(Entry());
+        await session.Rewind(Entry().Point);
 
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.AiSessionId == null && link.ForkedFrom == "origin" && link.ForkedAt == "message"), It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -779,10 +783,9 @@ public sealed class PromptSetupTests
     {
         PromptSession session = Session();
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Rewind(Entry()));
-        await Assert.ThrowsAsync<ArgumentNullException>(() => session.Rewind(null!));
+        await Assert.ThrowsAsync<PromptException>(() => session.Rewind(Entry().Point));
         await session.DisposeAsync();
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Rewind(Entry()));
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => session.Rewind(Entry().Point));
     }
 
 }

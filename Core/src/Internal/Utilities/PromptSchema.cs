@@ -1,15 +1,15 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// Checks structured answers against a JSON Schema, for the keywords the library's schemas use: <c>type</c> (also a list), <c>properties</c>, <c>required</c>, <c>additionalProperties</c> (also a schema), <c>items</c>, <c>enum</c>, <c>const</c>, <c>anyOf</c>, <c>oneOf</c>, <c>allOf</c>, <c>not</c> and <c>$ref</c> within the schema. Other keywords, such as ranges, patterns and formats, are not checked.
+/// Checks structured answers and the arguments of tools against a JSON Schema, for the keywords the library's schemas use: <c>type</c> (also a list), <c>properties</c>, <c>required</c>, <c>additionalProperties</c> (also a schema), <c>items</c>, <c>enum</c>, <c>const</c>, <c>anyOf</c>, <c>oneOf</c>, <c>allOf</c>, <c>not</c>, <c>$ref</c> within the schema, and the limits of numbers (<c>minimum</c>, <c>maximum</c> and their exclusive forms), texts (<c>minLength</c>, <c>maxLength</c>) and lists (<c>minItems</c>, <c>maxItems</c>). Other keywords, such as patterns and formats, are not checked.
 /// </summary>
 internal interface IPromptSchema
 {
     /// <summary>
-    /// Refuses a schema that an answer could not be checked against.
+    /// Refuses a schema that nothing could be checked against.
     /// </summary>
     /// <param name="schema">The schema.</param>
-    /// <exception cref="ArgumentException">A <c>$ref</c> leads nowhere within the schema, or only back to itself.</exception>
+    /// <exception cref="ArgumentException">A keyword that is checked has a value it cannot have, or a <c>$ref</c> leads nowhere within the schema, or only back to itself.</exception>
     void Check(JsonElement schema);
 
     /// <summary>
@@ -21,11 +21,28 @@ internal interface IPromptSchema
     (string Answer, string? Problem) Read(JsonElement schema, string? answer);
 
     /// <summary>
+    /// Reads the arguments of a tool call. Names of properties and values of enumerations that are only written in another case are taken as the schema writes them, and a <c>null</c> as in <see cref="Read" />.
+    /// </summary>
+    /// <param name="schema">The input schema of the tool, which passed <see cref="Check" />.</param>
+    /// <param name="arguments">The arguments, an object.</param>
+    /// <returns>The arguments, changed only in that, and what is wrong with them, or <see langword="null" /> when nothing is.</returns>
+    (JsonElement Arguments, string? Problem) ReadArguments(JsonElement schema, JsonElement arguments);
+
+    /// <summary>
     /// Takes a code fence or text around the JSON object of a reply away, for an AI that was only asked for JSON.
     /// </summary>
     /// <param name="reply">The reply.</param>
     /// <returns>The JSON object, or the reply as it is when it is JSON already or holds no object.</returns>
     string Bare(string reply);
+
+    /// <summary>
+    /// Narrows texts of a schema to certain values.
+    /// </summary>
+    /// <param name="schema">The schema, which passed <see cref="Check" />.</param>
+    /// <param name="allowed">The values allowed for each property, which is named by its path: names separated by dots, where a list stands for each of its entries, and an empty path for the value itself.</param>
+    /// <returns>The narrowed schema.</returns>
+    /// <exception cref="ArgumentException">A path leads to no property of the schema, or no value is given for it.</exception>
+    JsonElement Narrow(JsonElement schema, IReadOnlyDictionary<string, IReadOnlyList<string>> allowed);
 }
 
 /// <inheritdoc />
@@ -36,6 +53,8 @@ internal sealed class PromptSchema : IPromptSchema
     private readonly string[] single = ["items", "additionalProperties", "not"];
 
     private readonly string[] lists = ["allOf", "anyOf", "oneOf", "prefixItems"];
+
+    private readonly string[] limits = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems"];
 
     private readonly string[] maps = ["properties", "patternProperties", "$defs", "definitions"];
 
@@ -53,6 +72,7 @@ internal sealed class PromptSchema : IPromptSchema
                 continue;
             }
 
+            Shape(next.Pointer, next.Node);
             Follow(schema, next.Pointer, next.Node, [], done);
 
             foreach ((string pointer, JsonElement child) in Children(next.Pointer, next.Node))
@@ -64,6 +84,17 @@ internal sealed class PromptSchema : IPromptSchema
 
     /// <inheritdoc />
     public (string Answer, string? Problem) Read(JsonElement schema, string? answer)
+        => Read(schema, answer, false);
+
+    /// <inheritdoc />
+    public (JsonElement Arguments, string? Problem) ReadArguments(JsonElement schema, JsonElement arguments)
+    {
+        string given = arguments.GetRawText();
+        (string read, string? problem) = Read(schema, given, true);
+        return (ReferenceEquals(read, given) ? arguments : JsonElement.Parse(read), problem);
+    }
+
+    private (string Answer, string? Problem) Read(JsonElement schema, string? answer, bool isCaseIgnored)
     {
         if (string.IsNullOrWhiteSpace(answer))
         {
@@ -86,10 +117,18 @@ internal sealed class PromptSchema : IPromptSchema
             JsonElement value = document.RootElement;
             JsonNode? node = JsonNode.Parse(answer);
 
-            if (Prune(schema, [schema], node))
+            try
             {
-                answer = node!.ToJsonString();
-                value = JsonSerializer.SerializeToElement(node);
+                if (Prune(schema, [schema], node, isCaseIgnored))
+                {
+                    answer = node!.ToJsonString();
+                    value = PromptJson.Element(node);
+                }
+            }
+            catch (ArgumentException exception)
+            {
+                // An object node cannot hold the same name twice.
+                return (answer, $"A property is given twice: {exception.Message}");
             }
 
             List<string> errors = [];
@@ -134,6 +173,73 @@ internal sealed class PromptSchema : IPromptSchema
         return found ?? reply;
     }
 
+    /// <inheritdoc />
+    public JsonElement Narrow(JsonElement schema, IReadOnlyDictionary<string, IReadOnlyList<string>> allowed)
+    {
+        JsonNode root = JsonNode.Parse(schema.GetRawText())!;
+
+        foreach ((string path, IReadOnlyList<string> values) in allowed)
+        {
+            if (values is not { Count: > 0 })
+            {
+                throw new ArgumentException($"No value is allowed for '{path}'.", nameof(allowed));
+            }
+
+            if (root is not JsonObject top || !Narrow(schema, top, path.Length == 0 ? [] : path.Split('.'), values))
+            {
+                throw new ArgumentException($"The schema has no property '{path}'.", nameof(allowed));
+            }
+        }
+
+        return JsonElement.Parse(root.ToJsonString());
+    }
+
+    private bool Narrow(JsonElement root, JsonObject node, ReadOnlySpan<string> path, IReadOnlyList<string> values)
+    {
+        // What a reference leads to is also used elsewhere, so this place gets a copy of its own.
+        for (int depth = 0; depth < 32 && node["$ref"]?.GetValue<string>() is { } reference && Resolve(root, reference) is { ValueKind: JsonValueKind.Object } target; depth++)
+        {
+            node.Remove("$ref");
+
+            foreach ((string name, JsonNode? member) in JsonObject.Create(target)!.ToArray())
+            {
+                if (!node.ContainsKey(name))
+                {
+                    node[name] = member?.DeepClone();
+                }
+            }
+        }
+
+        bool found = false;
+
+        foreach (string keyword in (string[])["anyOf", "oneOf", "allOf"])
+        {
+            foreach (JsonObject part in (node[keyword] as JsonArray)?.OfType<JsonObject>().Where(part => part["type"] is not JsonValue only || only.GetValue<string>() != "null") ?? [])
+            {
+                found |= Narrow(root, part, path, values);
+            }
+        }
+
+        if (found)
+        {
+            return true;
+        }
+
+        if (node["items"] is JsonObject items)
+        {
+            return Narrow(root, items, path, values);
+        }
+
+        if (path.Length > 0)
+        {
+            return node["properties"] is JsonObject properties && properties[path[0]] is JsonObject property && Narrow(root, property, path[1..], values);
+        }
+
+        bool isNullable = node["type"] is JsonArray types && types.Any(type => type?.GetValue<string>() == "null");
+        node["enum"] = new JsonArray([.. values.Select(value => (JsonNode?)JsonValue.Create(value)), .. isNullable ? (JsonNode?[])[null] : []]);
+        return true;
+    }
+
     private bool IsJson(string text)
     {
         try
@@ -173,6 +279,34 @@ internal sealed class PromptSchema : IPromptSchema
             }
         }
     }
+
+    private void Shape(string pointer, JsonElement node)
+    {
+        foreach (JsonProperty keyword in node.EnumerateObject())
+        {
+            JsonValueKind kind = keyword.Value.ValueKind;
+            bool fits = keyword.Name switch
+            {
+                "type" => kind == JsonValueKind.String || IsTexts(keyword.Value),
+                "required" => IsTexts(keyword.Value),
+                "enum" or "allOf" or "anyOf" or "oneOf" or "prefixItems" => kind == JsonValueKind.Array,
+                "properties" or "patternProperties" or "$defs" or "definitions" => kind == JsonValueKind.Object,
+                "$ref" => kind == JsonValueKind.String,
+                _ when limits.Contains(keyword.Name) => kind == JsonValueKind.Number,
+                "items" => kind is JsonValueKind.Object or JsonValueKind.Array or JsonValueKind.True or JsonValueKind.False,
+                "additionalProperties" or "not" => kind is JsonValueKind.Object or JsonValueKind.True or JsonValueKind.False,
+                _ => true
+            };
+
+            if (!fits)
+            {
+                throw new ArgumentException($"The schema cannot be checked: '{keyword.Name}' at {pointer} has a value that keyword cannot have.", "schema");
+            }
+        }
+    }
+
+    private bool IsTexts(JsonElement value)
+        => value.ValueKind == JsonValueKind.Array && value.EnumerateArray().All(entry => entry.ValueKind == JsonValueKind.String);
 
     // Goes along what applies to the same value, where coming back to a schema on the way would never end.
     private void Follow(JsonElement root, string pointer, JsonElement node, HashSet<string> way, HashSet<string> done)
@@ -273,6 +407,7 @@ internal sealed class PromptSchema : IPromptSchema
             errors.Add($"{path}: has to be one of {string.Join(", ", choices.EnumerateArray().Select(choice => choice.GetRawText()))}.");
         }
 
+        Limits(schema, value, path, errors);
         Combined(root, schema, value, path, errors);
 
         if (value.ValueKind == JsonValueKind.Object)
@@ -282,6 +417,45 @@ internal sealed class PromptSchema : IPromptSchema
         else if (value.ValueKind == JsonValueKind.Array)
         {
             Elements(root, schema, value, path, errors);
+        }
+    }
+
+    private void Limits(JsonElement schema, JsonElement value, string path, List<string> errors)
+    {
+        (string Least, string Most, string Unit, double Size)? measured = value.ValueKind switch
+        {
+            JsonValueKind.Number => ("minimum", "maximum", string.Empty, value.GetDouble()),
+            JsonValueKind.String => ("minLength", "maxLength", " characters long", value.GetString()!.EnumerateRunes().Count()),
+            JsonValueKind.Array => ("minItems", "maxItems", " entries long", value.GetArrayLength()),
+            _ => null
+        };
+
+        if (measured is not { } measure)
+        {
+            return;
+        }
+
+        if (schema.TryGetProperty(measure.Least, out JsonElement least) && measure.Size < least.GetDouble())
+        {
+            errors.Add($"{path}: has to be at least {least.GetRawText()}{measure.Unit}.");
+        }
+
+        if (schema.TryGetProperty(measure.Most, out JsonElement most) && measure.Size > most.GetDouble())
+        {
+            errors.Add($"{path}: has to be at most {most.GetRawText()}{measure.Unit}.");
+        }
+
+        if (value.ValueKind == JsonValueKind.Number)
+        {
+            if (schema.TryGetProperty("exclusiveMinimum", out JsonElement above) && measure.Size <= above.GetDouble())
+            {
+                errors.Add($"{path}: has to be more than {above.GetRawText()}.");
+            }
+
+            if (schema.TryGetProperty("exclusiveMaximum", out JsonElement below) && measure.Size >= below.GetDouble())
+            {
+                errors.Add($"{path}: has to be less than {below.GetRawText()}.");
+            }
         }
     }
 
@@ -433,10 +607,55 @@ internal sealed class PromptSchema : IPromptSchema
         }
     }
 
-    private bool Prune(JsonElement root, IReadOnlyList<JsonElement> schemas, JsonNode? value)
+    // The names a schema gives the properties of an object, and the values of its enumerations, where what was given differs only in case.
+    private bool Respell(List<JsonElement> views, JsonNode? value)
+    {
+        bool changed = false;
+
+        if (value is JsonObject map)
+        {
+            string[] declared = [.. views.Where(view => view.TryGetProperty("properties", out JsonElement properties) && properties.ValueKind == JsonValueKind.Object).SelectMany(view => view.GetProperty("properties").EnumerateObject()).Select(property => property.Name).Distinct(StringComparer.Ordinal)];
+
+            foreach ((string name, JsonNode? member) in map.ToArray())
+            {
+                if (!declared.Contains(name, StringComparer.Ordinal) && declared.FirstOrDefault(other => other.Equals(name, StringComparison.OrdinalIgnoreCase)) is { } meant && !map.ContainsKey(meant))
+                {
+                    map.Remove(name);
+                    map[meant] = member;
+                    changed = true;
+                }
+            }
+        }
+        else if (value is JsonValue text && text.TryGetValue(out string? given) && value.Parent is not null)
+        {
+            string[] choices = [.. views.Where(view => view.TryGetProperty("enum", out JsonElement _)).SelectMany(view => view.GetProperty("enum").EnumerateArray()).Where(choice => choice.ValueKind == JsonValueKind.String).Select(choice => choice.GetString()!)];
+
+            if (!choices.Contains(given, StringComparer.Ordinal) && choices.FirstOrDefault(choice => choice.Equals(given, StringComparison.OrdinalIgnoreCase)) is { } meant)
+            {
+                Replace(value, meant);
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    private void Replace(JsonNode value, string text)
+    {
+        if (value.Parent is JsonArray list)
+        {
+            list[value.GetElementIndex()] = text;
+        }
+        else
+        {
+            value.Parent![value.GetPropertyName()] = text;
+        }
+    }
+
+    private bool Prune(JsonElement root, IReadOnlyList<JsonElement> schemas, JsonNode? value, bool isCaseIgnored)
     {
         List<JsonElement> views = [.. schemas.SelectMany(schema => Views(root, schema))];
-        bool changed = false;
+        bool changed = isCaseIgnored && Respell(views, value);
 
         if (value is JsonObject map)
         {
@@ -454,14 +673,14 @@ internal sealed class PromptSchema : IPromptSchema
 
                 bool required = views.Any(view => view.TryGetProperty("required", out JsonElement names) && names.ValueKind == JsonValueKind.Array && names.EnumerateArray().Any(entry => entry.GetString() == name));
 
-                if (member is null && !required && declared.Count > 0 && declared.All(property => Errors(root, property, JsonSerializer.SerializeToElement(member), name).Count > 0))
+                if (member is null && !required && declared.Count > 0 && declared.All(property => Errors(root, property, PromptJson.Element(member), name).Count > 0))
                 {
                     map.Remove(name);
                     changed = true;
                 }
                 else if (declared.Count > 0)
                 {
-                    changed |= Prune(root, declared, member);
+                    changed |= Prune(root, declared, member, isCaseIgnored);
                 }
             }
         }
@@ -477,9 +696,9 @@ internal sealed class PromptSchema : IPromptSchema
                 }
             }
 
-            foreach (JsonNode? element in list)
+            foreach (JsonNode? element in list.ToArray())
             {
-                changed |= items.Count > 0 && Prune(root, items, element);
+                changed |= items.Count > 0 && Prune(root, items, element, isCaseIgnored);
             }
         }
 

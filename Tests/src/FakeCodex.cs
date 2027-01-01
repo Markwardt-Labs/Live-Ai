@@ -51,6 +51,9 @@ public sealed class FakeCodex(TempFolder temp)
                 echo "$forks" > "$PWD/fork-count"
                 : > "$CODEX_HOME/sessions/2026/01/01/rollout-2026-01-01T00-00-00-codex-fork-$forks.jsonl"
                 echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"codex-fork-$forks\"}}}";;
+              *'"method":"thread/delete"'*)
+                rm -f "$CODEX_HOME"/sessions/2026/01/01/rollout-*-"$tid".jsonl
+                echo "{\"id\":$id,\"result\":{}}";;
               *'"method":"thread/inject_items"'*) echo "{\"id\":$id,\"result\":{}}";;
               *'"method":"thread/compact/start"'*)
                 echo "{\"id\":$id,\"result\":{}}"

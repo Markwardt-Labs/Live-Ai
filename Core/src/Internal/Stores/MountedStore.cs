@@ -5,9 +5,14 @@ namespace Markwardt.LiveAi;
 /// </summary>
 /// <param name="workspace">The store that relative paths outside every mount are relative to, or <see langword="null" /> for none.</param>
 /// <param name="mounts">The mounted stores by their relative paths, separated by <c>/</c>.</param>
-internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string, IStore> mounts) : IStore
+internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string, IStore> mounts) : IStore, IPathIdentity, IElsewhere
 {
     private readonly string[] paths = [.. mounts.Keys.OrderByDescending(key => key.Length)];
+
+    /// <summary>
+    /// Gets a value indicating whether only the mounts can be changed.
+    /// </summary>
+    public bool HasReadOnlyWorkspace => workspace is ReadOnlyStore;
 
     /// <inheritdoc />
     public async IAsyncEnumerable<StoreEntry> List(string directory, bool recursive = false, [EnumeratorCancellation] CancellationToken cancellation = default)
@@ -62,7 +67,7 @@ internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string
 
                         string full = prefix + entries.Current.Path;
 
-                        if (!Shadowed(full) && seen.Add(entries.Current.Path))
+                        if ((resolved is null || !Shadowed(full)) && seen.Add(entries.Current.Path))
                         {
                             yield return entries.Current;
                         }
@@ -94,7 +99,7 @@ internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string
             {
                 await foreach (StoreEntry entry in mounts[key].List(string.Empty, true, cancellation))
                 {
-                    yield return new StoreEntry($"{key[prefix.Length..]}/{entry.Path}", entry.IsDirectory);
+                    yield return entry with { Path = $"{key[prefix.Length..]}/{entry.Path}" };
                 }
             }
         }
@@ -217,8 +222,25 @@ internal sealed class MountedStore(IStore? workspace, IReadOnlyDictionary<string
         else if (source is not IStoreTransfer transfer || !await transfer.TryMoveTo(sourcePath, target, targetPath, cancellation))
         {
             await this.Copy(from, to, cancellation);
-            await Delete(from, cancellation);
+
+            // Everything is there now, so what is left is not to be stopped half way.
+            await Delete(from, CancellationToken.None);
         }
+    }
+
+    /// <inheritdoc />
+    public (object? Holder, string Path) Identify(string path)
+        => Route(path) is { } route ? route.Store.IdentifyPath(route.Path) : (this, path);
+
+    /// <inheritdoc />
+    public ElsewherePart? Locate(string path)
+    {
+        if (Route(path) is not { Mount: null } route || (route.Store as IElsewhere)?.Locate(route.Path) is not { } part)
+        {
+            return null;
+        }
+
+        return Absolute(route.Path) || route.Path.Resolved() is not { } resolved ? part : part with { Here = [.. paths.Where(key => resolved.Length == 0 || key.StartsWith(resolved + "/", StringComparison.Ordinal))] };
     }
 
     private bool Absolute(string path)

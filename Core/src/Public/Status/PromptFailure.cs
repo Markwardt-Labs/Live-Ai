@@ -16,7 +16,7 @@ public sealed record PromptFailure
     public required string Message { get; init; }
 
     /// <summary>
-    /// Gets the tool's own name for the failure, or <see langword="null" /> when it gives none. It differs between providers.
+    /// Gets what tells failures of one kind apart, or <see langword="null" /> for nothing: a code of the library (see <see cref="PromptException" />), which is the same for every provider, or else the tool's own name for the failure, which differs between them.
     /// </summary>
     public string? Code { get; init; }
 

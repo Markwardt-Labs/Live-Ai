@@ -8,7 +8,7 @@ internal static class LibraryToolMocks
     extension(Mock<IPromptLibraryTools> tools)
     {
         /// <summary>
-        /// Names and builds the tools that are offered in every session: the time, the search of tools and the delegation, besides the search of the web, and names the places of the session's storage.
+        /// Names and builds the tools that are offered in every session: the time, the search of tools and the delegation, besides those of the web and for images, and names the places of the session's storage.
         /// </summary>
         public void OfferTheEverydayTools()
         {
@@ -22,6 +22,10 @@ internal static class LibraryToolMocks
             tools.SetupGet(mock => mock.DelegateName).Returns("delegate");
             tools.SetupGet(mock => mock.TaskNames).Returns(["task_wait", "task_output", "task_stop"]);
             tools.Setup(mock => mock.CreateDownload(It.IsAny<IStore>(), It.IsAny<Func<long>>())).Returns(() => Named("download_url"));
+            tools.Setup(mock => mock.CreatePublicDownload(It.IsAny<IStore>(), It.IsAny<Func<long>>())).Returns(() => Named("download_url"));
+            tools.Setup(mock => mock.CreateFetch()).Returns(() => Named("fetch_url"));
+            tools.Setup(mock => mock.CreatePublicFetch()).Returns(() => Named("fetch_url"));
+            tools.Setup(mock => mock.CreateImage(It.IsAny<IStore>())).Returns(() => Named("view_image"));
             tools.Setup(mock => mock.CreateSearch(It.IsAny<IPromptSearch?>())).Returns(() => Named("search_web"));
             tools.Setup(mock => mock.CreateTime()).Returns(() => Named("current_time"));
             tools.Setup(mock => mock.CreateToolSearch(It.IsAny<Func<IReadOnlyList<PromptTool>>>())).Returns(() => Named("tool_search"));
@@ -30,5 +34,5 @@ internal static class LibraryToolMocks
     }
 
     private static PromptTool Named(string name)
-        => new() { Name = name, Description = "d", InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult("ok") };
+        => new() { Name = name, Description = "d", InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult<PromptToolResult>("ok") };
 }

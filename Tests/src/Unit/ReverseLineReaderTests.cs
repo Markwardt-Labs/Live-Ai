@@ -51,6 +51,18 @@ public sealed class ReverseLineReaderTests
         Assert.Equal([(5L, line), (0L, "head")], await Read($"head\n{line}\n"));
     }
 
+    [Theory]
+    [InlineData(0, new[] { "one" })]
+    [InlineData(4, new[] { "two", "one" })]
+    [InlineData(8, new[] { "three", "two", "one" })]
+    [InlineData(500, new[] { "three", "two", "one" })]
+    public async Task Read_FromALine_BeginsWithItAndReadsNothingBehindIt(long from, string[] expected)
+    {
+        using MemoryStream stream = new(Encoding.UTF8.GetBytes("one\ntwo\nthree"));
+
+        Assert.Equal(expected, (await new ReverseLineReader().Read(stream, from).ToListAsync()).Select(line => line.Line));
+    }
+
     [Fact]
     public async Task Read_WhenCancelled_Throws()
     {
@@ -58,6 +70,6 @@ public sealed class ReverseLineReaderTests
         using CancellationTokenSource cancellation = new();
         await cancellation.CancelAsync();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new ReverseLineReader().Read(stream, cancellation.Token).ToListAsync().AsTask());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new ReverseLineReader().Read(stream, null, cancellation.Token).ToListAsync().AsTask());
     }
 }

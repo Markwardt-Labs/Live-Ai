@@ -18,16 +18,18 @@ internal static class PromptToolCallEventExtensions
                 return call;
             }
 
-            try
-            {
-                using JsonDocument input = JsonDocument.Parse(call.Input);
-                string query = input.RootElement.ValueKind == JsonValueKind.Object && input.RootElement.TryGetProperty("query", out JsonElement found) && found.ValueKind == JsonValueKind.String ? found.GetString()! : string.Empty;
-                return call with { Input = new JsonObject { ["query"] = query }.ToJsonString() };
-            }
-            catch (JsonException)
-            {
-                return call;
-            }
+            string query = call.Input.ValueKind == JsonValueKind.Object && call.Input.TryGetProperty("query", out JsonElement found) && found.ValueKind == JsonValueKind.String ? found.GetString()! : string.Empty;
+            return call with { Input = JsonElement.Parse(new JsonObject { ["query"] = query }.ToJsonString()) };
         }
+    }
+
+    extension(JsonElement given)
+    {
+        /// <summary>
+        /// Takes what a tool says a call was given as the input of the call, which stays valid when what it was read from does not.
+        /// </summary>
+        /// <returns>The input, which is an empty object where the tool gave none.</returns>
+        public JsonElement AsInput()
+            => given.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? JsonElement.Parse("{}") : given.Clone();
     }
 }

@@ -21,7 +21,7 @@ public interface IStore
     /// <param name="path">The file.</param>
     /// <param name="mode">How to open it, which decides whether it must exist, whether it is made, and what the stream allows.</param>
     /// <param name="cancellation">Cancels the work.</param>
-    /// <returns>A stream the caller disposes. It can be read in <see cref="StoreOpenMode.Read" /> and <see cref="StoreOpenMode.Open" /> mode and written in every mode except <see cref="StoreOpenMode.Read" />; a store may allow more than that. Writes are guaranteed to be stored once the stream is disposed.</returns>
+    /// <returns>A stream the caller disposes. It can be read in <see cref="StoreOpenMode.Read" /> and <see cref="StoreOpenMode.Open" /> mode and written in every mode except <see cref="StoreOpenMode.Read" />; a store may allow more than that. Writes are guaranteed to be stored once the stream is disposed, except that <see cref="StoreOpenMode.Replace" /> keeps the old content after a write that failed or was cancelled.</returns>
     /// <exception cref="FileNotFoundException">The mode needs the file to exist and it does not.</exception>
     /// <exception cref="IOException">The mode is <see cref="StoreOpenMode.Create" /> and the path is taken, or the path is a folder.</exception>
     Task<Stream> Open(string path, StoreOpenMode mode, CancellationToken cancellation = default);
@@ -36,7 +36,7 @@ public interface IStore
     Task CreateFolder(string path, CancellationToken cancellation = default);
 
     /// <summary>
-    /// Deletes a file, or a folder with everything in it.
+    /// Deletes a file, or a folder with everything in it. Cancelling while a folder is being deleted leaves what was not reached yet.
     /// </summary>
     /// <param name="path">The file or folder.</param>
     /// <param name="cancellation">Cancels the work.</param>
@@ -88,7 +88,7 @@ public interface IStore
 }
 
 /// <summary>
-/// Operations built from the <see cref="IStore" /> ones, so every store has them: the text of a file, an attachment from a file, and listing only files or folders.
+/// Operations built from the <see cref="IStore" /> ones, so every store has them: the text of a file, and listing only files or folders.
 /// </summary>
 public static class StoreExtensions
 {
@@ -108,23 +108,7 @@ public static class StoreExtensions
         }
 
         /// <summary>
-        /// Reads a file of a store as an attachment for a prompt, taking the media type from its name (<c>application/octet-stream</c> when the extension is not a known one).
-        /// </summary>
-        /// <param name="path">The file.</param>
-        /// <param name="cancellation">Cancels the work.</param>
-        /// <returns>The attachment, named after the file.</returns>
-        /// <exception cref="FileNotFoundException">The file does not exist.</exception>
-        public async Task<PromptAttachment> ReadAttachment(string path, CancellationToken cancellation = default)
-        {
-            await using Stream stream = await store.Open(path, StoreOpenMode.Read, cancellation);
-            using MemoryStream content = new();
-            await stream.CopyToAsync(content, cancellation);
-            string name = path[(path.LastIndexOf('/') + 1)..];
-            return new PromptAttachment { Name = name, MediaType = name.ToMediaType(), Content = content.ToArray() };
-        }
-
-        /// <summary>
-        /// Writes a file from text, encoded as UTF-8 without a byte order mark, creating it and its folders or replacing its content.
+        /// Writes a file from text, encoded as UTF-8 without a byte order mark, creating it and its folders or replacing its content. A write that fails or is cancelled leaves the old content.
         /// </summary>
         /// <param name="path">The file.</param>
         /// <param name="text">The new text of the file.</param>
@@ -132,8 +116,10 @@ public static class StoreExtensions
         /// <returns>A task that completes once the file is written.</returns>
         public async Task WriteText(string path, string text, CancellationToken cancellation = default)
         {
+            ReadOnlyMemory<byte> content = new UTF8Encoding(false).GetBytes(text);
+            cancellation.ThrowIfCancellationRequested();
             await using Stream stream = await store.Open(path, StoreOpenMode.Replace, cancellation);
-            await stream.WriteAsync(new UTF8Encoding(false).GetBytes(text), cancellation);
+            await stream.WriteAsync(content, cancellation);
         }
 
         /// <summary>
@@ -157,6 +143,25 @@ public static class StoreExtensions
         /// <exception cref="DirectoryNotFoundException">The folder does not exist.</exception>
         public IAsyncEnumerable<string> ListFolders(string directory, bool recursive = false, CancellationToken cancellation = default)
             => store.List(directory, recursive, cancellation).Where(entry => entry.IsDirectory).Select(entry => entry.Path);
+
+        /// <summary>
+        /// Tells whether anything is at a path.
+        /// </summary>
+        /// <param name="path">The path to look at.</param>
+        /// <param name="cancellation">Cancels the work.</param>
+        /// <returns>Whether a file or a folder is there.</returns>
+        internal async Task<bool> Exists(string path, CancellationToken cancellation = default)
+        {
+            try
+            {
+                _ = await store.GetSize(path, cancellation);
+                return true;
+            }
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return false;
+            }
+        }
     }
 
     /// <summary>

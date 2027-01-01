@@ -6,20 +6,25 @@ public sealed class PromptEngineTests
     public async Task TheEnginesOfTheBuiltInTools_HaveTheDefaultSettings()
     {
         ClaudeEngine claude = new();
-        CodexEngine codex = new("/nonexistent/codex", Path.Combine(Path.GetTempPath(), "liveai-codex-tests"));
+        CodexEngine codex = new("/nonexistent/codex", TestWorkspaces.Of(Guid.Empty));
+
+        PromptEngineStart test = await codex.CreateTest(null);
+        await codex.Prepare(test);
 
         Assert.Equal(("Claude Code", "claude"), (claude.Identifier, (await claude.CreateTestStart(null)).FileName));
-        Assert.Equal(("Codex", "/nonexistent/codex"), (codex.Identifier, codex.CreatePersistentStart(await codex.CreateTest(null)).FileName));
+        Assert.Equal(("Codex", "/nonexistent/codex"), (codex.Identifier, codex.CreatePersistentStart(test).FileName));
     }
 
     [Fact]
     public async Task EnginesMadeWithOtherSettings_UseThem()
     {
         IPromptEngine claude = new ClaudeEngine("my-claude", "/claude");
-        string state = Path.Combine(Path.GetTempPath(), "liveai-codex-tests");
+        string state = TestWorkspaces.Of(Guid.Empty);
         CodexEngine codex = new("my-codex", state);
         ProcessStartInfo claudeStart = await claude.CreateTestStart(null);
-        ProcessStartInfo codexStart = codex.CreatePersistentStart(await codex.CreateTest(null));
+        PromptEngineStart test = await codex.CreateTest(null);
+        await codex.Prepare(test);
+        ProcessStartInfo codexStart = codex.CreatePersistentStart(test);
 
         Assert.Equal(("my-claude", "/claude"), (claudeStart.FileName, claudeStart.Environment["CLAUDE_CONFIG_DIR"]));
         Assert.Equal(("my-codex", Path.Combine(state, "liveai")), (codexStart.FileName, codexStart.Environment["CODEX_HOME"]));
@@ -61,7 +66,7 @@ public sealed class PromptEngineTests
         Assert.Empty(await engine.ReadHistory("any").ToListAsync());
         await engine.DeleteSession("any");
         Assert.Equal(new PromptBranch(), await engine.Branch(start, null));
-        await Assert.ThrowsAsync<NotSupportedException>(() => engine.Branch(start with { AiSessionId = "abc" }, null));
+        await PromptAssert.Fails(PromptFailureKind.Unsupported, () => engine.Branch(start with { AiSessionId = "abc" }, null));
         Assert.Equal("{\"a\":1}", engine.FormatSchema(JsonDocument.Parse("{\"a\":1}").RootElement));
     }
 

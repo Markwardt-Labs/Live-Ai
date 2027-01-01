@@ -46,7 +46,7 @@ public sealed class BackgroundTaskTests : IAsyncLifetime
         return $"helper did {task}";
     }
 
-    private Task<string> Call(PromptTool tool, string json) => tool.Handler(JsonDocument.Parse(json).RootElement, CancellationToken.None);
+    private Task<string> Call(PromptTool tool, string json) => tool.Run(JsonDocument.Parse(json).RootElement, CancellationToken.None);
 
     private static string Escaped(string command) => JsonSerializer.Serialize(command);
 
@@ -209,7 +209,7 @@ public sealed class BackgroundTaskTests : IAsyncLifetime
     [Fact]
     public async Task ACommandThatCannotBeStarted_IsRefusedAndLeavesNoTask()
     {
-        PromptTool broken = new PromptLibraryTools().CreateShell(temp.Path, tasks);
+        PromptTool broken = new ShellTools().Create(temp.Path, tasks);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => Call(broken, $$"""{"command":"echo hi","working_directory":{{Escaped(temp.Combine("missing"))}},"background":true}"""));
 

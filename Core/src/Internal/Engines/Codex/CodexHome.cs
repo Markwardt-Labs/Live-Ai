@@ -18,15 +18,28 @@ internal interface ICodexHome
     /// <param name="codexHome">The folder Codex normally keeps its state in.</param>
     /// <param name="command">The command that starts Codex, asked for its own catalog when it has stored none yet.</param>
     /// <param name="variables">The variables of the application that Codex is not given.</param>
+    /// <param name="cancellation">Cancels the wait for Codex.</param>
     /// <returns>The catalog's file, or <see langword="null" /> when no catalog was to be had.</returns>
-    string? WriteCatalog(string codexHome, string command, IToolVariables variables);
+    Task<string?> WriteCatalog(string codexHome, string command, IToolVariables variables, CancellationToken cancellation = default);
+
+    /// <summary>
+    /// Gets where the folder is, without making it.
+    /// </summary>
+    /// <param name="codexHome">The folder Codex normally keeps its state in.</param>
+    /// <returns>The folder Codex is started with.</returns>
+    string Folder(string codexHome);
 }
 
 /// <summary>
 /// The default <see cref="ICodexHome" />.
 /// </summary>
-internal sealed class CodexHome : ICodexHome
+/// <param name="linker">Makes the links, or <see langword="null" /> for the usual way.</param>
+internal sealed class CodexHome(ILinkMaker? linker = null) : ICodexHome
 {
+    private readonly ILinkMaker linker = linker ?? new LinkMaker();
+
+    private readonly ITurnRunner turns = new TurnRunner();
+
     private readonly string[] kept = ["auth.json", "sessions", "models_cache.json", "AGENTS.md"];
 
     private readonly string[] dropped = ["config.toml", "hooks.json"];
@@ -35,14 +48,16 @@ internal sealed class CodexHome : ICodexHome
 
     private readonly TimeSpan wait = TimeSpan.FromSeconds(10);
 
-    private readonly Lock writing = new();
+    private readonly Lock linking = new();
+
+    private readonly SemaphoreSlim writing = new(1, 1);
 
     /// <inheritdoc />
     public string Prepare(string codexHome)
     {
         string home = Folder(codexHome);
 
-        lock (writing)
+        lock (linking)
         {
             Directory.CreateDirectory(home);
             Directory.CreateDirectory(Path.Combine(codexHome, "sessions"));
@@ -54,16 +69,7 @@ internal sealed class CodexHome : ICodexHome
 
             foreach (string name in kept)
             {
-                string target = Path.GetFullPath(Path.Combine(codexHome, name));
-                FileInfo link = new(Path.Combine(home, name));
-
-                if (link.LinkTarget == target || !Path.Exists(target))
-                {
-                    continue;
-                }
-
-                File.Delete(link.FullName);
-                File.CreateSymbolicLink(link.FullName, target);
+                Link(Path.Combine(home, name), Path.GetFullPath(Path.Combine(codexHome, name)), name);
             }
         }
 
@@ -71,10 +77,10 @@ internal sealed class CodexHome : ICodexHome
     }
 
     /// <inheritdoc />
-    public string? WriteCatalog(string codexHome, string command, IToolVariables variables)
+    public async Task<string?> WriteCatalog(string codexHome, string command, IToolVariables variables, CancellationToken cancellation = default)
     {
         // Codex stores what it knows of the models in its state folder, the one it is started with when the user's own had none.
-        JsonArray? models = Models(Read(Path.Combine(codexHome, "models_cache.json"))) ?? Models(Read(Path.Combine(Folder(codexHome), "models_cache.json"))) ?? Models(Bundled(command, codexHome, variables));
+        JsonArray? models = Models(await Read(Path.Combine(codexHome, "models_cache.json"), cancellation)) ?? Models(await Read(Path.Combine(Folder(codexHome), "models_cache.json"), cancellation)) ?? Models(await Bundled(command, codexHome, variables, cancellation));
 
         if (models is null)
         {
@@ -96,23 +102,87 @@ internal sealed class CodexHome : ICodexHome
         string content = new JsonObject { ["models"] = models.DeepClone() }.ToJsonString();
         string path = Path.Combine(Folder(codexHome), "catalog.json");
 
-        lock (writing)
+        await writing.WaitAsync(cancellation);
+
+        try
         {
-            if (Read(path) != content)
+            if (await Read(path, cancellation) != content)
             {
                 Directory.CreateDirectory(Folder(codexHome));
                 string made = $"{path}.{Guid.NewGuid():N}";
-                File.WriteAllText(made, content);
+                await File.WriteAllTextAsync(made, content, CancellationToken.None);
                 File.Move(made, path, true);
             }
+        }
+        finally
+        {
+            writing.Release();
         }
 
         return path;
     }
 
-    private string Folder(string codexHome) => Path.Combine(codexHome, "liveai");
+    /// <inheritdoc />
+    public string Folder(string codexHome)
+        => Path.Combine(codexHome, "liveai");
 
-    private string? Read(string path) => File.Exists(path) ? File.ReadAllText(path) : null;
+    // Where links are refused the folder holds copies, which Codex writes a renewed sign in to.
+    private void Link(string path, string target, string name)
+    {
+        FileInfo own = new(path);
+
+        if (own.LinkTarget is { } linked && linked == target)
+        {
+            return;
+        }
+
+        bool copied = own.Exists && own.LinkTarget is null;
+
+        if (!Path.Exists(target))
+        {
+            // Codex stores its own list of models here when the user's folder has none.
+            if (copied && name != "models_cache.json")
+            {
+                own.Delete();
+            }
+
+            return;
+        }
+
+        if (copied && name == "auth.json" && linker.Copies && own.LastWriteTimeUtc > File.GetLastWriteTimeUtc(target))
+        {
+            File.Copy(path, target, true);
+            return;
+        }
+
+        if (OperatingSystem.IsWindows() && Directory.Exists(path))
+        {
+            Directory.Delete(path);
+        }
+        else if (own.LinkTarget is not null || own.Exists)
+        {
+            File.Delete(path);
+        }
+
+        try
+        {
+            if (Directory.Exists(target))
+            {
+                linker.LinkFolder(path, target);
+            }
+            else
+            {
+                linker.LinkFile(path, target);
+            }
+        }
+        catch (IOException) when (new FileInfo(path).LinkTarget == target)
+        {
+            // Another session that starts at the same time, here or in another program, made it just now.
+        }
+    }
+
+    private async Task<string?> Read(string path, CancellationToken cancellation = default)
+        => File.Exists(path) ? await File.ReadAllTextAsync(path, cancellation) : null;
 
     private JsonArray? Models(string? catalog)
     {
@@ -126,9 +196,9 @@ internal sealed class CodexHome : ICodexHome
         }
     }
 
-    private string? Bundled(string command, string codexHome, IToolVariables variables)
+    private async Task<string?> Bundled(string command, string codexHome, IToolVariables variables, CancellationToken cancellation = default)
     {
-        ProcessStartInfo start = new(command) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        ProcessStartInfo start = new(command) { WorkingDirectory = Path.GetTempPath() };
 
         foreach (string argument in (string[])["debug", "models", "--bundled"])
         {
@@ -137,29 +207,18 @@ internal sealed class CodexHome : ICodexHome
 
         variables.Remove(start);
         start.Environment["CODEX_HOME"] = codexHome;
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        limit.CancelAfter(wait);
 
         try
         {
-            using Process? process = Process.Start(start);
-
-            if (process is null)
-            {
-                return null;
-            }
-
-            process.StandardInput.Close();
-            Task<string> output = process.StandardOutput.ReadToEndAsync();
-            _ = process.StandardError.ReadToEndAsync();
-
-            if (!process.WaitForExit(wait) || !output.Wait(wait))
-            {
-                process.Kill(true);
-                return null;
-            }
-
-            return output.Result;
+            return string.Join('\n', await turns.Exchange("Codex", start, [], true, limit.Token).ToListAsync(limit.Token));
         }
-        catch (Exception exception) when (exception is Win32Exception or InvalidOperationException or IOException)
+        catch (PromptException)
+        {
+            return null;
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
             return null;
         }

@@ -25,6 +25,9 @@ public sealed class ToolServiceTests : IDisposable
     private string WorkingFolder(string id)
         => temp.Combine($"data/Workspaces/{id}");
 
+    private async Task<IReadOnlyList<PromptSessionInfo>> Listed()
+        => [.. (await new PromptSessionStore(temp.Combine("data")).List()).Links.Select(link => link.ToInfo())];
+
     private Task<string> Stored()
         => File.ReadAllTextAsync(Directory.GetFiles(temp.Combine("data/Sessions")).Single());
 
@@ -37,39 +40,30 @@ public sealed class ToolServiceTests : IDisposable
         IPromptSession second = temp.Track(await service.Create(TestModels.Options));
         await first.DisposeAsync();
         await second.DisposeAsync();
-        Assert.Equal([second.Id, first.Id], (await service.List()).Select(info => info.Id));
+        Assert.Equal([second.Id, first.Id], (await Listed()).Select(info => info.Id));
         await Task.Delay(20);
 
         await using IPromptSession loaded = temp.Track(await service.Load(first.Id));
 
-        IReadOnlyList<PromptSessionInfo> sessions = await service.List();
+        IReadOnlyList<PromptSessionInfo> sessions = await Listed();
         Assert.Equal([first.Id, second.Id], sessions.Select(info => info.Id));
         Assert.True(sessions[0].LastLoaded > sessions[1].LastLoaded);
     }
 
     [Fact]
-    public async Task List_ShowsTheStoredSessionsAndTheTimeOfTheLastLoadSurvivesTheWriteOfTheToolsSessionIdentifier()
+    public async Task TheTimeOfTheLastLoad_SurvivesTheWriteOfTheToolsSessionIdentifier()
     {
         IPromptToolService service = Service(Claude);
         DateTimeOffset before = DateTimeOffset.UtcNow;
         IPromptSession fresh = temp.Track(await service.Create(TestModels.Options));
-        PromptSessionInfo beforePrompt = Assert.Single(await service.List());
+        PromptSessionInfo beforePrompt = Assert.Single(await Listed());
         await fresh.Request("hello there");
 
-        PromptSessionInfo afterPrompt = Assert.Single(await service.List());
+        PromptSessionInfo afterPrompt = Assert.Single(await Listed());
 
         Assert.Equal(fresh.Id, afterPrompt.Id);
         Assert.Equal(beforePrompt.LastLoaded, afterPrompt.LastLoaded);
         Assert.InRange(afterPrompt.LastLoaded, before, DateTimeOffset.UtcNow);
-    }
-
-    [Fact]
-    public async Task List_OfAnotherToolsProvider_LeavesOutTheSessions()
-    {
-        await Create(Claude);
-
-        Assert.Empty(await Service(Codex).List());
-        Assert.Single(await Service(Claude).List());
     }
 
     [Fact]
@@ -82,7 +76,7 @@ public sealed class ToolServiceTests : IDisposable
 
         IPromptSession fork = temp.Track(await original.Fork());
 
-        IReadOnlyList<PromptSessionInfo> sessions = await service.List();
+        IReadOnlyList<PromptSessionInfo> sessions = await Listed();
         Assert.Equal([fork.Id, original.Id], sessions.Select(info => info.Id));
         Assert.True(sessions[0].LastLoaded > sessions[1].LastLoaded);
     }
@@ -106,14 +100,14 @@ public sealed class ToolServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Descriptors_NameTheToolAtOnceAndTheChosenModelOnceAPromptStarted()
+    public async Task Model_IsKnownOnceAPromptStarted()
     {
         IPromptSession session = await Create(Claude);
-        Assert.Equal(new Dictionary<string, string> { ["Provider"] = "Claude Code" }, session.Descriptors);
+        Assert.Null(session.Model);
 
         await session.Request("hi");
 
-        Assert.Equal(("Claude Code", "Sonnet", "sonnet", "High"), (session.Descriptors["Provider"], session.Descriptors["Model"], session.Descriptors["Model ID"], session.Descriptors["Effort"]));
+        Assert.Equal(new PromptRunning { Provider = PromptProvider.Claude, ModelId = "sonnet", ModelName = "Sonnet", Effort = "high" }, session.Model);
     }
 
     [Fact]
@@ -177,7 +171,7 @@ public sealed class ToolServiceTests : IDisposable
     [Fact]
     public async Task Create_WithAWorkspacePathThatDoesNotExist_Throws()
     {
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => Service(Claude).Create(new PromptToolServiceOptions { WorkspacePath = temp.Combine("missing") }));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => Service(Claude).Create(new PromptToolServiceOptions { WorkspacePath = temp.Combine("missing") }));
 
         Assert.False(Directory.Exists(temp.Combine("data/Sessions")) && Directory.GetFiles(temp.Combine("data/Sessions")).Length > 0);
     }
@@ -203,8 +197,8 @@ public sealed class ToolServiceTests : IDisposable
     [Fact]
     public async Task Create_StartsWithBalancedCapabilityHighEffortAndNothingElse()
     {
-
         IPromptSession created = await Create(Claude);
+        await created.DisposeAsync();
         IPromptSession loaded = await Service(Claude).Load(created.Id);
 
         foreach (IPromptSession session in new[] { created, loaded })
@@ -276,6 +270,7 @@ public sealed class ToolServiceTests : IDisposable
     public async Task Load_BeforeTheFirstPrompt_StartsTheProviderSessionFresh()
     {
         IPromptSession created = await Create(Codex);
+        await created.DisposeAsync();
 
         IPromptSession loaded = await Service(Codex).Load(created.Id);
         await loaded.Request("hi");
@@ -290,6 +285,7 @@ public sealed class ToolServiceTests : IDisposable
         IPromptSession created = await Create(Codex, "first-key");
         Assert.Equal("codex says hi", await created.Request("one"));
         Assert.Equal("first-key", await File.ReadAllTextAsync(temp.Combine("codex-key.txt")));
+        await created.DisposeAsync();
 
         IPromptSession loaded = await Service(Codex).Load(created.Id, new PromptToolServiceOptions { ApiKey = "second-key" });
         await loaded.Request("two");
@@ -315,6 +311,7 @@ public sealed class ToolServiceTests : IDisposable
     public async Task Load_MakesTheSessionsFolderAgainWhenItWasRemoved()
     {
         IPromptSession created = await Create(Claude);
+        await created.DisposeAsync();
         Directory.Delete(WorkingFolder(created.Id), true);
 
         IPromptSession loaded = await Service(Claude).Load(created.Id);
@@ -328,14 +325,15 @@ public sealed class ToolServiceTests : IDisposable
     {
         IPromptSession created = await Create(Claude);
         await created.Request("hi");
+        await created.DisposeAsync();
         string file = Directory.GetFiles(temp.Combine("data/Sessions")).Single();
         File.Delete(temp.Combine("claude-state/projects/p/claude-session.jsonl"));
 
-        PromptSessionNotFoundException exception = await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Service(Claude).Load(created.Id));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => Service(Claude).Load(created.Id));
 
-        Assert.Equal(created.Id, exception.Id);
+        Assert.Equal((PromptFailureKind.NotFound, "conversation_missing"), (exception.Failure.Kind, exception.Failure.Code));
         Assert.True(File.Exists(file));
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Service(Claude).Load(created.Id));
+        await Assert.ThrowsAsync<PromptException>(() => Service(Claude).Load(created.Id));
     }
 
     [Fact]
@@ -394,14 +392,14 @@ public sealed class ToolServiceTests : IDisposable
 
     [Fact]
     public async Task Load_ForAnUnknownIdentifier_Throws()
-        => await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Service(Claude).Load(Guid.NewGuid().ToString("N")));
+        => await Assert.ThrowsAsync<PromptException>(() => Service(Claude).Load(Guid.NewGuid().ToString("N")));
 
     [Fact]
     public async Task Send_WhenTheToolIsMissing_Throws()
     {
         IPromptSession session = await Create(new ClaudeEngine(temp.Combine("no-such-tool"), temp.Combine("claude-state")));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptToolStartException>(() => session.Request("hi"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("hi"));
 
         Assert.Contains("Claude Code could not be started", exception.Message);
     }
@@ -411,7 +409,7 @@ public sealed class ToolServiceTests : IDisposable
     {
         IPromptSession session = await Create(new ClaudeEngine(temp.Script("failing", "IFS= read -r line\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"Invalid API key\"}'\nexit 1"), temp.Combine("claude-state")));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("hi"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("hi"));
 
         Assert.Equal("Invalid API key", exception.Message);
         Assert.Contains("\"aiSessionId\": null", await Stored());
@@ -424,7 +422,7 @@ public sealed class ToolServiceTests : IDisposable
         using CancellationTokenSource cancellation = new(TimeSpan.FromSeconds(30));
 
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
         Task<string> asking = session.Request("hi", cancellation: cancellation.Token);
         for (int attempt = 0; attempt < 1000 && !recorder.Values.OfType<PromptMessageEvent>().Any(); attempt++)

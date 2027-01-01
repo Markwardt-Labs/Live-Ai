@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// What a session is created with: which tool runs it, how it signs in, and where it works. It holds what every tool has in common, the workspace; each tool has a type that adds just what that tool needs, and only the library derives from it: <see cref="ClaudeSetup" />, <see cref="CodexSetup" /> and <see cref="LocalSetup" />. The tool-specific part of the setup is stored with the session (the API key too), so loading or deleting it needs only its identifier; where the tools are is the <see cref="PromptEnvironment" /> of the prompter. What can change while a session lives is on its <see cref="IPromptSession.Configuration" />.
+/// What a session is created with: which tool runs it, how it signs in, and where it works. It holds what every tool has in common, the workspace; each tool has a type that adds just what that tool needs, and only the library derives from it: <see cref="ClaudeSetup" />, <see cref="CodexSetup" />, <see cref="CopilotSetup" /> and <see cref="LocalSetup" />. The tool-specific part of the setup is stored with the session (an API key too, but not one of the environment), so loading or deleting it needs only its identifier; where the tools are is the <see cref="PromptEnvironment" /> of the prompter. What can change while a session lives is on its <see cref="IPromptSession.Configuration" />.
 /// </summary>
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "tool")]
 [JsonDerivedType(typeof(ClaudeSetup), "claude")]
@@ -10,6 +10,9 @@ namespace Markwardt.LiveAi;
 [JsonDerivedType(typeof(CopilotSetup), "copilot")]
 public abstract record PromptSetup
 {
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PromptSetup" /> class.
+    /// </summary>
     private protected PromptSetup()
     {
     }
@@ -19,5 +22,4 @@ public abstract record PromptSetup
     /// </summary>
     [JsonIgnore]
     public string? WorkspacePath { get; init; }
-
 }

@@ -6,6 +6,31 @@ namespace Markwardt.LiveAi;
 internal interface IPromptTasks : IAsyncDisposable
 {
     /// <summary>
+    /// Occurs when a task was started, before it can end.
+    /// </summary>
+    event Action<string, string>? Started;
+
+    /// <summary>
+    /// Occurs when a task has ended, before a wait for it returns.
+    /// </summary>
+    event Action<PromptTaskEvent>? Ended;
+
+    /// <summary>
+    /// Gets what runs the commands of the session elsewhere, or <see langword="null" /> to run them here.
+    /// </summary>
+    IToolProcessStarter? Starter { get; }
+
+    /// <summary>
+    /// Gets the variables the application sets or removes for the commands, or <see langword="null" /> for none.
+    /// </summary>
+    IReadOnlyDictionary<string, string?>? Variables { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether a task is running.
+    /// </summary>
+    bool IsBusy { get; }
+
+    /// <summary>
     /// Starts a shell command that keeps running after this call returns.
     /// </summary>
     /// <param name="workingFolder">The folder to run in.</param>
@@ -21,6 +46,12 @@ internal interface IPromptTasks : IAsyncDisposable
     /// </summary>
     /// <returns>The hold, which is disposed when the command ends.</returns>
     ICommandHold Hold();
+
+    /// <summary>
+    /// Remembers what a command that has ended left running, which is ended when the session closes.
+    /// </summary>
+    /// <param name="group">Everything the command started, or <see langword="null" /> when that is not known.</param>
+    void Keep(IProcessGroup? group);
 
     /// <summary>
     /// Starts a helper that keeps working after this call returns.
@@ -59,25 +90,16 @@ internal interface IPromptTasks : IAsyncDisposable
     string Stop(string id);
 
     /// <summary>
-    /// Gets a value indicating whether a task is running.
-    /// </summary>
-    bool IsBusy { get; }
-
-    /// <summary>
     /// Stops every task that runs, without waiting for them to end.
     /// </summary>
     /// <returns>The identifier and the description of each task that was running.</returns>
     IReadOnlyList<(string Id, string Description)> StopAll();
 
     /// <summary>
-    /// Occurs when a task was started, before it can end.
+    /// Stops every task and ends whatever commands left running, and waits for it, so that nothing that was started until now changes a file any more.
     /// </summary>
-    event Action<string, string>? Started;
-
-    /// <summary>
-    /// Occurs when a task has ended, before a wait for it returns.
-    /// </summary>
-    event Action<PromptTaskEvent>? Ended;
+    /// <returns>The identifier and the description of each task that was running.</returns>
+    Task<IReadOnlyList<(string Id, string Description)>> Clear();
 
     /// <summary>
     /// Takes the reports of the tasks that ended by themselves and that the AI was not told of, which count as told from then on.
@@ -96,7 +118,9 @@ internal interface IPromptTasks : IAsyncDisposable
 /// <param name="hold">Called when a command starts, and the hold it returns is disposed when the command ends, or <see langword="null" /> for none.</param>
 /// <param name="starter">Gives the starter that runs the commands elsewhere, or <see langword="null" /> to run them here.</param>
 /// <param name="issued">How many identifiers were given out before, so that none is given again.</param>
-internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>? hold = null, Func<IToolProcessStarter?>? starter = null, int issued = 0) : IPromptTasks
+/// <param name="live">Gives what takes the output of a command as it comes, by the identifier of its task, or <see langword="null" /> when nobody does.</param>
+/// <param name="variables">What the application sets or removes for the commands, or <see langword="null" /> for none.</param>
+internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>? hold = null, Func<IToolProcessStarter?>? starter = null, int issued = 0, Func<string, ILiveOutput>? live = null, IReadOnlyDictionary<string, string?>? variables = null) : IPromptTasks
 {
     private readonly TimeProvider clock = time ?? TimeProvider.System;
 
@@ -104,7 +128,9 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
     private readonly Dictionary<string, BackgroundTask> tasks = [];
 
-    private readonly ShellProcess shell = new(starter);
+    private readonly List<IProcessGroup> left = [];
+
+    private readonly ShellProcess shell = new(starter, variables);
 
     private readonly int limit = 16;
 
@@ -120,11 +146,31 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
     private int counter = issued;
 
+    private bool closed;
+
     /// <inheritdoc />
     public event Action<string, string>? Started;
 
     /// <inheritdoc />
     public event Action<PromptTaskEvent>? Ended;
+
+    /// <inheritdoc />
+    public IToolProcessStarter? Starter => starter?.Invoke();
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, string?>? Variables => variables;
+
+    /// <inheritdoc />
+    public bool IsBusy
+    {
+        get
+        {
+            lock (gate)
+            {
+                return tasks.Values.Any(task => !task.IsEnded);
+            }
+        }
+    }
 
     /// <inheritdoc />
     public string StartCommand(string workingFolder, string command, int seconds, string? workspaceFolder = null)
@@ -137,9 +183,10 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
         try
         {
-            Process process = shell.Start(workingFolder, command, workspaceFolder, held.TempFolder);
+            IShellCommand running = shell.Start(workingFolder, command, workspaceFolder, held.TempFolder);
             Started?.Invoke(task.Id, task.Description);
-            _ = Run(task, process, output, seconds, held);
+            task.Live = live?.Invoke(task.Id);
+            _ = Run(task, running, output, seconds, held);
         }
         catch
         {
@@ -154,6 +201,40 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
     /// <inheritdoc />
     public ICommandHold Hold()
         => hold?.Invoke() ?? new CommandHold();
+
+    /// <inheritdoc />
+    public void Keep(IProcessGroup? group)
+    {
+        if (group is null)
+        {
+            return;
+        }
+
+        bool ends;
+
+        lock (gate)
+        {
+            // One that is empty is forgotten at once, as its number can be given out again.
+            foreach (IProcessGroup empty in left.Where(other => !other.IsRunning).ToList())
+            {
+                empty.Settle();
+                left.Remove(empty);
+            }
+
+            ends = closed || !group.IsRunning;
+
+            if (!ends)
+            {
+                left.Add(group);
+            }
+        }
+
+        if (ends)
+        {
+            // It is empty, or its command was cut off from the process that waited for it, or there is no session left.
+            group.End();
+        }
+    }
 
     /// <inheritdoc />
     public string StartHelper(string description, Func<CancellationToken, Task<string>> run)
@@ -182,13 +263,14 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         {
             while (true)
             {
-                List<Task> running = [.. watched.Where(task => !task.IsFinished).Select(task => task.Completion.Task)];
+                List<Task> running = [.. watched.Where(task => !task.IsEnded).Select(task => task.Completion.Task)];
 
-                if (timeUp.IsCompleted || running.Count == 0 || watched.Any(task => task.IsFinished && !task.IsReported))
+                if (timeUp.IsCompleted || running.Count == 0 || watched.Any(task => task.IsEnded && !task.IsReported))
                 {
                     break;
                 }
 
+                ToolCallScope.Waits();
                 await Task.WhenAny(running.Append(timeUp));
             }
         }
@@ -199,11 +281,12 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
         cancellation.ThrowIfCancellationRequested();
 
-        if (watched.Any(task => task.IsFinished && !task.IsReported) && watched.Any(task => !task.IsFinished))
+        if (watched.Any(task => task.IsEnded && !task.IsReported) && watched.Any(task => !task.IsEnded))
         {
-            await Task.Delay(batchGrace, clock, CancellationToken.None);
+            await Task.Delay(batchGrace, clock, cancellation);
         }
 
+        await Task.WhenAll(watched.Where(task => task.IsEnded).Select(task => task.Completion.Task)).WaitAsync(cancellation);
         string report = Report(watched);
 
         lock (gate)
@@ -233,7 +316,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
     {
         BackgroundTask task = Find(id);
 
-        if (task.IsFinished)
+        if (task.IsEnded)
         {
             return $"{id} had already ended.";
         }
@@ -241,18 +324,6 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         task.IsStopped = true;
         task.Cancel();
         return $"Stopping {id}.";
-    }
-
-    /// <inheritdoc />
-    public bool IsBusy
-    {
-        get
-        {
-            lock (gate)
-            {
-                return tasks.Values.Any(task => !task.IsFinished);
-            }
-        }
     }
 
     /// <inheritdoc />
@@ -304,8 +375,15 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
+        => await End(true);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<(string Id, string Description)>> Clear()
+        => End(false);
+
+    private async Task<IReadOnlyList<(string Id, string Description)>> End(bool isClosing)
     {
-        StopAll();
+        IReadOnlyList<(string Id, string Description)> stopped = StopAll();
         List<Task> ending;
 
         lock (gate)
@@ -314,13 +392,28 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         }
 
         await Task.WhenAny(Task.WhenAll(ending), Task.Delay(TimeSpan.FromSeconds(5), clock));
+        List<IProcessGroup> remaining;
+
+        lock (gate)
+        {
+            closed |= isClosing;
+            remaining = [.. left.Where(group => group.IsRunning)];
+            left.Clear();
+        }
+
+        foreach (IProcessGroup group in remaining)
+        {
+            group.End();
+        }
+
+        return stopped;
     }
 
     private BackgroundTask Register(string description)
     {
         lock (gate)
         {
-            if (tasks.Values.Count(task => !task.IsFinished) >= limit)
+            if (tasks.Values.Count(task => !task.IsEnded) >= limit)
             {
                 throw new InvalidOperationException($"{limit} background tasks are running already; wait for some to finish or stop them.");
             }
@@ -341,26 +434,27 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         }
     }
 
-    private async Task Run(BackgroundTask task, Process process, ShellOutput output, int seconds, IDisposable held)
+    private async Task Run(BackgroundTask task, IShellCommand command, ShellOutput output, int seconds, IDisposable held)
     {
         using (held)
-        using (process)
+        using (command)
         {
             try
             {
-                Task readers = shell.Read(process, output);
-                task.OnCancel = () => shell.Stop(process);
+                Task readers = shell.Read(command.Process, output, task.Live);
+                task.OnCancel = command.Stop;
                 using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(seconds), clock);
                 using CancellationTokenSource either = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, task.Source.Token);
                 bool timedOut = false;
 
                 try
                 {
-                    await process.WaitForExitAsync(either.Token);
+                    await command.Process.WaitForExitAsync(either.Token);
+                    Keep(command.Group);
                 }
                 catch (OperationCanceledException)
                 {
-                    shell.Stop(process);
+                    command.Stop();
                     timedOut = timeout.IsCancellationRequested && !task.IsStopped;
                 }
 
@@ -375,12 +469,12 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
                 }
                 else
                 {
-                    End(task, $"ended with exit code {process.ExitCode}", PromptTaskOutcome.Finished, process.ExitCode);
+                    End(task, $"ended with exit code {command.Process.ExitCode}", PromptTaskOutcome.Finished, command.Process.ExitCode);
                 }
             }
             catch (Exception exception) when (exception is InvalidOperationException or IOException)
             {
-                shell.Stop(process);
+                command.Stop();
                 output.Add(exception.Message);
                 End(task, "failed", PromptTaskOutcome.Failed);
             }
@@ -391,7 +485,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
     {
         try
         {
-            string result = await Task.Run(() => run(task.Source.Token), CancellationToken.None);
+            string result = await Task.Run(() => Apart(run, task.Source.Token), CancellationToken.None);
             task.Result = result;
             End(task, "finished", PromptTaskOutcome.Finished);
         }
@@ -406,6 +500,13 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         }
     }
 
+    // The call that started it does not wait for it.
+    private Task<string> Apart(Func<CancellationToken, Task<string>> run, CancellationToken cancellation)
+    {
+        ToolCallScope.Leave();
+        return run(cancellation);
+    }
+
     // The handlers have run by the time a wait for the task returns, so that a session tells of the end before it is disposed of.
     private void End(BackgroundTask task, string said, PromptTaskOutcome outcome, int? exitCode = null)
     {
@@ -416,6 +517,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
         try
         {
+            task.Live?.Dispose();
             Ended?.Invoke(new PromptTaskEvent { Id = task.Id, Description = task.Description, IsHelper = task.IsHelper, Outcome = outcome, ExitCode = exitCode });
         }
         finally
@@ -443,7 +545,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         {
             if (ids is not { Count: > 0 })
             {
-                return [.. tasks.Values.Where(task => !task.IsReported || !task.IsFinished)];
+                return [.. tasks.Values.Where(task => !task.IsReported || !task.IsEnded)];
             }
 
             return [.. ids.Select(id => tasks.TryGetValue(id.Trim(), out BackgroundTask? found) ? found : throw Unknown(id))];
@@ -460,7 +562,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
     private void Prune()
     {
-        List<BackgroundTask> ended = [.. tasks.Values.Where(task => task.IsFinished && task.IsReported).OrderBy(task => task.Number)];
+        List<BackgroundTask> ended = [.. tasks.Values.Where(task => task.IsEnded && (task.IsReported || task.IsStopped)).OrderBy(task => task.Number)];
 
         foreach (BackgroundTask old in ended.Take(Math.Max(0, ended.Count - keepEnded)))
         {
@@ -471,7 +573,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
     private InvalidOperationException Unknown(string id)
         => id.Trim().StartsWith("task-", StringComparison.Ordinal) && int.TryParse(id.Trim()[5..], NumberStyles.None, CultureInfo.InvariantCulture, out int number) && number >= 1 && number <= counter
-            ? new InvalidOperationException($"{id.Trim()} ended and was cleared: only the {keepEnded} latest ended tasks are kept once they have been reported.")
+            ? new InvalidOperationException($"{id.Trim()} ended and was cleared: only the {keepEnded} latest ended tasks are kept once they have been reported or stopped.")
             : new InvalidOperationException($"There is no task {id}.");
 
     private string Follow()
@@ -481,7 +583,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
     {
         List<string> parts = [];
 
-        foreach (BackgroundTask task in watched.Where(task => task.IsFinished && !task.IsReported))
+        foreach (BackgroundTask task in watched.Where(task => task.IsEnded && !task.IsReported))
         {
             task.IsReported = true;
             parts.Add($"{task.Id} {Result(task)}");
@@ -489,7 +591,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
         bool timedOut = parts.Count == 0;
 
-        foreach (BackgroundTask task in watched.Where(task => !task.IsFinished))
+        foreach (BackgroundTask task in watched.Where(task => !task.IsEnded))
         {
             string last = task.Output is { } output ? output.Tail(tailLines) : string.Empty;
             parts.Add($"{task.Id} is still running after {Span(task.Elapsed)} ({Short(task.Description)}).{(last.Length == 0 ? string.Empty : $" Latest output:\n{last}")}");
@@ -518,6 +620,8 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
         public ShellOutput? Output { get; set; }
 
+        public ILiveOutput? Live { get; set; }
+
         public string? Result { get; set; }
 
         public string Outcome { get; private set; } = string.Empty;
@@ -530,7 +634,8 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
         public bool IsHelper { get; set; }
 
-        public bool IsEnded => ended is not null;
+        // It counts as ended from before it is told of, so that whoever is told finds it so. Completion is only for waiting until it was told.
+        public bool IsEnded => Ended is not null;
 
         public Action? OnCancel { get; set; }
 
@@ -538,9 +643,18 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public bool IsFinished => Completion.Task.IsCompleted;
+        public TimeSpan Elapsed => (Ended ?? clock.GetUtcNow()) - started;
 
-        public TimeSpan Elapsed => (ended ?? clock.GetUtcNow()) - started;
+        private DateTimeOffset? Ended
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return ended;
+                }
+            }
+        }
 
         public void Release()
             => Source.Dispose();
@@ -556,7 +670,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         {
             lock (sync)
             {
-                if (IsEnded)
+                if (ended is not null)
                 {
                     return false;
                 }

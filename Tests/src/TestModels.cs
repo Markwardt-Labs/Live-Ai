@@ -11,13 +11,13 @@ internal static class TestModels
     public static DateTimeOffset Loaded { get; } = new(2026, 11, 1, 12, 0, 0, TimeSpan.Zero);
 
     /// <summary>
-    /// Gets a model with the settings <c>effort</c> (<c>low</c>, <c>medium</c>, <c>high</c>, medium by default) and <c>fast</c> (a toggle, off by default).
+    /// Gets a model with the settings <c>effort</c> (<c>low</c>, <c>medium</c>, <c>high</c>, medium by default) and <c>fast</c> (<c>false</c>, <c>true</c>, false by default).
     /// </summary>
     public static PromptModel Model { get; } = new()
     {
         Id = "test-model",
         Name = "Test model",
-        Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high"]), PromptModelSetting.Switch("fast", "Fast")]
+        Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high"]), PromptModelSetting.Choose("fast", "Fast", ["false", "true"])]
     };
 
     /// <summary>

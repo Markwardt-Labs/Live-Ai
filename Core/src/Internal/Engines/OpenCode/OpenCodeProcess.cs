@@ -8,15 +8,20 @@ namespace Markwardt.LiveAi;
 /// <param name="start">What the process was started for.</param>
 internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, PromptEngineStart start) : IPromptProcess
 {
-    private readonly Task<string> errors = process.StandardError.ReadToEndAsync(CancellationToken.None);
+    private readonly IProcessHost host = new ProcessHost(engine.Identifier, process);
+
+    private readonly ITurnTracker turn = new TurnTracker();
+
+    private readonly ITurnReport report = new TurnReport();
 
     private readonly PromptNotices notices = new();
 
     private readonly IPromptSchema schemas = new PromptSchema();
 
-    private readonly TimeSpan grace = TimeSpan.FromSeconds(3);
-
     private readonly TimeSpan answer = TimeSpan.FromSeconds(60);
+
+    // How long the server is given to begin with input that came as it ended.
+    private readonly TimeSpan beginning = TimeSpan.FromSeconds(5);
 
     private readonly CancellationTokenSource stopping = new();
 
@@ -40,82 +45,50 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
 
     private bool opened;
 
-    private volatile bool running;
-
-    private bool posting;
-
-    private bool interruptWhenPosted;
+    private bool named;
 
     private PromptContext? context;
 
-    private PromptUsage spent = new();
-
-    private int disposed;
-
     private int exchanges;
 
-    private readonly object steering = new();
-
-    private readonly Dictionary<string, string> waiting = [];
-
-    private readonly HashSet<string> taken = [];
-
-    private readonly List<Task> steers = [];
-
-    private string? promptMessage;
-
-    private string? promptId;
+    // Without its stream of events a server can do no more prompts, also while its process is not gone yet.
+    /// <inheritdoc />
+    public bool IsRunning => host.IsRunning && !events.Reader.Completion.IsCompleted;
 
     /// <inheritdoc />
-    public bool IsRunning
-    {
-        get
-        {
-            try
-            {
-                // Without its stream of events a server can do no more prompts, also while its process is not gone yet.
-                return !process.HasExited && !events.Reader.Completion.IsCompleted;
-            }
-            catch (InvalidOperationException)
-            {
-                return false;
-            }
-        }
-    }
+    public bool HasDied => host.HasDied;
+
+    /// <inheritdoc />
+    public string? Conversation => session;
 
     /// <inheritdoc />
     public async IAsyncEnumerable<PromptEngineEvent> Run(PromptInput prompt, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
-        bool completed = false;
+        turn.Begin();
+        report.Begin();
 
         try
         {
             await Open(cancellation);
             await Configure(prompt, cancellation);
 
-            yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Session, Text = session! };
+            // Told once, and before the prompt is sent, so that a new conversation is known whatever becomes of its first prompt. Any other event means that the server took the prompt.
+            if (!named)
+            {
+                named = true;
+                yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Session, Text = session! };
+            }
+
+            foreach (PromptEngineEvent output in await Servers(cancellation))
+            {
+                yield return output;
+            }
 
             Drain();
-            Forget();
-
-            lock (steering)
-            {
-                (posting, interruptWhenPosted) = (true, false);
-            }
-
-            running = true;
-            spent = new PromptUsage();
+            turn.Send(prompt.Id);
             JsonElement posted = await Send(HttpMethod.Post, $"/api/session/{session}/prompt", Input(Said(prompt), prompt.Attachments, null), cancellation);
-            (promptMessage, promptId) = (Id(posted), prompt.Id);
-            bool interruptNow;
 
-            lock (steering)
-            {
-                posting = false;
-                interruptNow = interruptWhenPosted;
-            }
-
-            if (interruptNow)
+            if (turn.Start(Id(posted)))
             {
                 await Interrupt(cancellation);
             }
@@ -124,43 +97,45 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
             {
                 yield return output;
             }
-
-            completed = true;
         }
         finally
         {
-            running = false;
-
-            if (!completed)
-            {
-                Stop();
-            }
+            Finish();
         }
     }
 
     /// <inheritdoc />
     public async Task<bool> Steer(PromptInput input, CancellationToken cancellation = default)
     {
-        if (!running || session is null)
+        if (await turn.Add(input.Id, work: input.Work, cancellation: cancellation) is not { } added)
         {
             return false;
         }
 
-        Task steer = Admit(input, cancellation);
-
-        lock (steering)
+        try
         {
-            steers.Add(steer);
+            JsonElement posted = await Send(HttpMethod.Post, $"/api/session/{session}/prompt", Input(Said(input), input.Attachments, "steer"), cancellation);
+            turn.Accept(added, Id(posted));
+            return true;
         }
-
-        await steer;
-        return true;
+        catch (PromptException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (added.Name is null)
+            {
+                turn.Drop(added);
+            }
+        }
     }
 
     /// <inheritdoc />
     public async IAsyncEnumerable<PromptEngineEvent> Compact([EnumeratorCancellation] CancellationToken cancellation = default)
     {
-        bool completed = false;
+        turn.Begin();
+        report.Begin();
 
         try
         {
@@ -168,25 +143,16 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
 
             yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Session, Text = session! };
 
+            foreach (PromptEngineEvent output in await Servers(cancellation))
+            {
+                yield return output;
+            }
+
             Drain();
-            Forget();
-
-            lock (steering)
-            {
-                (posting, interruptWhenPosted) = (true, false);
-            }
-
-            running = true;
+            turn.Send(takesInput: false);
             await Send(HttpMethod.Post, $"/api/session/{session}/compact", new JsonObject(), cancellation);
-            bool interruptNow;
 
-            lock (steering)
-            {
-                posting = false;
-                interruptNow = interruptWhenPosted;
-            }
-
-            if (interruptNow)
+            if (turn.Start())
             {
                 await Interrupt(cancellation);
             }
@@ -198,17 +164,10 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
                     yield return output;
                 }
             }
-
-            completed = true;
         }
         finally
         {
-            running = false;
-
-            if (!completed)
-            {
-                Stop();
-            }
+            Finish();
         }
     }
 
@@ -224,27 +183,19 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         }
 
         long declared = start.Settings.TryGetValue("context", out string? size) && long.TryParse(size, NumberStyles.Integer, CultureInfo.InvariantCulture, out long tokens) ? tokens : 0;
-        long limit = Limit();
-        PromptContext read = await engine.ReadContext(session!, limit > 0 ? limit : declared, cancellation);
+        PromptContext read = await engine.ReadContext(session!, Limit() ?? (declared > 0 ? declared : null), (path, token) => Send(HttpMethod.Get, path, null, token), cancellation);
         return context = read;
     }
 
     /// <inheritdoc />
     public async Task<bool> Interrupt(CancellationToken cancellation = default)
     {
-        if (!running || session is null)
-        {
-            return false;
-        }
-
         // The server does not stop a prompt it has not taken yet.
-        lock (steering)
+        TurnInterrupt interrupt = turn.Interrupt();
+
+        if (interrupt != TurnInterrupt.Now)
         {
-            if (posting)
-            {
-                interruptWhenPosted = true;
-                return true;
-            }
+            return interrupt == TurnInterrupt.Later;
         }
 
         await Send(HttpMethod.Post, $"/api/session/{session}/interrupt", null, cancellation);
@@ -253,66 +204,63 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
 
     /// <inheritdoc />
     public void Stop()
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(true);
-            }
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception)
-        {
-        }
-    }
+        => host.Stop();
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref disposed, 1) == 1)
-        {
-            return;
-        }
-
-        await stopping.CancelAsync();
-
         try
         {
-            process.StandardInput.Close();
+            await stopping.CancelAsync();
         }
-        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        finally
         {
+            await host.DisposeAsync();
+            http?.Dispose();
         }
+    }
 
-        using CancellationTokenSource timeout = new(grace);
+    // OpenCode may still be busy with work that was left before its end.
+    private void Finish()
+    {
+        turn.End();
 
-        try
-        {
-            await process.WaitForExitAsync(timeout.Token);
-        }
-        catch (OperationCanceledException)
+        if (!turn.IsReusable)
         {
             Stop();
         }
-
-        http?.Dispose();
-        process.Dispose();
     }
 
     private async IAsyncEnumerable<PromptEngineEvent> Consume(bool structured, bool compacting, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
+        bool isLate = false;
+
         while (true)
         {
-            if (await Next(cancellation) is not { } message)
+            if (isLate && !await Follows(cancellation))
             {
-                PromptSessionException ended = await Ended();
+                await Release((await turn.Settle()).Held, cancellation);
+                turn.Complete();
 
-                if (Used() is { } before)
+                foreach (PromptEngineEvent output in report.Finished())
                 {
-                    yield return before;
+                    yield return output;
                 }
 
-                yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = ended.Message };
+                yield break;
+            }
+
+            if (await Next(cancellation) is not { } message)
+            {
+                PromptFailure ended = await host.Ended(cancellation);
+                Stop();
+                turn.Complete();
+
+                foreach (PromptEngineEvent output in report.Failed(ended))
+                {
+                    yield return output;
+                }
+
                 yield break;
             }
 
@@ -321,23 +269,25 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
                 continue;
             }
 
+            isLate &= kind.GetString() != "session.execution.started";
+
             switch (kind.GetString())
             {
                 // OpenCode tries again by itself.
                 case "session.retry.scheduled":
-                    yield return Event(Retry(message, data));
+                    yield return PromptEngineEvent.Happened(Retry(message, data));
                     break;
                 case "session.text.delta" when data.TryGetProperty("delta", out JsonElement delta) && delta.GetString() is { Length: > 0 } piece:
-                    yield return Event(new PromptDeltaEvent { Text = piece });
+                    yield return PromptEngineEvent.Happened(new PromptDeltaEvent { Text = piece });
                     break;
                 case "session.reasoning.delta" when data.TryGetProperty("delta", out JsonElement thought) && thought.GetString() is { Length: > 0 } reasoning:
-                    yield return Event(new PromptThinkingEvent { Text = reasoning });
+                    yield return PromptEngineEvent.Happened(new PromptThinkingEvent { Text = reasoning });
                     break;
                 case "session.compaction.started" when !compacting:
-                    yield return Event(new PromptNoticeEvent { Text = notices.Compacting });
+                    yield return PromptEngineEvent.Happened(new PromptNoticeEvent { Text = notices.Compacting });
                     break;
                 case "session.synthetic" when data.TryGetProperty("text", out JsonElement note) && note.GetString() is { } reminder && reminder.Contains("output token limit", StringComparison.Ordinal):
-                    yield return Event(new PromptNoticeEvent { Text = notices.Continuing });
+                    yield return PromptEngineEvent.Happened(new PromptNoticeEvent { Text = notices.Continuing });
                     break;
                 case "session.text.ended" when data.TryGetProperty("text", out JsonElement text) && text.GetString()?.Trim() is { Length: > 0 } reply:
                     yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Reply, Text = structured ? schemas.Bare(reply) : reply };
@@ -346,23 +296,26 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
                     names[id.GetString() ?? string.Empty] = name.GetString() ?? string.Empty;
                     break;
                 case "session.tool.called":
-                    yield return Event(Called(data));
+                    yield return PromptEngineEvent.Happened(Called(data));
                     break;
                 case "session.tool.success":
-                    yield return Event(new PromptToolResultEvent { Id = Id(data), Output = Output(data), IsError = false });
+                    yield return PromptEngineEvent.Happened(new PromptToolResultEvent { Id = Id(data), Output = Output(data), IsError = false });
                     break;
                 case "session.tool.failed":
-                    yield return Event(new PromptToolResultEvent { Id = Id(data), Output = engine.ErrorText(data), IsError = true });
+                    yield return PromptEngineEvent.Happened(new PromptToolResultEvent { Id = Id(data), Output = engine.ErrorText(data), IsError = true });
                     break;
                 case "session.step.ended":
                     Counted(data);
                     break;
                 case "session.inbox.delivered":
-                    if (Delivered(data) is { } read)
+                    if (data.TryGetProperty("inboxID", out JsonElement inbox) && turn.Record(inbox.GetString() ?? string.Empty) is { } read)
                     {
-                        yield return read;
+                        yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Read, Text = read };
                     }
 
+                    break;
+                case "session.compaction.ended":
+                    Compacted(data);
                     break;
                 case "session.compaction.failed":
                 case "session.execution.failed":
@@ -371,26 +324,56 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
                         yield return output;
                     }
 
-                    if (Used() is { } used)
+                    // The execution of a failed compaction goes on to report its own end, which the next prompt must not take for its.
+                    if (kind.GetString() == "session.compaction.failed")
                     {
-                        yield return used;
+                        Stop();
                     }
 
-                    PromptFailure failure = engine.Failure(data);
-                    yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = failure.Message, Failure = failure };
+                    turn.Complete();
+
+                    foreach (PromptEngineEvent output in report.Failed(engine.Failure(data)))
+                    {
+                        yield return output;
+                    }
+
                     yield break;
-                case "session.execution.succeeded" or "session.execution.interrupted":
+                case "session.execution.succeeded":
+                    (IReadOnlyList<string> recorded, IReadOnlyList<string> held) = await turn.Settle();
+
+                    foreach (string id in recorded)
+                    {
+                        yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Read, Text = id };
+                    }
+
+                    // Input that came as the execution ended starts another, which belongs to this work.
+                    if (held.Count > 0)
+                    {
+                        isLate = true;
+                        break;
+                    }
+
+                    turn.Complete();
+
+                    foreach (PromptEngineEvent output in report.Finished())
+                    {
+                        yield return output;
+                    }
+
+                    yield break;
+                case "session.execution.interrupted":
                     foreach (PromptEngineEvent output in await Settle(cancellation))
                     {
                         yield return output;
                     }
 
-                    if (!compacting)
+                    turn.Complete();
+
+                    foreach (PromptEngineEvent output in report.Finished())
                     {
-                        yield return Event(new PromptUsageEvent { Usage = spent });
+                        yield return output;
                     }
 
-                    yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Finished };
                     yield break;
             }
         }
@@ -404,90 +387,43 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         return new PromptRetryEvent { Attempt = attempt, Delay = delay, Failure = engine.Failure(data) };
     }
 
-    private PromptEngineEvent? Used()
-        => spent is { InputTokens: 0, CachedInputTokens: 0, OutputTokens: 0 } ? null : Event(new PromptUsageEvent { Usage = spent });
-
-    private void Forget()
-    {
-        lock (steering)
-        {
-            waiting.Clear();
-            taken.Clear();
-            steers.Clear();
-            (promptMessage, promptId) = (null, null);
-        }
-    }
-
-    private async Task Admit(PromptInput input, CancellationToken cancellation = default)
-    {
-        JsonElement posted = await Send(HttpMethod.Post, $"/api/session/{session}/prompt", Input(Said(input), input.Attachments, "steer"), cancellation);
-
-        if (input.Id is not null)
-        {
-            lock (steering)
-            {
-                waiting[Id(posted)] = input.Id;
-            }
-        }
-    }
-
-    private PromptEngineEvent? Delivered(JsonElement data)
-    {
-        string inbox = data.TryGetProperty("inboxID", out JsonElement found) ? found.GetString() ?? string.Empty : string.Empty;
-
-        lock (steering)
-        {
-            taken.Add(inbox);
-            string? id = inbox == promptMessage ? promptId : waiting.GetValueOrDefault(inbox);
-            return id is not null ? new PromptEngineEvent { Kind = PromptEngineEventKind.Read, Text = id } : null;
-        }
-    }
-
     // OpenCode keeps input the AI did not get to for the next prompt. It is taken out of its inbox, since the library gives it again itself.
     private async Task<IReadOnlyList<PromptEngineEvent>> Settle(CancellationToken cancellation = default)
     {
-        running = false;
-        Task[] sending;
+        (IReadOnlyList<string> recorded, IReadOnlyList<string> held) = await turn.Settle();
+        await Release(held, cancellation);
+        return [.. recorded.Select(id => new PromptEngineEvent { Kind = PromptEngineEventKind.Read, Text = id })];
+    }
 
-        lock (steering)
-        {
-            sending = [.. steers];
-        }
-
-        await Task.WhenAll(sending).ContinueWith(static _ => { }, CancellationToken.None);
-
-        List<PromptEngineEvent> read = [];
-        List<string> left = [];
-
-        lock (steering)
-        {
-            foreach ((string inbox, string id) in waiting)
-            {
-                if (taken.Contains(inbox))
-                {
-                    read.Add(new PromptEngineEvent { Kind = PromptEngineEventKind.Read, Text = id });
-                }
-                else
-                {
-                    left.Add(inbox);
-                }
-            }
-
-            waiting.Clear();
-        }
-
-        foreach (string inbox in left)
+    private async Task Release(IReadOnlyList<string> held, CancellationToken cancellation = default)
+    {
+        foreach (string inbox in held)
         {
             await Withdraw(inbox, cancellation);
         }
 
         // Input that reached an execution which had ended starts another, which nothing would read.
-        if (left.Count > 0)
+        if (held.Count > 0)
         {
             await Abandon(cancellation);
         }
+    }
 
-        return read;
+    // Whether the server says anything more, if only that it is gone.
+    private async Task<bool> Follows(CancellationToken cancellation = default)
+    {
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        limit.CancelAfter(beginning);
+
+        try
+        {
+            await events.Reader.WaitToReadAsync(limit.Token);
+            return true;
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+            return false;
+        }
     }
 
     private async Task Withdraw(string inbox, CancellationToken cancellation = default)
@@ -496,7 +432,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         {
             await Send(HttpMethod.Delete, $"/api/session/{session}/inbox/{inbox}", null, cancellation);
         }
-        catch (PromptSessionException)
+        catch (PromptException)
         {
         }
     }
@@ -510,7 +446,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         {
             listed = await Send(HttpMethod.Get, $"/api/session/{session}/inbox", null, cancellation);
         }
-        catch (PromptSessionException)
+        catch (PromptException)
         {
             return;
         }
@@ -529,7 +465,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         string id = Id(data);
         string title = names.GetValueOrDefault(id, string.Empty);
         (string? server, string tool) = Split(title);
-        return new PromptToolCallEvent { Id = id, Server = server, Name = tool, Input = data.TryGetProperty("input", out JsonElement input) ? JsonNode.Parse(input.GetRawText())?.ToJsonString() ?? "{}" : "{}" };
+        return new PromptToolCallEvent { Id = id, Server = server, Name = tool, Input = (data.TryGetProperty("input", out JsonElement input) ? input : default).AsInput() };
     }
 
     private string Id(JsonElement data)
@@ -563,20 +499,30 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         long cached = tokens.TryGetProperty("cache", out JsonElement cache) ? engine.Count(cache, "read") : 0;
         long input = engine.Count(tokens, "input");
         long output = engine.Count(tokens, "output") + engine.Count(tokens, "reasoning");
-        spent = spent.Plus(new PromptUsage { InputTokens = input, CachedInputTokens = cached, OutputTokens = output });
+        report.Add(new PromptUsage { InputTokens = input, CachedInputTokens = cached, OutputTokens = output });
         context = new PromptContext { Tokens = input + cached + output, Limit = Limit() };
     }
 
-    private long Limit()
-        => choices.FirstOrDefault(choice => choice.Provider == provider && choice.Model == model)?.Context ?? 0;
+    // The conversation is what the summary says now, until the next prompt tells what it takes with the instructions and tools.
+    private void Compacted(JsonElement data)
+    {
+        if (!data.TryGetProperty("tokens", out JsonElement tokens) || tokens.ValueKind != JsonValueKind.Object)
+        {
+            context = null;
+            return;
+        }
 
-    private PromptEngineEvent Event(PromptEvent output)
-        => new() { Kind = PromptEngineEventKind.Event, Event = output };
+        long output = engine.Count(tokens, "output") + engine.Count(tokens, "reasoning");
+        report.Add(new PromptUsage { InputTokens = engine.Count(tokens, "input"), CachedInputTokens = tokens.TryGetProperty("cache", out JsonElement cache) ? engine.Count(cache, "read") : 0, OutputTokens = output });
+        context = new PromptContext { Tokens = engine.Count(tokens, "output"), Limit = Limit() };
+    }
+
+    private long? Limit()
+        => choices.FirstOrDefault(choice => choice.Provider == provider && choice.Model == model)?.Context is > 0 and long limit ? limit : null;
 
     private string Said(PromptInput prompt)
     {
-        IPromptEngine generic = engine;
-        string said = generic.Plain(prompt);
+        string said = engine.Plain(prompt);
         return prompt.Schema is { } schema ? $"{said}\n\nAnswer with a single JSON object that follows this JSON Schema and nothing else: no code fence and no commentary.\n{schema}" : said;
     }
 
@@ -603,7 +549,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         {
             await Send(HttpMethod.Post, $"/api/session/{session}/interrupt", null, cancellation);
         }
-        catch (PromptSessionException)
+        catch (PromptException)
         {
         }
     }
@@ -622,6 +568,22 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
             return;
         }
 
+        try
+        {
+            await Connect(cancellation);
+        }
+        finally
+        {
+            // The address of the server is reported once, so a start that failed halfway cannot be tried again.
+            if (!opened)
+            {
+                Stop();
+            }
+        }
+    }
+
+    private async Task Connect(CancellationToken cancellation = default)
+    {
         using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         limit.CancelAfter(answer);
         string url;
@@ -639,7 +601,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
             Stop();
-            throw new PromptSessionException($"{engine.Identifier} did not start its server in time.");
+            throw new PromptException($"{engine.Identifier} did not start its server in time.");
         }
 
         string password = process.StartInfo.Environment.TryGetValue("OPENCODE_SERVER_PASSWORD", out string? given) ? given ?? string.Empty : string.Empty;
@@ -654,7 +616,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         if (session is null)
         {
             JsonElement created = await Send(HttpMethod.Post, "/api/session", new JsonObject(), cancellation);
-            session = created.TryGetProperty("id", out JsonElement id) && id.GetString() is { Length: > 0 } text ? text : throw new PromptSessionException($"{engine.Identifier} did not report the session.");
+            session = created.TryGetProperty("id", out JsonElement id) && id.GetString() is { Length: > 0 } text ? text : throw new PromptException($"{engine.Identifier} did not report the session.");
         }
         else
         {
@@ -689,7 +651,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
                     {
                         _ = await Send(HttpMethod.Post, $"/api/experimental/mcp/{Uri.EscapeDataString(name)}/connect", null, cancellation);
                     }
-                    catch (PromptSessionException)
+                    catch (PromptException)
                     {
                     }
                 }
@@ -700,7 +662,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
 
             if (required.FirstOrDefault(name => broken.Contains(name)) is { } lost)
             {
-                throw new PromptSessionException($"{engine.Identifier} could not connect to the tools of the library (the MCP server '{lost}'), so it would have none.");
+                throw new PromptException($"{engine.Identifier} could not connect to the tools of the library (the MCP server '{lost}'), so it would have none.");
             }
 
             if (settled)
@@ -720,12 +682,26 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
                     return;
                 }
 
-                throw new PromptSessionException($"{engine.Identifier} did not connect to its tools in time.");
+                throw new PromptException($"{engine.Identifier} did not connect to its tools in time.");
             }
 
             await Task.Delay(engine.PollInterval, cancellation);
         }
     }
+
+    private async Task<IReadOnlyList<PromptEngineEvent>> Servers(CancellationToken cancellation = default)
+    {
+        if (start.Servers.All(server => server.Tools is not null))
+        {
+            return [];
+        }
+
+        JsonElement list = await Send(HttpMethod.Get, "/api/mcp", null, cancellation);
+        return list.ValueKind == JsonValueKind.Array ? [.. list.EnumerateArray().Where(server => server.TryGetProperty("status", out _)).SelectMany(server => PromptEngineEvent.Server(Text(server, "name"), Text(server.GetProperty("status"), "status"), Text(server.GetProperty("status"), "error")))] : [];
+    }
+
+    private string? Text(JsonElement element, string name)
+        => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     private async Task Configure(PromptInput prompt, CancellationToken cancellation = default)
     {
@@ -773,8 +749,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
                 string providerId = entry.TryGetProperty("providerID", out JsonElement owner) ? owner.GetString() ?? string.Empty : string.Empty;
                 string modelId = entry.TryGetProperty("modelID", out JsonElement id) ? id.GetString() ?? string.Empty : string.Empty;
                 long window = entry.TryGetProperty("limit", out JsonElement limit) ? engine.Count(limit, "context") : 0;
-                IReadOnlyList<string> variants = entry.TryGetProperty("variants", out JsonElement options) && options.ValueKind == JsonValueKind.Array ? [.. options.EnumerateArray().Select(option => option.TryGetProperty("id", out JsonElement name) ? name.GetString() ?? string.Empty : string.Empty).Where(name => name.Length > 0)] : [];
-                choices.Add(new Choice(providerId, modelId, window, variants));
+                choices.Add(new Choice(providerId, modelId, window));
             }
         }
 
@@ -793,7 +768,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
             string? modelId = value.ValueKind == JsonValueKind.Object && (value.TryGetProperty("modelID", out JsonElement id) || value.TryGetProperty("id", out id)) ? id.GetString() : null;
             return providerId is not null && modelId is not null ? (providerId, modelId) : null;
         }
-        catch (PromptSessionException)
+        catch (PromptException)
         {
             return null;
         }
@@ -815,7 +790,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
 
             if (!response.IsSuccessStatusCode)
             {
-                throw new PromptSessionException(Reason(text, response));
+                throw new PromptException(Reason(text, response));
             }
 
             if (text.Length == 0)
@@ -828,8 +803,7 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            Stop();
-            throw new PromptSessionException($"{engine.Identifier} did not answer a request in time.");
+            throw new PromptException(host.Unanswered());
         }
         catch (HttpRequestException)
         {
@@ -907,11 +881,8 @@ internal sealed class OpenCodeProcess(OpenCodeEngine engine, Process process, Pr
         }
     }
 
-    private async Task<PromptSessionException> Ended()
-    {
-        string detail = process.HasExited ? (await errors).Trim() : string.Empty;
-        return new PromptSessionException(detail.Length > 0 ? detail : $"{engine.Identifier} stopped.");
-    }
+    private async Task<PromptException> Ended()
+        => new(await host.Ended());
 
-    private sealed record Choice(string Provider, string Model, long Context, IReadOnlyList<string> Variants);
+    private sealed record Choice(string Provider, string Model, long Context);
 }

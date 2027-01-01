@@ -42,6 +42,43 @@ public sealed class CopilotHomeTests : IDisposable
         Assert.True(Directory.Exists(Path.Combine(home, "session-state")));
     }
 
+    [Theory]
+    [InlineData("{\"trustedFolders\":[]}")]
+    [InlineData(null)]
+    public void Prepare_AfterTheUserSignedOut_RemovesTheSignInAndKeepsTheRest(string? user)
+    {
+        File.WriteAllText(temp.Combine("config.json"), "{\"loggedInUsers\":[{\"login\":\"someone\"}],\"copilotTokens\":{\"a\":\"secret\"}}");
+        string own = Path.Combine(homes.Prepare(temp.Path), "config.json");
+        JsonObject added = JsonNode.Parse(File.ReadAllText(own))!.AsObject();
+        added["firstLaunchAt"] = "today";
+        File.WriteAllText(own, added.ToJsonString());
+
+        if (user is null)
+        {
+            File.Delete(temp.Combine("config.json"));
+        }
+        else
+        {
+            File.WriteAllText(temp.Combine("config.json"), user);
+        }
+
+        homes.Prepare(temp.Path);
+
+        Assert.Equal("{\"firstLaunchAt\":\"today\"}", File.ReadAllText(own));
+    }
+
+    [Fact]
+    public void Prepare_WhileTheFileOfTheUserCannotBeRead_KeepsTheSignIn()
+    {
+        File.WriteAllText(temp.Combine("config.json"), "{\"loggedInUsers\":[]}");
+        string own = Path.Combine(homes.Prepare(temp.Path), "config.json");
+        File.WriteAllText(temp.Combine("config.json"), "{\"logged");
+
+        homes.Prepare(temp.Path);
+
+        Assert.Contains("loggedInUsers", File.ReadAllText(own));
+    }
+
     [Fact]
     public void Prepare_WithoutASignInWritesNone()
         => Assert.False(File.Exists(Path.Combine(homes.Prepare(temp.Path), "config.json")));

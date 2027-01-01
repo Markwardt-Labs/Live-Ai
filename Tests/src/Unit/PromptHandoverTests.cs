@@ -77,14 +77,14 @@ public sealed class PromptHandoverTests
         => handover.Write("abc", entries, false, budget, ".liveai-session/history.md");
 
     private PromptHistoryEntry Input(string text)
-        => new() { Event = new PromptInputEvent { Text = text } };
+        => new() { Event = new PromptInputEvent { Text = text }, Point = default };
 
     private PromptHistoryEntry Reply(string text)
-        => new() { Event = new PromptMessageEvent { Text = text } };
+        => new() { Event = new PromptMessageEvent { Text = text }, Point = default };
 
     private PromptHistoryEntry Call(string id, string name, string input)
-        => new() { Event = new PromptToolCallEvent { Id = id, Server = "liveai", Name = name, Input = input } };
+        => new() { Event = new PromptToolCallEvent { Id = id, Server = "liveai", Name = name, Input = JsonElement.Parse(input) }, Point = default };
 
     private PromptHistoryEntry Result(string id, string output)
-        => new() { Event = new PromptToolResultEvent { Id = id, Output = output } };
+        => new() { Event = new PromptToolResultEvent { Id = id, Output = output }, Point = default };
 }

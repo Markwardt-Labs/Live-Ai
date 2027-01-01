@@ -5,20 +5,6 @@ namespace Markwardt.LiveAi;
 /// </summary>
 internal sealed class SpoolStream : Stream
 {
-    private readonly TieredStore owner;
-
-    private readonly string path;
-
-    private Stream inner;
-
-    private string? spoolPath;
-
-    private readonly bool placeholder;
-
-    private bool finished;
-
-    private bool failed;
-
     /// <summary>
     /// Initializes a new instance of the <see cref="SpoolStream" /> class.
     /// </summary>
@@ -28,11 +14,13 @@ internal sealed class SpoolStream : Stream
     /// <param name="seedFile">The file that holds the bytes the file has now, or <see langword="null" />.</param>
     /// <param name="atEnd">Whether writing starts at the end of what the file has now.</param>
     /// <param name="placeholder">Whether opening the stream created the file, which is then removed if the stream fails.</param>
-    public SpoolStream(TieredStore owner, string path, byte[]? seed, string? seedFile, bool atEnd, bool placeholder)
+    /// <param name="isWhole">Whether the content is stored only once it is complete, when the stream is closed, and not when it is flushed.</param>
+    public SpoolStream(TieredStore owner, string path, byte[]? seed, string? seedFile, bool atEnd, bool placeholder, bool isWhole)
     {
         this.owner = owner;
         this.path = path;
         this.placeholder = placeholder;
+        this.isWhole = isWhole;
         inner = new MemoryStream();
 
         if (seed is not null)
@@ -46,6 +34,22 @@ internal sealed class SpoolStream : Stream
 
         inner.Position = atEnd ? inner.Length : 0;
     }
+
+    private readonly TieredStore owner;
+
+    private readonly string path;
+
+    private Stream inner;
+
+    private string? spoolPath;
+
+    private readonly bool placeholder;
+
+    private readonly bool isWhole;
+
+    private bool finished;
+
+    private bool failed;
 
     /// <inheritdoc />
     public override bool CanRead => !finished;
@@ -92,22 +96,40 @@ internal sealed class SpoolStream : Stream
     /// <inheritdoc />
     public override void Write(byte[] buffer, int offset, int count)
     {
-        Reserve(inner.Position + count);
-        inner.Write(buffer, offset, count);
+        Write(buffer.AsSpan(offset, count));
     }
 
     /// <inheritdoc />
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         Reserve(inner.Position + buffer.Length);
-        inner.Write(buffer);
+
+        try
+        {
+            inner.Write(buffer);
+        }
+        catch
+        {
+            failed = true;
+            throw;
+        }
     }
 
     /// <inheritdoc />
-    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default)
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default)
     {
         Reserve(inner.Position + buffer.Length);
-        return inner.WriteAsync(buffer, cancellation);
+
+        try
+        {
+            await inner.WriteAsync(buffer, cancellation);
+        }
+        catch
+        {
+            // Half of a content is not one to keep.
+            failed = true;
+            throw;
+        }
     }
 
     /// <inheritdoc />
@@ -117,8 +139,7 @@ internal sealed class SpoolStream : Stream
     /// <inheritdoc />
     public override void WriteByte(byte value)
     {
-        Reserve(inner.Position + 1);
-        inner.WriteByte(value);
+        Write([value]);
     }
 
     /// <inheritdoc />
@@ -126,7 +147,10 @@ internal sealed class SpoolStream : Stream
     {
         if (inner is MemoryStream memory)
         {
-            owner.Commit(path, memory.ToArray(), null, memory.Length);
+            if (!isWhole)
+            {
+                owner.Commit(path, memory.ToArray(), null, memory.Length);
+            }
         }
         else
         {

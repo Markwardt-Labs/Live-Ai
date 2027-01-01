@@ -9,9 +9,9 @@ public sealed class BroadcastTests
     {
         Recorder<int> first = new();
         Recorder<int> second = new();
-        broadcast.Subscribe(first);
+        broadcast.Watch(first.Add);
         broadcast.Publish(1);
-        broadcast.Subscribe(second);
+        broadcast.Watch(second.Add);
 
         broadcast.Publish(2);
         await broadcast.Delivered();
@@ -21,13 +21,13 @@ public sealed class BroadcastTests
     }
 
     [Fact]
-    public async Task ANewWatcher_IsGivenOnlyWhatIsPublishedAfterItSubscribes()
+    public async Task ANewWatcher_IsGivenOnlyWhatIsPublishedAfterItCame()
     {
         broadcast.Publish(1);
         broadcast.Publish(2);
         Recorder<int> late = new();
 
-        broadcast.Subscribe(late);
+        broadcast.Watch(late.Add);
         broadcast.Publish(3);
         await broadcast.Delivered();
 
@@ -39,7 +39,7 @@ public sealed class BroadcastTests
     {
         Recorder<int> recorder = new();
 
-        broadcast.Subscribe(recorder);
+        broadcast.Watch(recorder.Add);
         await broadcast.Delivered();
 
         Assert.Empty(recorder.Values);
@@ -49,7 +49,7 @@ public sealed class BroadcastTests
     public async Task Dispose_StopsTheWatcherAndIsRepeatable()
     {
         Recorder<int> recorder = new();
-        IDisposable subscription = broadcast.Subscribe(recorder);
+        IDisposable subscription = broadcast.Watch(recorder.Add);
         broadcast.Publish(1);
         await broadcast.Delivered();
 
@@ -62,90 +62,125 @@ public sealed class BroadcastTests
     }
 
     [Fact]
-    public async Task Complete_TellsEveryoneOnceAndLaterWatchersAtOnce()
+    public async Task Complete_DeliversWhatWasPublishedAndNothingMore()
     {
         Recorder<int> recorder = new();
-        broadcast.Subscribe(recorder);
-
-        broadcast.Complete();
-        broadcast.Complete();
+        broadcast.Watch(recorder.Add);
         broadcast.Publish(1);
-        Recorder<int> late = new();
-        broadcast.Subscribe(late);
-        await recorder.Ended();
-        await late.Ended();
 
-        Assert.True(recorder.IsCompleted);
-        Assert.Empty(recorder.Values);
-        Assert.Empty(late.Values);
-        Assert.True(late.IsCompleted);
-        Assert.Null(late.Error);
-    }
-
-    [Fact]
-    public async Task Fail_TellsEveryoneTheErrorAndLaterWatchersAtOnce()
-    {
-        InvalidOperationException error = new("broke");
-        Recorder<int> recorder = new();
-        broadcast.Subscribe(recorder);
-
-        broadcast.Fail(error);
         broadcast.Complete();
+        broadcast.Complete();
+        broadcast.Publish(2);
         Recorder<int> late = new();
-        broadcast.Subscribe(late);
-        await recorder.Ended();
-        await late.Ended();
+        broadcast.Watch(late.Add).Dispose();
+        await broadcast.Delivered();
+        await recorder.Until(values => values.Count > 0);
 
-        Assert.Same(error, recorder.Error);
-        Assert.False(recorder.IsCompleted);
-        Assert.Same(error, late.Error);
-        Assert.False(late.IsCompleted);
+        Assert.Equal([1], recorder.Values);
+        Assert.Empty(late.Values);
     }
 
     [Fact]
-    public async Task AWatcherThatThrows_IsDroppedWithoutDisturbingTheOthers()
+    public async Task Events_GivesWhatIsPublishedFromTheCallOnUntilTheEnd()
     {
-        Mock<IObserver<int>> bad = new();
-        bad.Setup(mock => mock.OnNext(It.IsAny<int>())).Throws(new InvalidOperationException("bad watcher"));
+        broadcast.Publish(1);
+        IAsyncEnumerable<int> events = broadcast.Events();
+        broadcast.Publish(2);
+        broadcast.Publish(3);
+        broadcast.Complete();
+
+        Assert.Equal([2, 3], await events.ToListAsync());
+        Assert.Empty(await broadcast.Events().ToListAsync());
+    }
+
+    [Fact]
+    public async Task Events_ThatNobodyReads_HoldNothingUpAndCanBeCancelled()
+    {
+        using CancellationTokenSource cancellation = new();
+        IAsyncEnumerable<int> events = broadcast.Events(cancellation.Token);
+        broadcast.Publish(1);
+        await broadcast.Delivered().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Task<List<int>> reading = events.ToListAsync().AsTask();
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reading.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task Delivered_WaitsForASlowWatcherUntilItIsCancelled()
+    {
+        using ManualResetEventSlim release = new();
+        broadcast.Watch(_ => release.Wait());
+        broadcast.Publish(1);
+        using CancellationTokenSource cancellation = new();
+
+        Task cancelled = broadcast.Delivered(cancellation.Token);
+        Task waiting = broadcast.Delivered();
+        await Task.Delay(50);
+        Assert.False(cancelled.IsCompleted || waiting.IsCompleted);
+        await cancellation.CancelAsync();
+        await cancelled.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(waiting.IsCompleted);
+
+        release.Set();
+        await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Delivered_AskedByAWatcherAlsoThroughOtherWork_DoesNotWaitForItself()
+    {
+        TaskCompletionSource asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        broadcast.Watch(_ =>
+        {
+            Task.Run(() => broadcast.Delivered()).Wait(TimeSpan.FromSeconds(10));
+            asked.TrySetResult();
+        });
+
+        broadcast.Publish(1);
+
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task AWatcherThatThrows_IsReportedAndStillGivenWhatFollows()
+    {
+        ConcurrentQueue<Exception> failures = new();
+        Broadcast<int> broadcast = new(exception =>
+        {
+            failures.Enqueue(exception);
+            throw new InvalidOperationException("bad logger");
+        });
+        List<int> bad = [];
         Recorder<int> good = new();
-        broadcast.Subscribe(bad.Object);
-        broadcast.Subscribe(good);
+        broadcast.Watch(value =>
+        {
+            bad.Add(value);
+            throw new InvalidOperationException("bad watcher");
+        });
+        broadcast.Watch(good.Add);
 
         broadcast.Publish(1);
         await broadcast.Delivered();
         broadcast.Publish(2);
         await broadcast.Delivered();
 
-        bad.Verify(mock => mock.OnNext(It.IsAny<int>()), Times.Once);
+        Assert.Equal([1, 2], bad);
+        Assert.Equal(["bad watcher", "bad watcher"], failures.Select(failure => failure.Message));
         Assert.Equal([1, 2], good.Values);
-    }
-
-    [Fact]
-    public async Task AWatcherThatThrowsWhenTheSequenceEnds_DoesNotStopTheOthersFromBeingTold()
-    {
-        Mock<IObserver<int>> bad = new();
-        bad.Setup(mock => mock.OnCompleted()).Throws(new InvalidOperationException("bad watcher"));
-        Recorder<int> good = new();
-        broadcast.Subscribe(bad.Object);
-        broadcast.Subscribe(good);
-
-        broadcast.Complete();
-        await good.Ended();
-
-        Assert.True(good.IsCompleted);
     }
 
     [Fact]
     public async Task Publish_FromSeveralThreadsWhileWatchersComeAndGo_NeverFails()
     {
         Recorder<int> steady = new();
-        broadcast.Subscribe(steady);
+        broadcast.Watch(steady.Add);
 
         await Task.WhenAll(Enumerable.Range(0, 4).Select(worker => Task.Run(() =>
         {
             for (int index = 0; index < 500; index++)
             {
-                broadcast.Subscribe(new Recorder<int>()).Dispose();
+                broadcast.Watch(new Recorder<int>().Add).Dispose();
                 broadcast.Publish(worker);
             }
         })));
@@ -158,11 +193,9 @@ public sealed class BroadcastTests
     public async Task ASlowWatcher_NeverHoldsUpThePublisherOrTheOtherWatchers()
     {
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Mock<IObserver<int>> slow = new();
-        slow.Setup(mock => mock.OnNext(It.IsAny<int>())).Callback(() => release.Task.Wait());
         Recorder<int> quick = new();
-        broadcast.Subscribe(slow.Object);
-        broadcast.Subscribe(quick);
+        broadcast.Watch(_ => release.Task.Wait());
+        broadcast.Watch(quick.Add);
 
         Task publishing = Task.Run(() =>
         {
@@ -182,31 +215,18 @@ public sealed class BroadcastTests
     public async Task AWatcherThatPublishesFromItsCallback_DoesNotDeadlockOrReorderWhatTheOthersSee()
     {
         Recorder<int> other = new();
-        broadcast.Subscribe(new Echo(broadcast));
-        broadcast.Subscribe(other);
-
-        broadcast.Publish(1);
-        await other.Until(values => values.Count >= 2);
-
-        Assert.Equal([1, 100], other.Values);
-    }
-
-    private sealed class Echo(Broadcast<int> broadcast) : IObserver<int>
-    {
-        public void OnNext(int value)
+        broadcast.Watch(value =>
         {
             if (value < 100)
             {
                 broadcast.Publish(100);
             }
-        }
+        });
+        broadcast.Watch(other.Add);
 
-        public void OnCompleted()
-        {
-        }
+        broadcast.Publish(1);
+        await other.Until(values => values.Count >= 2);
 
-        public void OnError(Exception error)
-        {
-        }
+        Assert.Equal([1, 100], other.Values);
     }
 }

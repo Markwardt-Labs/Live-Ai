@@ -43,5 +43,10 @@ internal enum PromptEngineEventKind
     /// <summary>
     /// The tool said that a compaction failed while it reports the work as done. It is not reported further.
     /// </summary>
-    Uncompacted
+    Uncompacted,
+
+    /// <summary>
+    /// The model answers, told by a tool that leaves out what it writes. It is not reported further.
+    /// </summary>
+    Working
 }

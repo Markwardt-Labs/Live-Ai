@@ -47,7 +47,7 @@ public sealed class PromptAttachmentsTests
         PromptAttachment pdf = Attachment("a.pdf", "application/pdf");
 
         Assert.Equal([pdf], new[] { pdf }.AsReadOnly().Prepare("go", claude).Binary);
-        NotSupportedException exception = Assert.Throws<NotSupportedException>(() => new[] { pdf }.AsReadOnly().Prepare("go", codex));
+        PromptException exception = PromptAssert.Refuses(PromptFailureKind.Unsupported, () => new[] { pdf }.AsReadOnly().Prepare("go", codex));
         Assert.Contains("Codex cannot be given the attachment 'a.pdf' of type 'application/pdf'", exception.Message);
         Assert.DoesNotContain("PDF documents", exception.Message);
     }
@@ -55,7 +55,7 @@ public sealed class PromptAttachmentsTests
     [Fact]
     public void Prepare_RefusesATypeThatIsNeitherShownNorText_AndSaysWhatToDoInstead()
     {
-        NotSupportedException exception = Assert.Throws<NotSupportedException>(() => new[] { Attachment("a.zip", "application/zip") }.AsReadOnly().Prepare("go", claude));
+        PromptException exception = PromptAssert.Refuses(PromptFailureKind.Unsupported, () => new[] { Attachment("a.zip", "application/zip") }.AsReadOnly().Prepare("go", claude));
 
         Assert.Contains("Claude Code cannot be given the attachment 'a.zip'", exception.Message);
         Assert.Contains("and so are PDF documents", exception.Message);
@@ -135,5 +135,16 @@ public sealed class PromptAttachmentsTests
         Assert.Equal("image/jpeg", attachment.MediaType);
         Assert.Equal(new byte[] { 1, 2 }, attachment.Content.ToArray());
         await Assert.ThrowsAsync<FileNotFoundException>(() => store.ReadAttachment("nope.png"));
+    }
+
+    [Fact]
+    public void FitPrompt_CountsTheNumberAndTheSizeTogether()
+    {
+        PromptAttachment small = Attachment("a.png", "image/png");
+        PromptAttachment large = Attachment("b.png", "image/png", new byte[16 * 1024 * 1024]);
+
+        Assert.True(Enumerable.Repeat(small, 20).ToArray().AsReadOnly().FitPrompt);
+        Assert.False(Enumerable.Repeat(small, 21).ToArray().AsReadOnly().FitPrompt);
+        Assert.False(new[] { large, large }.AsReadOnly().FitPrompt);
     }
 }

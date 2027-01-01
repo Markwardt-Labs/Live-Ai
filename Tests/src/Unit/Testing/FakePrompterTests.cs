@@ -19,7 +19,7 @@ public sealed class FakePrompterTests
     [Fact]
     public async Task Create_UsesTheKeyOfTheEnvironmentUnlessTheSetupHasItsOwn()
     {
-        FakePrompter prompter = new() { Environment = new PromptEnvironment { ClaudeApiKey = "claude-env", CodexApiKey = "codex-env" } };
+        FakePrompter prompter = new(new PromptEnvironment { ClaudeApiKey = "claude-env", CodexApiKey = "codex-env" });
 
         FakePromptSession claude = (FakePromptSession)await prompter.Create(new ClaudeSetup());
         FakePromptSession own = (FakePromptSession)await prompter.Create(new ClaudeSetup { ApiKey = "own" });
@@ -29,11 +29,11 @@ public sealed class FakePrompterTests
     }
 
     [Fact]
-    public async Task Create_StartsTheConfigurationOfTheSessionWithTheConfigurationOfTheEnvironment()
+    public async Task Create_StartsTheConfigurationOfTheSessionWithTheOptions()
     {
-        FakePrompter prompter = new() { Environment = new PromptEnvironment { Capability = PromptCapability.Strong, Effort = PromptEffort.Low, IsShellAllowed = true, IsSystemAccessAllowed = true, IsWebAllowed = true, IsImageGenerationAllowed = true, Instructions = "Be brief." } };
+        FakePrompter prompter = new();
 
-        FakePromptSession session = (FakePromptSession)await prompter.Create(new ClaudeSetup());
+        FakePromptSession session = (FakePromptSession)await prompter.Create(new ClaudeSetup(), new PromptSessionOptions { Model = PromptCapability.Strong, Effort = PromptEffort.Low, IsShellAllowed = true, IsSystemAccessAllowed = true, IsWebAllowed = true, IsImageGenerationAllowed = true, Instructions = "Be brief." });
 
         Assert.Equal((PromptCapability.Strong, PromptEffort.Low, true, true, true, true, "Be brief."), (session.Configuration.Model.Capability, session.Configuration.Effort.Effort!.Value, session.Configuration.IsShellAllowed, session.Configuration.IsSystemAccessAllowed, session.Configuration.IsWebAllowed, session.Configuration.IsImageGenerationAllowed, session.Configuration.Instructions));
     }
@@ -44,11 +44,45 @@ public sealed class FakePrompterTests
         FakePrompter prompter = new();
 
         FakePromptSession codex = (FakePromptSession)await prompter.Create(new CodexSetup { ApiKey = "k" });
-        FakePromptSession local = (FakePromptSession)await prompter.Create(new LocalSetup { Overrides = new PromptServerSettings { Models = PromptCapabilityModels.All("m") } });
+        FakePromptSession local = (FakePromptSession)await prompter.Create(new LocalSetup { Models = PromptCapabilityModels.All("m") });
 
         Assert.Equal(("k", null), (codex.ApiKey, local.ApiKey));
         Assert.Equal([PromptProvider.Codex, PromptProvider.Local], (await prompter.List()).Select(info => info.Provider).Order());
         Assert.Equal((PromptProvider.Codex, PromptProvider.Local), (codex.Provider, local.Provider));
+    }
+
+    [Fact]
+    public async Task Ask_IsScriptedLikeAnySessionAndRecordsWhatWasAskedApartFromTheSessions()
+    {
+        Queue<string> answers = new(["""{"value":true}""", "second"]);
+        FakePrompter prompter = new() { OnCreate = session => session.Reply(answers.Dequeue()) };
+        ClaudeSetup setup = new() { ApiKey = "key" };
+
+        PromptResult<bool> first = await prompter.Ask<bool>(setup, "allowed?", new PromptAskOptions { Session = new PromptSessionOptions { Instructions = "Be brief." } });
+        PromptResult second = await prompter.Ask(new CodexSetup(), "why?");
+
+        Assert.Equal((true, "second"), (first.Value, second.Text));
+        Assert.Equal(["allowed?", "why?"], prompter.Asked.Select(session => session.Prompts.Single().Text));
+        Assert.Equal([setup, new CodexSetup()], prompter.Asked.Select(session => session.Setup));
+        Assert.Equal("Be brief.", prompter.Asked[0].Configuration.Instructions);
+        Assert.All(prompter.Asked, session => Assert.True(session.IsDisposed));
+        Assert.Empty(prompter.Sessions);
+        Assert.Empty(prompter.Created);
+        await PromptAssert.Fails(PromptFailureKind.NotFound, () => prompter.Load(prompter.Asked[0].Id), "session_missing");
+    }
+
+    [Fact]
+    public async Task Ask_TellsOfAScriptedFailureAndOfAMissingScriptInTheResult()
+    {
+        PromptFailure failure = new() { Kind = PromptFailureKind.UsageLimit, Message = "used up" };
+        FakePrompter failing = new() { OnCreate = session => session.Fail(failure) };
+
+        PromptResult<int> failed = await failing.Ask<int>(new ClaudeSetup(), "count");
+        PromptResult forgotten = await new FakePrompter().Ask(new ClaudeSetup(), "count");
+
+        Assert.Equal((PromptEnd.Failed, failure, 0), (failed.End, failed.Failure, failed.Value));
+        Assert.Equal(PromptEnd.Failed, forgotten.End);
+        Assert.Contains("count", forgotten.Failure!.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -67,7 +101,7 @@ public sealed class FakePrompterTests
         FakePrompter prompter = new();
 
         await Assert.ThrowsAsync<ArgumentNullException>(() => prompter.Create(null!));
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Create(new UnknownOptions()));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Create(new UnknownOptions()));
     }
 
     [Fact]
@@ -88,37 +122,6 @@ public sealed class FakePrompterTests
     }
 
     [Fact]
-    public async Task Load_GivesTheSameSessionAndResumesOneThatWasDisposed()
-    {
-        FakePrompter prompter = new();
-        IPromptSession created = await prompter.Create(new ClaudeSetup());
-
-        Assert.Same(created, await prompter.Load(created.Id));
-        await created.DisposeAsync();
-        IPromptSession resumed = await prompter.Load(created.Id);
-
-        Assert.NotSame(created, resumed);
-        Assert.Equal(created.Id, resumed.Id);
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => prompter.Load("missing"));
-    }
-
-    [Fact]
-    public async Task Move_PutsASessionThatIsClosedInAnotherFolderAndListShowsIt()
-    {
-        using TempFolder first = new();
-        using TempFolder second = new();
-        FakePrompter prompter = new();
-        IPromptSession created = await prompter.Create(new ClaudeSetup { WorkspacePath = first.Path });
-        await created.DisposeAsync();
-
-        await prompter.Move(created.Id, second.Path);
-
-        Assert.Equal(second.Path, Assert.Single(await prompter.List()).WorkspacePath);
-        await using IPromptSession loaded = await prompter.Load(created.Id);
-        Assert.Equal(second.Path, loaded.WorkspacePath);
-    }
-
-    [Fact]
     public async Task Load_RecordsWhenTheSessionWasLoadedAndListOrdersByItButMoveLeavesItAlone()
     {
         ManualTime clock = new();
@@ -129,6 +132,7 @@ public sealed class FakePrompterTests
         IPromptSession second = await prompter.Create(new ClaudeSetup());
         DateTimeOffset created = (await prompter.List()).Single(info => info.Id == first.Id).LastLoaded;
         clock.Advance(TimeSpan.FromMinutes(1));
+        await first.DisposeAsync();
 
         await prompter.Move(first.Id, folder.Path);
 
@@ -143,24 +147,42 @@ public sealed class FakePrompterTests
     }
 
     [Fact]
-    public async Task Move_RefusesAFolderThatIsNotThereAndASessionThatIsNot()
+    public async Task Load_TakesTheKeyOfTheEnvironmentAsItIsNowAndFailsWithoutOne()
     {
-        FakePrompter prompter = new();
+        FakePrompter prompter = new(new PromptEnvironment { ClaudeApiKey = "first" });
         IPromptSession created = await prompter.Create(new ClaudeSetup());
+        await created.DisposeAsync();
 
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => prompter.Move(created.Id, "/no/such/folder"));
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => prompter.Move(Guid.NewGuid().ToString("N"), AppContext.BaseDirectory));
+        prompter.Reconfigure(new PromptEnvironment());
+        PromptException missing = await Assert.ThrowsAsync<PromptException>(() => prompter.Load(created.Id));
+        Assert.Equal(PromptFailureKind.Authentication, missing.Failure.Kind);
+
+        prompter.Reconfigure(new PromptEnvironment { ClaudeApiKey = "second" });
+        Assert.Equal("second", ((FakePromptSession)await prompter.Load(created.Id)).ApiKey);
     }
 
     [Fact]
-    public async Task Delete_ForgetsTheSessionAndSaysWhetherThereWasOne()
+    public async Task Create_RefusesWhatTheLibraryRefuses()
     {
         FakePrompter prompter = new();
-        IPromptSession created = await prompter.Create(new ClaudeSetup());
 
-        Assert.True(await prompter.Delete(created.Id));
-        Assert.False(await prompter.Delete(created.Id));
-        Assert.Empty(await prompter.List());
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Create(new LocalSetup()));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => prompter.Create(new ClaudeSetup { WorkspacePath = "/no/such/folder" }));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => prompter.Create(new ClaudeSetup(), new PromptSessionOptions { Delegation = (PromptDelegation)99 }));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Create(new ClaudeSetup(), new PromptSessionOptions { IsShellAllowed = true, IsWorkspaceWriteAllowed = false }));
+        Assert.Empty(prompter.Sessions);
+    }
+
+    [Fact]
+    public async Task Test_OfASetupThatCannotWork_FailsWithoutThrowing()
+    {
+        FakePrompter prompter = new();
+
+        PromptTestResult result = await prompter.Test(new LocalSetup());
+
+        Assert.Equal((false, "invalid_setup"), (result.IsAvailable, result.Failure?.Code));
+        Assert.False((await prompter.Test(new UnknownOptions())).IsAvailable);
+        await Assert.ThrowsAsync<ArgumentNullException>(() => prompter.Test(null!));
     }
 
     [Fact]
@@ -184,24 +206,8 @@ public sealed class FakePrompterTests
         using CancellationTokenSource cancellation = new();
         await cancellation.CancelAsync();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FakePrompter().Create(new ClaudeSetup(), cancellation.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FakePrompter().Create(new ClaudeSetup(), cancellation: cancellation.Token));
     }
 
     private sealed record UnknownOptions : PromptSetup;
-
-    [Fact]
-    public async Task ABranchOfASessionItMade_CanBeLoadedAndMovedLikeAnyOtherAfterItIsDisposed()
-    {
-        FakePrompter prompter = new();
-        IPromptSession origin = await prompter.Create(new ClaudeSetup());
-        IPromptSession fork = await origin.ForkFinished();
-        string id = fork.Id;
-        await fork.DisposeAsync();
-
-        await using IPromptSession loaded = await prompter.Load(id);
-
-        Assert.Equal(id, loaded.Id);
-        Assert.Contains(await prompter.List(), info => info.Id == id);
-        Assert.True(await prompter.Delete(id));
-    }
 }

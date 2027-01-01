@@ -2,7 +2,7 @@ namespace Markwardt.LiveAi.Tests.Unit;
 
 public sealed class CodexEngineTests
 {
-    private readonly CodexEngine engine = new("codex", Path.Combine(Path.GetTempPath(), "liveai-codex-tests"));
+    private readonly CodexEngine engine = new("codex", TestWorkspaces.Of(Guid.Empty));
 
     private PromptSessionRecord Record(Action<PromptSessionRecordBuilder>? change = null)
     {
@@ -11,17 +11,23 @@ public sealed class CodexEngineTests
         return builder.Build(engine);
     }
 
-    [Fact]
-    public void CreatePersistentStart_PassesTheApiKeyInTheEnvironment()
+    private async Task<ProcessStartInfo> Start(CodexEngine chosen, PromptEngineStart given)
     {
-        ProcessStartInfo start = engine.CreatePersistentStart(Record().ToStart("key", null, null));
+        await chosen.Prepare(given);
+        return chosen.CreatePersistentStart(given);
+    }
+
+    [Fact]
+    public async Task CreatePersistentStart_PassesTheApiKeyInTheEnvironment()
+    {
+        ProcessStartInfo start = await Start(engine, Record().ToStart("key", null, null));
 
         Assert.Equal("key", start.Environment["CODEX_API_KEY"]);
         Assert.DoesNotContain("key", start.ArgumentList);
     }
 
     [Fact]
-    public void CreatePersistentStart_LeavesCodexNoToolsAndNoneOfTheUsersSettings()
+    public async Task CreatePersistentStart_LeavesCodexNoToolsAndNoneOfTheUsersSettings()
     {
         string root = Path.Combine(Path.GetTempPath(), "liveai-codex-" + Guid.NewGuid().ToString("N"));
 
@@ -33,7 +39,7 @@ public sealed class CodexEngineTests
             File.WriteAllText(Path.Combine(root, "models_cache.json"), """{"models":[{"slug":"gpt","apply_patch_tool_type":"freeform","tool_mode":"code_mode_only","multi_agent_version":"v2","shell_type":"shell_command"}]}""");
             CodexEngine chosen = new("codex", root);
 
-            ProcessStartInfo start = chosen.CreatePersistentStart(Record(builder => builder.IsShellAllowed = true).ToStart(null, null, null));
+            ProcessStartInfo start = await Start(chosen, Record(builder => builder.IsShellAllowed = true).ToStart(null, null, null));
 
             string home = Path.Combine(root, "liveai");
             string catalog = Path.Combine(home, "catalog.json");
@@ -54,13 +60,13 @@ public sealed class CodexEngineTests
     }
 
     [Fact]
-    public void CreatePersistentStart_ForAConfinedWorkspaceDistrustsItAndBlocksGit()
+    public async Task CreatePersistentStart_ForAConfinedWorkspaceDistrustsItAndBlocksGit()
     {
         string root = Path.Combine(Path.GetTempPath(), "liveai-codex-" + Guid.NewGuid().ToString("N"));
 
         try
         {
-            ProcessStartInfo start = new CodexEngine("not-installed", root).CreatePersistentStart(Record().ToStart(null, null, null) with { IsUntrusted = true });
+            ProcessStartInfo start = await Start(new CodexEngine("not-installed", root), Record().ToStart(null, null, null) with { IsUntrusted = true });
 
             Assert.Contains("projects={\"/work\"={trust_level=\"untrusted\"}}", start.ArgumentList);
             string git = Path.Combine(start.Environment["PATH"]!.Split(Path.PathSeparator)[0], "git");
@@ -75,7 +81,7 @@ public sealed class CodexEngineTests
     [Theory]
     [InlineData("AGENTS.md")]
     [InlineData("AGENTS.override.md")]
-    public void CreatePersistentStart_ForASandboxReadsNoInstructionsThroughALinkOutOfTheFolder(string name)
+    public async Task CreatePersistentStart_ForASandboxReadsNoInstructionsThroughALinkOutOfTheFolder(string name)
     {
         using TempFolder root = new();
         using TempFolder workspace = new();
@@ -85,10 +91,10 @@ public sealed class CodexEngineTests
         PromptEngineStart given = Record().ToStart(null, null, null) with { WorkingFolder = workspace.Path };
 
         File.WriteAllText(workspace.Combine("AGENTS.md"), "rules");
-        IList<string> kept = chosen.CreatePersistentStart(given).ArgumentList;
+        IList<string> kept = (await Start(chosen, given)).ArgumentList;
         File.Delete(workspace.Combine("AGENTS.md"));
         File.CreateSymbolicLink(workspace.Combine(name), outside.Combine("secret"));
-        IList<string> refused = chosen.CreatePersistentStart(given).ArgumentList;
+        IList<string> refused = (await Start(chosen, given)).ArgumentList;
 
         Assert.True(given.IsSandboxed);
         Assert.Contains($"projects={{\"{workspace.Path}\"={{trust_level=\"untrusted\"}}}}", kept);
@@ -97,63 +103,25 @@ public sealed class CodexEngineTests
     }
 
     [Fact]
-    public void CreatePersistentStart_WithTools_ConfiguresTheServerAndPassesTheSecretInTheEnvironment()
+    public async Task CreatePersistentStart_WithServers_PassesOnlyTheSecretsInTheEnvironmentAndNothingOnTheCommandLine()
     {
-        ProcessStartInfo start = engine.CreatePersistentStart(Record().ToStart(null, null, Tools()));
+        PromptSessionRecord record = Record(builder => builder.McpServers = new Dictionary<string, PromptMcpServer> { ["files"] = PromptMcpServer.Stdio("npx") with { EnvironmentVariables = new Dictionary<string, string> { ["KEY"] = "hidden" } } });
 
-        Assert.Contains("mcp_servers.liveai.url=\"http://127.0.0.1:5555/mcp\"", start.ArgumentList);
-        Assert.Contains("mcp_servers.liveai.bearer_token_env_var=\"LIVEAI_TOOLS_TOKEN\"", start.ArgumentList);
+        ProcessStartInfo start = await Start(engine, record.ToStart(null, null, Tools()));
+
         Assert.Equal("secret-token", start.Environment["LIVEAI_TOOLS_TOKEN"]);
-        Assert.DoesNotContain(start.ArgumentList, argument => argument.Contains("secret-token"));
+        Assert.DoesNotContain(start.ArgumentList, argument => argument.Contains("secret-token") || argument.Contains("mcp_servers") || argument.Contains("hidden"));
     }
 
     [Fact]
-    public void CreatePersistentStart_WithExternalServers_ConfiguresEachOfThemAndApprovesTheirTools()
-    {
-        PromptSessionRecord record = Record(builder => builder.McpServers = new Dictionary<string, PromptMcpServer>
-        {
-            ["files"] = PromptMcpServer.Stdio("npx", "-y", "se\"rver") with { EnvironmentVariables = new Dictionary<string, string> { ["KEY"] = "va\\lue" } },
-            ["web"] = PromptMcpServer.Http("https://example.com/mcp", "WEB_TOKEN")
-        });
-
-        IList<string> arguments = engine.CreatePersistentStart(record.ToStart(null, null, null)).ArgumentList;
-
-        Assert.Contains("mcp_servers.files.command=\"npx\"", arguments);
-        Assert.Contains("mcp_servers.files.args=[\"-y\", \"se\\\"rver\"]", arguments);
-        Assert.Contains("mcp_servers.files.env={\"KEY\" = \"va\\\\lue\"}", arguments);
-        Assert.Contains("mcp_servers.files.default_tools_approval_mode=\"approve\"", arguments);
-        Assert.Contains("mcp_servers.web.url=\"https://example.com/mcp\"", arguments);
-        Assert.Contains("mcp_servers.web.bearer_token_env_var=\"WEB_TOKEN\"", arguments);
-        Assert.Contains("mcp_servers.web.default_tools_approval_mode=\"approve\"", arguments);
-        Assert.DoesNotContain(arguments, argument => argument.StartsWith("mcp_servers.liveai"));
-    }
-
-    [Fact]
-    public void CreatePersistentStart_WithAServerWithoutArgumentsOrEnvironment_SendsEmptyArguments()
-    {
-        IList<string> arguments = engine.CreatePersistentStart(Record(builder => builder.McpServers = new Dictionary<string, PromptMcpServer> { ["solo"] = PromptMcpServer.Stdio("tool") }).ToStart(null, null, null)).ArgumentList;
-
-        Assert.Contains("mcp_servers.solo.args=[]", arguments);
-        Assert.DoesNotContain(arguments, argument => argument.StartsWith("mcp_servers.solo.env"));
-    }
-
-    [Fact]
-    public void CreatePersistentStart_WithoutTools_ConfiguresNoServer()
-        => Assert.DoesNotContain(engine.CreatePersistentStart(Record().ToStart(null, null, null)).ArgumentList, argument => argument.StartsWith("mcp_servers"));
+    public void CreatePersistentStart_WithoutThePreparation_StartsNothingThatWouldKeepItsOwnTools()
+        => Assert.Throws<InvalidOperationException>(() => engine.CreatePersistentStart(Record().ToStart(null, null, null)));
 
     [Theory]
     [InlineData(false, "web_search=\"disabled\"")]
     [InlineData(true, "web_search=\"live\"")]
-    public void CreatePersistentStart_SearchesTheWebOnlyWhenAllowed(bool search, string expected)
-        => Assert.Contains(expected, engine.CreatePersistentStart(Record().ToStart(null, null, null) with { Search = search }).ArgumentList);
-
-    [Fact]
-    public void CreatePersistentStart_WithTools_ApprovesThemWithoutAskingBecauseTheLibraryAlreadyDecidedWhichAreOffered()
-    {
-        Assert.Contains("mcp_servers.liveai.default_tools_approval_mode=\"approve\"", engine.CreatePersistentStart(Record().ToStart(null, null, Tools())).ArgumentList);
-        Assert.Contains("mcp_servers.liveai.tool_timeout_sec=3700", engine.CreatePersistentStart(Record().ToStart(null, null, Tools())).ArgumentList);
-        Assert.DoesNotContain(engine.CreatePersistentStart(Record().ToStart(null, null, null)).ArgumentList, argument => argument.Contains("approval_mode"));
-    }
+    public async Task CreatePersistentStart_SearchesTheWebOnlyWhenAllowed(bool search, string expected)
+        => Assert.Contains(expected, (await Start(engine, Record().ToStart(null, null, null) with { Search = search })).ArgumentList);
 
     [Fact]
     public void FormatSchema_MakesEveryObjectStrictAtEveryLevel()
@@ -261,7 +229,7 @@ public sealed class CodexEngineTests
         Assert.Equal(2, events.Count);
         PromptEngineEvent started = events[0];
         PromptEngineEvent finished = events[1];
-        Assert.Equal(new PromptToolCallEvent { Id = "w", Server = "liveai", Name = "search_web", Input = """{"query":"q"}""" }, started.Event);
+        Assert.Equal(new PromptToolCallEvent { Id = "w", Server = "liveai", Name = "search_web", Input = JsonElement.Parse("""{"query":"q"}""") }, started.Event);
         Assert.Equal(new PromptToolResultEvent { Id = "w", Output = "q", IsError = false }, finished.Event);
     }
 

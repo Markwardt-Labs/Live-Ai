@@ -94,7 +94,7 @@ public sealed class OpenAiImageCatalogTests
     {
         answer = _ => Json("""{"error":{"message":"Incorrect API key provided."}}""", HttpStatusCode.Unauthorized);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Catalog().List());
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Authentication, () => Catalog().List());
 
         Assert.Equal("Incorrect API key provided.", exception.Message);
     }
@@ -104,7 +104,7 @@ public sealed class OpenAiImageCatalogTests
     {
         answer = _ => Json("""{"error":{"message":"Incorrect API key provided: sk-secret-123. Check sk-secret-123."}}""", HttpStatusCode.Unauthorized);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Catalog("sk-secret-123").List());
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Authentication, () => Catalog("sk-secret-123").List());
 
         Assert.Equal("Incorrect API key provided: <key>. Check <key>.", exception.Message);
     }
@@ -114,7 +114,7 @@ public sealed class OpenAiImageCatalogTests
     {
         answer = _ => Json("not json", HttpStatusCode.BadGateway);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Catalog().List());
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Connection, () => Catalog().List());
 
         Assert.Contains("502", exception.Message, StringComparison.Ordinal);
     }
@@ -127,7 +127,7 @@ public sealed class OpenAiImageCatalogTests
     {
         answer = _ => Json(body);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Catalog().List());
+        await PromptAssert.Fails(PromptFailureKind.Unknown, () => Catalog().List());
     }
 
     [Fact]
@@ -135,7 +135,7 @@ public sealed class OpenAiImageCatalogTests
     {
         answer = _ => throw new HttpRequestException("no route");
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Catalog().List());
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Connection, () => Catalog().List());
 
         Assert.Contains("no route", exception.Message, StringComparison.Ordinal);
     }

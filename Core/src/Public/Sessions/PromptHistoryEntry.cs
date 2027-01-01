@@ -18,7 +18,7 @@ public sealed record PromptHistoryEntry
     /// <summary>
     /// Gets where the entry is in its session's stored conversation, to fork or rewind to it or to page the history from it. It is only meaningful for the session the entry came from: a branch has a conversation of its own.
     /// </summary>
-    public PromptHistoryPoint Point { get; init; }
+    public required PromptHistoryPoint Point { get; init; }
 
     /// <summary>
     /// Gets the text of the entry: the input, the message, the arguments of a tool call as JSON, or the output of a tool.
@@ -28,7 +28,7 @@ public sealed record PromptHistoryEntry
         {
             PromptInputEvent input => input.Text,
             PromptMessageEvent message => message.Text,
-            PromptToolCallEvent call => call.Input,
+            PromptToolCallEvent call => call.Input.GetRawText(),
             PromptToolResultEvent result => result.Output,
             _ => string.Empty
         };
@@ -41,14 +41,6 @@ public static class PromptHistoryExtensions
 {
     extension(IAsyncEnumerable<PromptHistoryEntry> newestFirst)
     {
-        /// <summary>
-        /// Keeps only the entries older than a point, to continue with an earlier part of a long conversation after one that was already seen.
-        /// </summary>
-        /// <param name="point">The place to continue from, as <see cref="PromptHistoryEntry.Point" /> gave it.</param>
-        /// <returns>The entries older than the point, newest first.</returns>
-        public IAsyncEnumerable<PromptHistoryEntry> OlderThan(PromptHistoryPoint point)
-            => newestFirst.SkipWhile(entry => entry.Point.CompareTo(point) >= 0);
-
         /// <summary>
         /// Keeps only the entries newer than a point, to watch a conversation grow. The reading stops at the first entry that is not newer, so little of the file is read.
         /// </summary>

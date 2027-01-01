@@ -46,7 +46,7 @@ public sealed class ForkSessionTests : IDisposable
     }
 
     [Fact]
-    public async Task Claude_Fork_StartsAtTheFirstPromptByResumingTheOriginalAsACopy()
+    public async Task Claude_Fork_OfAConversationWithoutAnAnswer_StartsAtTheFirstPromptByResumingTheOriginalAsACopy()
     {
         await using IPromptSession origin = await Create(Claude);
         await origin.Request("first");
@@ -109,7 +109,7 @@ public sealed class ForkSessionTests : IDisposable
         ]);
         PromptHistoryEntry first = (await origin.GetHistory().Take(10).ToListAsync()).Single(entry => entry.Text == "first");
 
-        await using IPromptSession fork = temp.Track(await origin.Fork(first));
+        await using IPromptSession fork = temp.Track(await origin.Fork(new PromptForkOptions { At = first.Point }));
 
         Assert.Equal("turn-1", Assert.Single(await new FakeCodex(temp).Parameters("thread/fork")).GetProperty("lastTurnId").GetString());
         Assert.Equal("codex-fork-1", (await Stored(fork)).GetProperty("aiSessionId").GetString());
@@ -159,7 +159,7 @@ public sealed class ForkSessionTests : IDisposable
         await using IPromptSession session = await Create(Claude);
         await session.Request("one");
 
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => session.Move(temp.Combine("missing")));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => session.Move(temp.Combine("missing")));
 
         Assert.Equal("claude-0", (await Stored(session)).GetProperty("aiSessionId").GetString());
     }
@@ -178,7 +178,7 @@ public sealed class ForkSessionTests : IDisposable
         ]);
         PromptHistoryEntry first = (await session.GetHistory().Take(10).ToListAsync()).Single();
 
-        await session.Rewind(first);
+        await session.Rewind(first.Point);
         await session.Request("again");
 
         Assert.Equal("codex-fork-1", (await Stored(session)).GetProperty("aiSessionId").GetString());
@@ -190,8 +190,8 @@ public sealed class ForkSessionTests : IDisposable
     {
         await using IPromptSession session = await Create(Codex);
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Rewind(new PromptHistoryEntry { Event = new PromptInputEvent { Text = "x" } }));
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Fork(new PromptHistoryEntry { Event = new PromptInputEvent { Text = "x" } }));
+        await Assert.ThrowsAsync<PromptException>(() => session.Rewind(new PromptHistoryPoint(0)));
+        await Assert.ThrowsAsync<PromptException>(() => session.Fork(new PromptForkOptions { At = new PromptHistoryPoint(0) }));
     }
 
     [Fact]
@@ -255,7 +255,7 @@ public sealed class ForkSessionTests : IDisposable
         IPromptSession origin = await Create(Claude);
         await origin.DisposeAsync();
 
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => origin.Fork());
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => origin.Fork());
     }
 
     [Fact]
@@ -271,10 +271,9 @@ public sealed class ForkSessionTests : IDisposable
             forkId = fork.Id;
         }
 
-        await using IPromptSession loaded = temp.Track(await service.Load(forkId));
-        Assert.NotNull(loaded);
+        await temp.Track(await service.Load(forkId)).DisposeAsync();
         File.Delete(temp.Combine("claude-state/projects/p/claude-0.jsonl"));
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => service.Load(forkId));
+        await Assert.ThrowsAsync<PromptException>(() => service.Load(forkId));
     }
 
     [Fact]
@@ -290,6 +289,6 @@ public sealed class ForkSessionTests : IDisposable
         Assert.Equal(["hello"], (await origin.GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text));
         Assert.Equal(["hello"], (await fork.GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text));
         await origin.DisposeAsync();
-        Assert.Throws<ObjectDisposedException>(() => origin.GetHistory());
+        PromptAssert.Refuses(PromptFailureKind.Disposed, () => origin.GetHistory());
     }
 }

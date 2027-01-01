@@ -51,6 +51,7 @@ public sealed class TranscriptTests
             await replay.Engine.GetModels();
         }
 
+        await replay.Engine.Prepare(given);
         ProcessStartInfo start = replay.Engine.CreatePersistentStart(given);
         IReadOnlyList<string> arguments = [.. TranscriptRecorder.Arguments([.. start.ArgumentList]).Select(replay.Sanitizer.Text)];
         IReadOnlyList<JsonNode> events;

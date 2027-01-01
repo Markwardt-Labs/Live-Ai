@@ -8,7 +8,8 @@ namespace Markwardt.LiveAi;
 /// <param name="providers">Model providers to add to OpenCode's configuration, besides the servers above and the ones its own configuration files define, or <see langword="null" /> for none. Their models are offered as <c>provider/model</c>.</param>
 /// <param name="preferredModels">The model to run at each capability, or <see langword="null" /> to pick by capability.</param>
 /// <param name="contexts">The size of the context window to run the model of each capability with, or <see langword="null" /> for the size the server runs them with.</param>
-internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<string>? localServers = null, IEnumerable<OpenCodeModelProvider>? providers = null, PromptCapabilityModels? preferredModels = null, PromptCapabilityContexts? contexts = null) : IPromptEngine
+/// <param name="startServer">Starts a local server when nothing listens at its address, given what tells whether it answers, or <see langword="null" /> when none is to be started.</param>
+internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<string>? localServers = null, IEnumerable<OpenCodeModelProvider>? providers = null, PromptCapabilityModels? preferredModels = null, PromptCapabilityContexts? contexts = null, Func<Func<CancellationToken, Task<bool>>, CancellationToken, Task>? startServer = null) : IPromptEngine
 {
     private readonly ResultLimit results = new();
 
@@ -16,7 +17,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
     private readonly ITurnRunner turns = new TurnRunner();
 
-    private readonly List<ILocalServer> servers = [.. (localServers ?? ["http://localhost:11434/v1"]).Select(url => (ILocalServer)new LocalServer(url))];
+    private readonly List<ILocalServer> servers = [.. (localServers ?? ["http://localhost:11434/v1"]).Select(url => (ILocalServer)new LocalServer(url, null, startServer))];
 
     private readonly List<OpenCodeModelProvider> extra = [.. providers ?? []];
 
@@ -29,7 +30,12 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     // OpenCode takes only a positive number of milliseconds here (false is rejected) and a timer cannot exceed 2^31 - 1, so this is as close to never as it gets.
     private readonly int chunkWait = 2_000_000_000;
 
-    private readonly string instructions = Path.Combine(Path.GetTempPath(), "markwardt.liveai-opencode");
+    private readonly IHostNotes hosted = new HostNotes();
+
+    // The messages that come after the ones that were read, which is what the tool takes to read on from one of them.
+    private readonly ConcurrentDictionary<(string Session, long Position), string> later = new();
+
+    private readonly int pageSize = 50;
 
     private readonly IConfinement confinement = new Confinement();
 
@@ -73,16 +79,16 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     public PromptCapabilityModels? PreferredModels => preferredModels;
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, string>? ModelOverrides(PromptCapability capability)
-        => contexts?.For(capability) is { } size ? new Dictionary<string, string> { ["context"] = size.ToString(CultureInfo.InvariantCulture) } : null;
-
-    /// <inheritdoc />
     public PromptToolSupport? Support { get; } = new() { Lowest = new(2, 2, 5), Tested = new(2, 2, 5) };
 
     /// <summary>
     /// Gets the variables of the application that OpenCode is not given.
     /// </summary>
     internal IToolVariables Variables { get; init; } = new OpenCodeVariables();
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, string>? ModelOverrides(PromptCapability capability)
+        => contexts?.For(capability) is { } size ? new Dictionary<string, string> { ["context"] = size.ToString(CultureInfo.InvariantCulture) } : null;
 
     /// <inheritdoc />
     public Task<Version?> ReadVersion(bool fresh = false, CancellationToken cancellation = default)
@@ -98,6 +104,10 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     /// <inheritdoc />
     public bool Accepts(string mediaType)
         => mediaType.IsImage();
+
+    /// <inheritdoc />
+    public string Plain(PromptInput input)
+        => hosted.Format(input);
 
     /// <inheritdoc />
     public ProcessStartInfo CreateStart(PromptEngineStart start)
@@ -138,9 +148,9 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
         JsonObject body = [];
 
-        if (at is { } point && Boundary(await Export(origin, cancellation), point) is { } before)
+        if (at is { } point && await Boundary(Messages(origin, null, Page, cancellation), point) is { } next)
         {
-            body["before"] = before;
+            body["before"] = next;
         }
 
         string output = await Command(["api", "--standalone", "POST", $"/api/session/{origin}/fork", "-d", body.ToJsonString()], source.WorkingFolder, cancellation, source);
@@ -155,11 +165,11 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
                 return new PromptBranch { AiSessionId = forked };
             }
 
-            throw new PromptSessionException(ErrorText(root));
+            throw new PromptException(ErrorText(root));
         }
         catch (JsonException)
         {
-            throw new PromptSessionException(output.Length > 0 ? output : $"{Identifier} did not report the session of the branch.");
+            throw new PromptException(output.Length > 0 ? output : $"{Identifier} did not report the session of the branch.");
         }
     }
 
@@ -168,18 +178,30 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         => _ = await Command(["session", "delete", "--standalone", aiSessionId], Path.GetTempPath(), cancellation);
 
     /// <inheritdoc />
-    public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, [EnumeratorCancellation] CancellationToken cancellation = default)
+    public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, PromptHistoryPoint? before = null, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
-        IReadOnlyList<JsonElement> messages = await Export(aiSessionId, cancellation);
+        string? newer = before is { } point ? later.GetValueOrDefault((aiSessionId, point.Position)) : null;
 
-        foreach (JsonElement message in messages.Reverse())
+        await foreach (JsonElement message in Messages(aiSessionId, newer, Page, cancellation))
         {
             IReadOnlyList<PromptHistoryEntry> entries = [.. Entries(message)];
-            long position = message.TryGetProperty("time", out JsonElement time) && time.TryGetProperty("created", out JsonElement created) && created.TryGetInt64(out long milliseconds) ? milliseconds : 0;
+            long position = Created(message) is < long.MaxValue and long created ? created : 0;
+
+            if (newer is not null)
+            {
+                Remember(aiSessionId, position, newer);
+            }
+
+            newer = Id(message);
 
             for (int index = entries.Count - 1; index >= 0; index--)
             {
-                yield return entries[index] with { Point = new PromptHistoryPoint(position, index) };
+                PromptHistoryPoint place = new(position, index);
+
+                if (place.IsBefore(before))
+                {
+                    yield return entries[index] with { Point = place };
+                }
             }
         }
     }
@@ -224,6 +246,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     /// <param name="apiKey">The API key the models are for, which OpenCode's own configuration does not depend on.</param>
     /// <param name="cancellation">Cancels the listing.</param>
     /// <returns>The models, with the settings each one offers.</returns>
+    /// <exception cref="PromptException">A local server does not answer (<see cref="PromptFailureKind.Connection" />).</exception>
     public async Task<IReadOnlyList<PromptModel>> GetModels(string? apiKey = null, CancellationToken cancellation = default)
     {
         List<PromptModel> models = [.. await Local(cancellation), .. Described()];
@@ -252,20 +275,28 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     }
 
     /// <summary>
-    /// Reads how full the context is from the last answer of the conversation, as exported by the tool.
+    /// Reads how full the context is from the last answer of the conversation.
     /// </summary>
     /// <param name="aiSessionId">The session of the tool.</param>
-    /// <param name="limit">The size of the context window, or zero when it is not known.</param>
+    /// <param name="limit">The size of the context window, or <see langword="null" /> when it is not known.</param>
+    /// <param name="get">Asks the server for a path.</param>
     /// <param name="cancellation">Cancels the read.</param>
-    /// <returns>The tokens in the context and the limit, which is zero when it is not known.</returns>
-    internal async Task<PromptContext> ReadContext(string aiSessionId, long limit, CancellationToken cancellation = default)
+    /// <returns>The tokens in the context and the limit, where it is known.</returns>
+    internal async Task<PromptContext> ReadContext(string aiSessionId, long? limit, Func<string, CancellationToken, Task<JsonElement>> get, CancellationToken cancellation = default)
     {
-        foreach (JsonElement message in (await Export(aiSessionId, cancellation)).Reverse())
+        await foreach (JsonElement message in Messages(aiSessionId, null, get, cancellation))
         {
-            if (message.TryGetProperty("type", out JsonElement type) && type.GetString() == "assistant" && message.TryGetProperty("tokens", out JsonElement tokens) && tokens.ValueKind == JsonValueKind.Object)
+            string? kind = message.TryGetProperty("type", out JsonElement type) ? type.GetString() : null;
+
+            if (kind == "compaction" && message.TryGetProperty("tokens", out JsonElement summary) && summary.ValueKind == JsonValueKind.Object && message.TryGetProperty("status", out JsonElement status) && status.GetString() == "completed")
+            {
+                return new PromptContext { Tokens = Count(summary, "output"), Limit = limit };
+            }
+
+            if (kind == "assistant" && message.TryGetProperty("tokens", out JsonElement tokens) && tokens.ValueKind == JsonValueKind.Object)
             {
                 long cached = tokens.TryGetProperty("cache", out JsonElement cache) ? Count(cache, "read") : 0;
-                return new PromptContext { Tokens = Count(tokens, "input") + cached + Count(tokens, "output"), Limit = limit };
+                return new PromptContext { Tokens = Count(tokens, "input") + cached + Count(tokens, "output") + Count(tokens, "reasoning"), Limit = limit };
             }
         }
 
@@ -273,7 +304,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     }
 
     /// <summary>
-    /// Reads the history entries of one message of an exported conversation.
+    /// Reads the history entries of one message of a conversation.
     /// </summary>
     /// <param name="message">The message.</param>
     /// <returns>The entries in order, which are none for a message that holds nothing to show.</returns>
@@ -284,7 +315,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
         if (kind == "user")
         {
-            return message.TryGetProperty("text", out JsonElement text) && text.GetString() is { Length: > 0 } said ? [new PromptHistoryEntry { Event = new PromptInputEvent { Text = said }, Time = time }] : [];
+            return message.TryGetProperty("text", out JsonElement text) && text.GetString() is { } given && hosted.Strip(given) is { Length: > 0 } said ? [new PromptHistoryEntry { Event = new PromptInputEvent { Text = said }, Time = time, Point = default }] : [];
         }
 
         if (kind != "assistant" || !message.TryGetProperty("content", out JsonElement content) || content.ValueKind != JsonValueKind.Array)
@@ -300,7 +331,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
             if (itemKind == "text" && item.TryGetProperty("text", out JsonElement reply) && reply.GetString() is { Length: > 0 } written)
             {
-                entries.Add(new PromptHistoryEntry { Event = new PromptMessageEvent { Text = written }, Time = time });
+                entries.Add(new PromptHistoryEntry { Event = new PromptMessageEvent { Text = written }, Time = time, Point = default });
             }
             else if (itemKind == "tool")
             {
@@ -427,72 +458,84 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
     /// <summary>
     /// Finds the message to fork before so that the conversation ends with the exchange of a point.
     /// </summary>
-    /// <param name="messages">The messages of the exported conversation.</param>
+    /// <param name="newestFirst">The messages of the conversation.</param>
     /// <param name="point">The point, whose position is the time its message was created.</param>
     /// <returns>The identifier of the first input after the point's exchange, or <see langword="null" /> when the point is in the last exchange.</returns>
-    /// <exception cref="PromptSessionException">The point is not in the conversation.</exception>
-    internal string? Boundary(IReadOnlyList<JsonElement> messages, PromptHistoryPoint point)
+    /// <exception cref="PromptException">The point is not in the conversation.</exception>
+    internal async Task<string?> Boundary(IAsyncEnumerable<JsonElement> newestFirst, PromptHistoryPoint point)
     {
-        int index = -1;
+        string? next = null;
 
-        for (int position = 0; position < messages.Count; position++)
+        await foreach (JsonElement message in newestFirst)
         {
-            if (Created(messages[position]) <= point.Position)
+            if (Created(message) <= point.Position)
             {
-                index = position;
+                return next;
+            }
+
+            if (message.TryGetProperty("type", out JsonElement type) && type.GetString() == "user")
+            {
+                next = Id(message) ?? next;
             }
         }
 
-        if (index < 0)
-        {
-            throw new PromptSessionException($"The point is not in the conversation of the {Identifier} session.");
-        }
-
-        for (int position = index + 1; position < messages.Count; position++)
-        {
-            if (messages[position].TryGetProperty("type", out JsonElement type) && type.GetString() == "user" && messages[position].TryGetProperty("id", out JsonElement id))
-            {
-                return id.GetString();
-            }
-        }
-
-        return null;
+        throw new PromptException(PromptFailureKind.NotFound, $"The point is not in the conversation of the {Identifier} session.", "point_missing");
     }
 
-    private async Task<IReadOnlyList<JsonElement>> Export(string aiSessionId, CancellationToken cancellation = default)
+    // Reads a conversation from its end, or from before a message, in pages, so that only what is enumerated is read.
+    private async IAsyncEnumerable<JsonElement> Messages(string aiSessionId, string? newer, Func<string, CancellationToken, Task<JsonElement>> get, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
-        ProcessStartInfo start = WithEnvironment(new ProcessStartInfo(command) { WorkingDirectory = Path.GetTempPath() }, new PromptEngineStart { WorkingFolder = Path.GetTempPath(), Instructions = string.Empty }, false);
-
-        foreach (string argument in (string[])["session", "export", "--standalone", aiSessionId])
+        while (true)
         {
-            start.ArgumentList.Add(argument);
-        }
+            string cursor = newer is null ? string.Empty : $"&cursor={Base64Url.EncodeToString(Encoding.UTF8.GetBytes(new JsonObject { ["id"] = newer, ["order"] = "desc", ["direction"] = "next" }.ToJsonString()))}";
+            JsonElement page = await get($"/api/session/{aiSessionId}/message?limit={pageSize}{cursor}", cancellation);
+            JsonElement[] messages = page.ValueKind == JsonValueKind.Array ? [.. page.EnumerateArray()] : [];
 
-        StringBuilder text = new();
-
-        try
-        {
-            await foreach (string line in turns.Exchange(Identifier, start, [], true, cancellation))
+            foreach (JsonElement message in messages)
             {
-                text.AppendLine(line);
+                yield return message;
             }
-        }
-        catch (PromptSessionException exception) when (exception.Message.Contains("Session not found", StringComparison.Ordinal))
-        {
-            // A conversation that is gone has nothing to show, as with the other tools.
-            return [];
-        }
 
+            if (messages.Length < pageSize || Id(messages[^1]) is not { } last)
+            {
+                yield break;
+            }
+
+            newer = last;
+        }
+    }
+
+    private async Task<JsonElement> Page(string path, CancellationToken cancellation = default)
+    {
         try
         {
-            using JsonDocument document = JsonDocument.Parse(text.ToString());
-            return document.RootElement.TryGetProperty("messages", out JsonElement messages) && messages.ValueKind == JsonValueKind.Array ? [.. messages.EnumerateArray().Select(message => message.Clone())] : [];
+            using JsonDocument document = JsonDocument.Parse(await Command(["api", "--standalone", "GET", path], Path.GetTempPath(), cancellation));
+            return document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("data", out JsonElement data) ? data.Clone() : default;
         }
         catch (JsonException)
         {
-            return [];
+            return default;
+        }
+        catch (PromptException exception) when (exception.Message.Contains("HTTP 404", StringComparison.Ordinal))
+        {
+            // A conversation that is gone has nothing to show, as with the other tools.
+            return default;
         }
     }
+
+    // A place that is not known any more is only found from the end again.
+    private void Remember(string aiSessionId, long position, string newer)
+    {
+        if (later.Count >= 10_000)
+        {
+            later.Clear();
+        }
+
+        later[(aiSessionId, position)] = newer;
+    }
+
+    private string? Id(JsonElement message)
+        => message.TryGetProperty("id", out JsonElement id) ? id.GetString() : null;
 
     private long Created(JsonElement message)
         => message.TryGetProperty("time", out JsonElement time) && time.TryGetProperty("created", out JsonElement created) && created.TryGetInt64(out long milliseconds) ? milliseconds : long.MaxValue;
@@ -519,7 +562,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw new PromptSessionException($"{Identifier} did not answer in time.");
+            throw new PromptException($"{Identifier} did not answer in time.");
         }
 
         return text.ToString().Trim();
@@ -544,7 +587,8 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         {
             foreach (PromptEngineServer server in given.Servers)
             {
-                if (server.BearerTokenVariable is { } variable && server.BearerToken is { } token)
+                // The variable an external server was given for its token may be one that was taken out above.
+                if (server.BearerTokenVariable is { } variable && (server.BearerToken ?? Environment.GetEnvironmentVariable(variable)) is { } token)
                 {
                     start.Environment[variable] = token;
                 }
@@ -591,7 +635,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         foreach (PromptEngineServer server in given.Servers)
         {
             servers[server.Name] = Describe(server);
-            permissions.Add(new JsonObject { ["action"] = $"{ToolPrefix(server.Name)}_*", ["resource"] = "*", ["effect"] = "allow" });
+            permissions.Add((JsonNode)new JsonObject { ["action"] = $"{ToolPrefix(server.Name)}_*", ["resource"] = "*", ["effect"] = "allow" });
         }
 
         if (servers.Count > 0)
@@ -608,13 +652,13 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
         if (!string.IsNullOrWhiteSpace(given.Instructions))
         {
-            instructed.Add(Instructions(given.Instructions));
+            instructed.Add((JsonNode)given.Folder.Write("instructions.md", given.Instructions));
         }
 
         // Disabling the project's configuration drops its AGENTS.md too.
         if ((given.IsSandboxed || given.IsUntrusted) && ProjectInstructions(given.WorkingFolder) is { } project)
         {
-            instructed.Add(project);
+            instructed.Add((JsonNode)project);
         }
 
         if (instructed.Count > 0)
@@ -641,7 +685,7 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
             return list.ValueKind != JsonValueKind.Array ? [] : [.. list.EnumerateArray().Where(model => model.TryGetProperty("providerID", out JsonElement owner) && owner.GetString() is { } id && !ours.Contains(id) && model.TryGetProperty("modelID", out _) && (!model.TryGetProperty("enabled", out JsonElement enabled) || enabled.ValueKind != JsonValueKind.False)).Select(Known)];
         }
-        catch (Exception exception) when (exception is PromptSessionException or JsonException or KeyNotFoundException or InvalidOperationException)
+        catch (Exception exception) when (exception is PromptException or JsonException or KeyNotFoundException or InvalidOperationException)
         {
             return [];
         }
@@ -735,9 +779,16 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         {
             JsonObject remote = new() { ["type"] = "remote", ["url"] = url, ["oauth"] = false, ["codemode"] = false };
 
+            JsonObject headers = new(server.Headers.Select(header => KeyValuePair.Create<string, JsonNode?>(header.Key, JsonValue.Create(header.Value))));
+
             if (server.BearerTokenVariable is { } variable)
             {
-                remote["headers"] = new JsonObject { ["Authorization"] = $"Bearer {{env:{variable}}}" };
+                headers["Authorization"] = $"Bearer {{env:{variable}}}";
+            }
+
+            if (headers.Count > 0)
+            {
+                remote["headers"] = headers;
             }
 
             remote["timeout"] = server.BearerToken is not null ? new JsonObject { ["startup"] = 30_000, ["catalog"] = 30_000, ["execution"] = 3_700_000 } : new JsonObject { ["startup"] = 30_000, ["catalog"] = 30_000 };
@@ -768,21 +819,6 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
         }
     }
 
-    private string Instructions(string text)
-    {
-        string path = Path.Combine(instructions, $"{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16]}.md");
-
-        if (!File.Exists(path))
-        {
-            Directory.CreateDirectory(instructions);
-            string pending = $"{path}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(pending, text);
-            File.Move(pending, path, true);
-        }
-
-        return path;
-    }
-
     private IEnumerable<PromptHistoryEntry> Call(JsonElement item, DateTimeOffset? time)
     {
         string id = item.TryGetProperty("id", out JsonElement found) ? found.GetString() ?? string.Empty : string.Empty;
@@ -803,11 +839,12 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
                     Id = id,
                     Server = split > 0 ? name[..split] : null,
                     Name = split > 0 ? name[(split + 1)..] : name,
-                    Input = state.ValueKind == JsonValueKind.Object && state.TryGetProperty("input", out JsonElement input) ? JsonNode.Parse(input.GetRawText())?.ToJsonString() ?? "{}" : "{}"
+                    Input = (state.ValueKind == JsonValueKind.Object && state.TryGetProperty("input", out JsonElement input) ? input : default).AsInput()
                 },
-                Time = time
+                Time = time,
+                Point = default
             },
-            new PromptHistoryEntry { Event = new PromptToolResultEvent { Id = id, Output = output, IsError = failed }, Time = time }
+            new PromptHistoryEntry { Event = new PromptToolResultEvent { Id = id, Output = output, IsError = failed }, Time = time, Point = default }
         ];
     }
 }

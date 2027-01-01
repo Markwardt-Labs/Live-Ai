@@ -5,6 +5,8 @@ namespace Markwardt.LiveAi.Tests;
 /// </summary>
 internal sealed class OpenCodeStandIn : ProviderHarness
 {
+    private static readonly PromptCapabilityModels models = PromptCapabilityModels.All("fake/model") with { Fast = "fake/big" };
+
     private readonly FakeOpenCodeServer server = new();
 
     private readonly OpenCodeEngine engine;
@@ -15,9 +17,11 @@ internal sealed class OpenCodeStandIn : ProviderHarness
 
     private IReadOnlyList<string> seen = [];
 
+    private bool holdsCompaction;
+
     public OpenCodeStandIn()
     {
-        File.WriteAllText(Temp.Combine("models.json"), """{"data":[{"providerID":"fake","modelID":"model","id":"model","limit":{"context":32000,"output":4000},"variants":[{"id":"low"},{"id":"high"}]}]}""");
+        File.WriteAllText(Temp.Combine("models.json"), """{"data":[{"providerID":"fake","modelID":"model","id":"model","limit":{"context":32000,"output":4000},"variants":[{"id":"low"},{"id":"high"}]},{"providerID":"fake","modelID":"big","id":"big","limit":{"context":32000,"output":4000},"variants":[{"id":"low"},{"id":"high"}]}]}""");
         string script = Temp.Script("opencode", """
             case "$1" in
             serve)
@@ -29,24 +33,34 @@ internal sealed class OpenCodeStandIn : ProviderHarness
               if [ -f "$PWD/stay" ]; then while :; do sleep 0.1; done; fi;;
             session)
               case "$2" in
-              export) if [ -f "$PWD/messages-$4.jsonl" ]; then printf '{"messages":[%s]}\n' "$(paste -sd, "$PWD/messages-$4.jsonl")"; else echo "Session not found: $4"; fi;;
               delete) rm -f "$PWD/messages-$4.jsonl"; echo deleted;;
               esac;;
             api)
               if [ "$4" = "/api/model" ]; then cat "$PWD/models.json"; exit 0; fi
               source=$(printf '%s' "$4" | cut -d/ -f4)
+              case "$4" in
+              */message*)
+                if [ ! -f "$PWD/messages-$source.jsonl" ]; then echo '{"_tag":"SessionNotFoundError","message":"Session not found"}'; echo "HTTP 404 Not Found" >&2; exit 1; fi
+                cursor=$(printf '%s' "$4" | sed -n 's/.*cursor=//p' | tr '_-' '/+')
+                while [ $(( ${#cursor} % 4 )) -ne 0 ]; do cursor="$cursor="; done
+                newer=$(printf '%s' "$cursor" | base64 -d | sed 's/.*"id":"\([^"]*\)".*/\1/')
+                printf '{"data":[%s]}\n' "$(tac "$PWD/messages-$source.jsonl" | if [ -n "$newer" ]; then sed "0,/\"id\":\"$newer\"/d"; else cat; fi | head -n 50 | paste -sd,)"
+                exit 0;;
+              esac
               before=$(printf '%s' "$6" | sed -n 's/.*"before":"\([^"]*\)".*/\1/p')
               fork=ses_fork_$$
               if [ -n "$before" ]; then sed "/\"id\":\"$before\"/,\$d" "$PWD/messages-$source.jsonl"; else cat "$PWD/messages-$source.jsonl"; fi > "$PWD/messages-$fork.jsonl"
               echo "{\"data\":{\"id\":\"$fork\"}}";;
             esac
             """.Replace("@URL@", server.Url));
+        server.OtherMcpServers = ["good", "bad"];
         server.Issue = () =>
         {
             string id = $"ses_{Interlocked.Increment(ref sessions)}";
             File.WriteAllText(Messages(id), string.Empty);
             return id;
         };
+        server.History = id => [.. File.ReadAllLines(Messages(id)).Select(line => JsonDocument.Parse(line).RootElement)];
         server.Knows = id => File.Exists(Messages(id));
         server.OnPrompt = Prompted;
         server.OnSteer = (session, body) => Input(session, body.GetProperty("text").GetString()!);
@@ -55,14 +69,16 @@ internal sealed class OpenCodeStandIn : ProviderHarness
 
     public override IPromptEngine Engine => engine;
 
+    public override string Asked => server.Requests.Last(request => request.Method == "POST" && request.Path.EndsWith("/model", StringComparison.Ordinal)).Body.GetProperty("model").GetProperty("id").GetString()!;
+
     public static OpenCodeEngine MakeEngine(string script)
-        => new(script, [], null, PromptCapabilityModels.All("fake/model")) { ConnectWait = TimeSpan.FromSeconds(3), PollInterval = TimeSpan.FromMilliseconds(20), RegisterWait = TimeSpan.Zero };
+        => new(script, [], null, models) { ConnectWait = TimeSpan.FromSeconds(3), PollInterval = TimeSpan.FromMilliseconds(20), RegisterWait = TimeSpan.Zero };
 
     public override HostedSession Host(string workspace)
         => new() { Provider = PromptProvider.Local, IsInstalled = false, Command = Temp.Combine("opencode"), State = Temp.Path, Setup = Setup(workspace), Data = Temp.Combine("data"), Busy = Temp.Combine("busy") };
 
     public override PromptSetup Setup(string workspace)
-        => new LocalSetup { WorkspacePath = workspace, Overrides = new PromptServerSettings { Models = PromptCapabilityModels.All("fake/model") } };
+        => new LocalSetup { WorkspacePath = workspace, Models = models };
 
     public override string Given()
         => string.Join('\n', server.Requests.Where(request => request.Body.ValueKind != JsonValueKind.Undefined).Select(request => request.Body.GetRawText()));
@@ -89,9 +105,18 @@ internal sealed class OpenCodeStandIn : ProviderHarness
         Assert.Equal("-opencode.tool.skill", Assert.Single(config.RootElement.GetProperty("plugins").EnumerateArray()).GetString());
     }
 
-    public override async Task Crash()
+    public override Func<bool> HoldCompaction()
     {
-        await base.Crash();
+        holdsCompaction = true;
+        return base.HoldCompaction();
+    }
+
+    public override void RefuseInput()
+        => server.RefusesSteered = true;
+
+    public override async Task Crash(bool isAwaited = true)
+    {
+        await base.Crash(isAwaited);
         server.Drop();
     }
 
@@ -118,7 +143,17 @@ internal sealed class OpenCodeStandIn : ProviderHarness
     {
         int number = Interlocked.Increment(ref messages);
         File.AppendAllText(Messages(session), $"{{\"id\":\"m{number}\",\"type\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":{JsonSerializer.Serialize(text)}}}],\"time\":{{\"created\":{number * 1000}}}}}\n");
-        return server.Reply(text);
+        return server.Reply(text, Size(session));
+    }
+
+    // What the conversation takes since it was last compacted.
+    private int Size(string session)
+        => 10 + (File.ReadAllLines(Messages(session)).Reverse().TakeWhile(line => !line.Contains("\"type\":\"compaction\"", StringComparison.Ordinal)).Sum(line => line.Length) / 4);
+
+    private FakeOpenCodeServer.Step Compacted(string session)
+    {
+        File.AppendAllText(Messages(session), $"{{\"id\":\"m{Interlocked.Increment(ref messages)}\",\"type\":\"compaction\",\"status\":\"completed\",\"tokens\":{{\"input\":900,\"output\":30,\"reasoning\":0}}}}\n");
+        return FakeOpenCodeServer.Step.Event("session.compaction.ended", new { tokens = new { input = 900, output = 30, reasoning = 0 } });
     }
 
     private IReadOnlyList<FakeOpenCodeServer.Step> Prompted(JsonElement body)
@@ -128,7 +163,9 @@ internal sealed class OpenCodeStandIn : ProviderHarness
         // A compaction has no text of its own.
         if (!body.TryGetProperty("text", out _))
         {
-            return File.Exists(Temp.Combine("broken")) ? [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.compaction.failed", new { error = new { message = "no summary" } })] : [];
+            return File.Exists(Temp.Combine("broken"))
+                ? [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.compaction.failed", new { error = new { message = "no summary" } })]
+                : holdsCompaction ? [] : [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), Compacted(session), FakeOpenCodeServer.Step.Event("session.execution.succeeded", new { })];
         }
 
         if (body.GetProperty("text").GetString()!.Contains("Your answer does not follow", StringComparison.Ordinal))
@@ -148,6 +185,19 @@ internal sealed class OpenCodeStandIn : ProviderHarness
         if (marker.StartsWith("mk-auth-", StringComparison.Ordinal))
         {
             return [started, FakeOpenCodeServer.Step.Event("session.retry.scheduled", new { attempt = 2, error = new { type = "provider.auth", message = "no", status = 401 } }), FakeOpenCodeServer.Step.Interrupted()];
+        }
+
+        if (marker.StartsWith("mk-part-", StringComparison.Ordinal))
+        {
+            return
+            [
+                started,
+                FakeOpenCodeServer.Step.Event("session.text.started", new { ordinal = 0 }),
+                FakeOpenCodeServer.Step.Event("session.text.delta", new { ordinal = 0, delta = "part:" }),
+                FakeOpenCodeServer.Step.Event("session.text.delta", new { ordinal = 0, delta = marker }),
+                new FakeOpenCodeServer.Step { Act = () => File.WriteAllText(Temp.Combine("part"), string.Empty) },
+                FakeOpenCodeServer.Step.Interrupted()
+            ];
         }
 
         if (marker.StartsWith("mk-flaky-", StringComparison.Ordinal))

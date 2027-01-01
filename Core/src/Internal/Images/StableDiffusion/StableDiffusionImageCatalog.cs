@@ -12,19 +12,19 @@ internal interface IStableDiffusionImageCatalog
     PromptImageFeatures GetFeatures();
 
     /// <summary>
-    /// Reads the message of an error answer.
+    /// Makes the exception for an error answer.
     /// </summary>
     /// <param name="text">The body of the answer.</param>
     /// <param name="response">The answer.</param>
-    /// <returns>The message the server gave, or a description of the status.</returns>
-    string GetReason(string text, HttpResponseMessage response);
+    /// <returns>The exception, with the message the server gave, or a description of the status.</returns>
+    PromptException Refusal(string text, HttpResponseMessage response);
 
     /// <summary>
     /// Lists the checkpoints the server has, in the order of their names.
     /// </summary>
     /// <param name="cancellation">Cancels the listing.</param>
     /// <returns>The models.</returns>
-    /// <exception cref="InvalidOperationException">The server refused, could not be reached or answered something unreadable.</exception>
+    /// <exception cref="PromptException">The server refused, could not be reached or answered something unreadable.</exception>
     Task<IReadOnlyList<PromptImageModel>> List(CancellationToken cancellation = default);
 }
 
@@ -40,7 +40,7 @@ internal sealed class StableDiffusionImageCatalog(Uri baseUrl, HttpClient http) 
         => PromptImageFeatures.NegativePrompt | PromptImageFeatures.Seed;
 
     /// <inheritdoc />
-    public string GetReason(string text, HttpResponseMessage response)
+    public PromptException Refusal(string text, HttpResponseMessage response)
     {
         try
         {
@@ -50,7 +50,7 @@ internal sealed class StableDiffusionImageCatalog(Uri baseUrl, HttpClient http) 
             {
                 if (document.RootElement.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } reason)
                 {
-                    return reason;
+                    return response.Refusal(reason);
                 }
             }
         }
@@ -58,7 +58,7 @@ internal sealed class StableDiffusionImageCatalog(Uri baseUrl, HttpClient http) 
         {
         }
 
-        return $"The Stable Diffusion server answered {(int)response.StatusCode} {response.ReasonPhrase}.";
+        return response.Refusal($"The Stable Diffusion server answered {(int)response.StatusCode} {response.ReasonPhrase}.");
     }
 
     /// <inheritdoc />
@@ -71,18 +71,18 @@ internal sealed class StableDiffusionImageCatalog(Uri baseUrl, HttpClient http) 
 
             if (!response.IsSuccessStatusCode)
             {
-                throw new InvalidOperationException(GetReason(text, response));
+                throw Refusal(text, response);
             }
 
             return Read(text);
         }
         catch (HttpRequestException exception) when (!cancellation.IsCancellationRequested)
         {
-            throw new InvalidOperationException($"The Stable Diffusion server at {baseUrl} could not be reached ({exception.Message}). Start it with its API turned on.");
+            throw exception.Unanswered($"The Stable Diffusion server at {baseUrl} could not be reached ({exception.Message}). Start it with its API turned on.");
         }
         catch (Exception exception) when ((exception is TaskCanceledException or JsonException) && !cancellation.IsCancellationRequested)
         {
-            throw new InvalidOperationException($"The Stable Diffusion server could not be asked for its models: {exception.Message}");
+            throw exception.Unanswered($"The Stable Diffusion server could not be asked for its models: {exception.Message}");
         }
     }
 
@@ -92,7 +92,7 @@ internal sealed class StableDiffusionImageCatalog(Uri baseUrl, HttpClient http) 
 
         if (document.RootElement.ValueKind != JsonValueKind.Array)
         {
-            throw new InvalidOperationException("The Stable Diffusion server answered without a list of models.");
+            throw new PromptException("The Stable Diffusion server answered without a list of models.");
         }
 
         List<PromptImageModel> models = [];

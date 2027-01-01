@@ -21,7 +21,7 @@ public sealed class ModelChoiceSessionTests : IDisposable
     private async Task<IReadOnlyList<string>> Ask(IPromptSession session)
     {
         Recorder<PromptEvent> recorder = new();
-        using IDisposable subscription = session.Subscribe(recorder);
+        using IDisposable subscription = recorder.Watch(session);
         await session.Request("hello");
         await recorder.Until(values => values.OfType<PromptStateEvent>().Any(change => change.State == PromptSessionState.Waiting));
         return [.. recorder.Values.OfType<PromptNoticeEvent>().Where(notice => notice.IsModelChange).Select(notice => notice.Text)];

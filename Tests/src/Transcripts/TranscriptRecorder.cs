@@ -31,7 +31,8 @@ internal sealed class TranscriptRecorder(PromptProvider provider, bool real)
             Instructions = instructions,
             ApiKey = real || provider is PromptProvider.Local or PromptProvider.Copilot ? null : provider == PromptProvider.Claude ? "sk-ant-fake" : "sk-fake",
             Schema = scenario.Schema is { } schema ? JsonDocument.Parse(schema).RootElement : null,
-            Servers = [new PromptEngineServer { Name = tools.Endpoint.ServerName, Url = tools.Endpoint.Url, BearerTokenVariable = tools.Endpoint.TokenVariable, BearerToken = tools.Endpoint.Token, Tools = tools.Endpoint.Names }]
+            Servers = [new PromptEngineServer { Name = tools.Endpoint.ServerName, Url = tools.Endpoint.Url, BearerTokenVariable = tools.Endpoint.TokenVariable, BearerToken = tools.Endpoint.Token, Tools = tools.Endpoint.Names }],
+            Folder = new PrivateFolder(name: Guid.NewGuid().ToString("N"))
         };
         await engine.Prepare(given);
         ITurnRunner turns = new TurnRunner();
@@ -51,7 +52,7 @@ internal sealed class TranscriptRecorder(PromptProvider provider, bool real)
 
         TranscriptTrace trace = new();
         ProcessStartInfo start = engine.CreatePersistentStart(given);
-        List<string> arguments = [.. start.ArgumentList];
+        List<string> arguments = [.. Arguments([.. start.ArgumentList])];
         IReadOnlyList<JsonNode> events;
 
         await using (IPromptProcess process = turns.Open(engine, start, given with { Trace = trace }))
@@ -70,7 +71,7 @@ internal sealed class TranscriptRecorder(PromptProvider provider, bool real)
             transcript.Header["session"] = sanitizer.Text(session);
         }
 
-        transcript.Arguments.AddRange(Arguments(arguments).Select(sanitizer.Text));
+        transcript.Arguments.AddRange(arguments.Select(sanitizer.Text));
 
         foreach ((bool sent, string message) in trace.Messages)
         {
@@ -85,10 +86,10 @@ internal sealed class TranscriptRecorder(PromptProvider provider, bool real)
     }
 
     /// <summary>
-    /// Leaves out the catalog of models, which names a file that Codex writes into its home when it is installed, and the address of the fake model, which only the installed tool is given.
+    /// Puts what the files of a start hold in place of their paths, and leaves out the catalog of models, which names a file that Codex writes into its home when it is installed, and the address of the fake model, which only the installed tool is given.
     /// </summary>
     public static IEnumerable<string> Arguments(IReadOnlyList<string> arguments)
-        => arguments.Where((argument, index) => !Local(argument) && !(argument == "-c" && index + 1 < arguments.Count && Local(arguments[index + 1])));
+        => arguments.Where((argument, index) => !Local(argument) && !(argument == "-c" && index + 1 < arguments.Count && Local(arguments[index + 1]))).Select(argument => argument.StartsWith(SessionTemp.SharedFolder, StringComparison.Ordinal) && File.Exists(argument) ? File.ReadAllText(argument) : argument);
 
     private static bool Local(string argument)
         => argument.StartsWith("model_catalog_json=", StringComparison.Ordinal) || argument.StartsWith("openai_base_url=", StringComparison.Ordinal);
@@ -96,7 +97,7 @@ internal sealed class TranscriptRecorder(PromptProvider provider, bool real)
     // Copilot also reports its account and writes its whole system prompt into the events, none of which the library reads.
     private readonly HashSet<string> copilotEvents =
     [
-        "permission.requested", "user.message", "assistant.message_delta", "assistant.reasoning_delta", "assistant.message", "tool.execution_start", "tool.execution_complete", "assistant.usage", "session.usage_info", "session.compaction_start", "session.compaction_complete", "model.call_failure", "assistant.turn_retry", "session.model_change", "session.error", "abort", "session.idle"
+        "permission.requested", "user.message", "assistant.message_delta", "assistant.reasoning_delta", "assistant.message", "tool.execution_start", "tool.execution_complete", "assistant.usage", "session.usage_info", "session.compaction_start", "session.compaction_complete", "model.call_failure", "assistant.turn_retry", "session.model_change", "session.mcp_server_status_changed", "session.error", "abort", "session.idle"
     ];
 
     // The library reads only a conversation's events from the server's stream, and only its own provider's models from the server's list, which would else name whatever the computer offers.

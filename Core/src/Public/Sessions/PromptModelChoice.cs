@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// A model that can be picked by name for a session (<see cref="PromptModelTarget.Named" />), as <see cref="IPrompter.ListModels" /> reports it. A model is not tied to a version: without one a session runs the latest, whichever that is when a prompt starts. Claude Code's models are the names it takes itself (<c>opus</c>, <c>sonnet</c>), Codex's are the families of its models (<c>sol</c> for <c>gpt-5.6-sol</c>), and a local server's are the models it has.
+/// A model that can be picked by name for a session (<see cref="PromptModelTarget.Named" />), as <see cref="IPrompter.ListModels(PromptSetup, CancellationToken)" /> reports it. A model is not tied to a version: without one a session runs the latest, whichever that is when a prompt starts. Claude Code's models are the names it takes itself (<c>opus</c>, <c>sonnet</c>), Codex's are the families of its models (<c>sol</c> for <c>gpt-5.6-sol</c>), and a local server's are the models it has.
 /// </summary>
 public sealed record PromptModelChoice
 {

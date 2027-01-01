@@ -13,6 +13,12 @@ public sealed class PromptRequestTests
         }
     }
 
+    private async IAsyncEnumerable<PromptEvent> Endless([EnumeratorCancellation] CancellationToken cancellation = default)
+    {
+        yield return Message("a");
+        await Task.Delay(Timeout.Infinite, cancellation);
+    }
+
     private PromptEvent Message(string text)
         => new PromptMessageEvent { Text = text };
 
@@ -44,11 +50,28 @@ public sealed class PromptRequestTests
     }
 
     [Fact]
+    public async Task ARequestThatIsRefused_LetsGoOfTheTokenOfTheCaller()
+    {
+        using CancellationTokenSource caller = new();
+        bool isHeard = false;
+        executor.Setup(mock => mock.Execute(It.IsAny<PromptRun>(), It.IsAny<CancellationToken>())).Returns((PromptRun _, CancellationToken cancellation) =>
+        {
+            cancellation.Register(() => isHeard = true);
+            throw new PromptException(PromptFailureKind.WrongState, "busy");
+        });
+
+        await PromptAssert.Fails(PromptFailureKind.WrongState, () => Session.Request("hello", null, caller.Token));
+        await caller.CancelAsync();
+
+        Assert.False(isHeard);
+    }
+
+    [Fact]
     public async Task AnObjectAsInput_IsWrittenAsJson()
     {
-        Answers("ok");
+        Answers("""{"value":"ok"}""");
 
-        await Session.Request(new Question("rate", ["a"], Level.Low));
+        await Session.Request<Question, string>(new Question("rate", ["a"], Level.Low));
 
         Ran(run => run.Text == "{\"task\":\"rate\",\"items\":[\"a\"],\"level\":\"Low\"}", Times.Once());
     }
@@ -95,7 +118,7 @@ public sealed class PromptRequestTests
         Answers("""{"summary":"fine","score":3}""");
         JsonElement other = JsonDocument.Parse("""{"type":"object"}""").RootElement;
 
-        await Session.Messages("go", new PromptRequestOptions { Schema = PromptJson.Schema(typeof(Answer)) });
+        await Session.Messages("go", new PromptRequestOptions { Schema = PromptJson.Schema(PromptJson.Reflected<Answer>()) });
         Answer answer = await Session.Request<Answer>("go", new PromptRequestOptions { Schema = other });
 
         Assert.Equal(new Answer("fine", 3), answer);
@@ -114,22 +137,15 @@ public sealed class PromptRequestTests
     }
 
     [Fact]
-    public async Task Stream_ReportsMessagesAsTheyComeAndPassesTheCancellationToken()
+    public async Task Request_PassesItsCancellationToTheWork()
     {
-        Answers("a", "b");
         using CancellationTokenSource cancellation = new();
-        CancellationToken passed = default;
-        executor.Setup(mock => mock.Execute(It.IsAny<PromptRun>(), It.IsAny<CancellationToken>())).Returns((PromptRun _, CancellationToken token) =>
-        {
-            passed = token;
-            return Events(Message("a"), Message("b"));
-        });
+        executor.Setup(mock => mock.Execute(It.IsAny<PromptRun>(), It.IsAny<CancellationToken>())).Returns((PromptRun _, CancellationToken token) => Endless(token));
 
-        List<string> messages = await Session.Messages("go", null, cancellation: cancellation.Token);
+        Task<string> request = Session.Request("go", null, cancellation.Token);
+        await cancellation.CancelAsync();
 
-        Assert.Equal(["a", "b"], messages);
-        cancellation.Cancel();
-        Assert.True(passed.IsCancellationRequested);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     [Fact]
@@ -178,35 +194,92 @@ public sealed class PromptRequestTests
     {
         Answers();
 
-        PromptSessionOutputException exception = await Assert.ThrowsAsync<PromptSessionOutputException>(() => Session.Request<Answer>("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => Session.Request<Answer>("go"));
 
         Assert.Contains("wrote no structured output", exception.Message);
     }
 
     [Fact]
-    public async Task Collect_ReturnsTheTextEveryEventAndTheUsageAddedUp()
+    public async Task Result_HasTheTextTheLastMessageAndTheUsageAddedUp()
     {
         PromptEvent usageOne = new PromptUsageEvent { Usage = new PromptUsage { InputTokens = 10, CachedInputTokens = 1, OutputTokens = 2 } };
         PromptEvent usageTwo = new PromptUsageEvent { Usage = new PromptUsage { InputTokens = 5, OutputTokens = 3 } };
         executor.Setup(mock => mock.Execute(It.IsAny<PromptRun>(), It.IsAny<CancellationToken>())).Returns(() => Events(Message("one"), usageOne, Message("two"), usageTwo));
 
-        PromptResult result = await Session.Result("go");
+        IPromptWork work = Session.Start("go");
+        PromptResult result = await work.Result;
 
-        Assert.Equal("one\n\ntwo", result.Text);
-        Assert.Equal(4, result.Events.Count);
-        Assert.Equal(new PromptUsage { InputTokens = 15, CachedInputTokens = 1, OutputTokens = 5 }, result.Usage);
+        Assert.Equal(new PromptResult { End = PromptEnd.Answered, Text = "one\n\ntwo", LastMessage = "two", Usage = new PromptUsage { InputTokens = 15, CachedInputTokens = 1, OutputTokens = 5 } }, result);
+        Assert.Equal(4, await work.Events().CountAsync());
+        Assert.Equal(4, await work.Events().CountAsync());
+        Ran(run => run.Id == work.Id, Times.Once());
     }
 
     [Fact]
-    public async Task Collect_WithASchema_ReturnsTheLastMessageAndWithoutUsageZero()
+    public async Task Result_WithASchema_HasTheLastMessageAndWithoutUsageZero()
     {
         Answers("progress", """{"summary":"fine","score":3}""");
         JsonElement schema = JsonDocument.Parse("""{"type":"object"}""").RootElement;
 
-        PromptResult result = await Session.Result("go", new PromptRequestOptions { Schema = schema });
+        PromptResult result = await Session.Start("go", new PromptRequestOptions { Schema = schema }).Result;
 
         Assert.Equal("""{"summary":"fine","score":3}""", result.Text);
         Assert.Equal(new PromptUsage(), result.Usage);
     }
 
+    [Fact]
+    public async Task Result_OfWorkWithoutAMessage_IsEmpty()
+    {
+        Answers();
+
+        Assert.Equal(new PromptResult { End = PromptEnd.Empty }, await Session.Start("go").Result);
+        Assert.Empty(await Session.Request("go"));
+    }
+
+    [Fact]
+    public async Task Result_OfWorkThatFails_HasWhatWasWrittenWhileTheRequestThrows()
+    {
+        PromptException failure = new(PromptFailureKind.UsageLimit, "used up");
+        executor.Setup(mock => mock.Execute(It.IsAny<PromptRun>(), It.IsAny<CancellationToken>())).Returns(() => Failing(failure));
+
+        PromptResult result = await Session.Start("go").Result;
+        PromptException thrown = await PromptAssert.Fails(PromptFailureKind.UsageLimit, () => Session.Request("go"));
+
+        Assert.Equal((PromptEnd.Failed, "partial", failure.Failure), (result.End, result.Text, result.Failure));
+        Assert.Equal("partial", thrown.Output);
+    }
+
+    [Fact]
+    public async Task Events_AreGivenWhileTheWorkRunsAndReadingThemCanBeCancelled()
+    {
+        TaskCompletionSource going = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        executor.Setup(mock => mock.Execute(It.IsAny<PromptRun>(), It.IsAny<CancellationToken>())).Returns(() => Until(going.Task));
+        IPromptWork work = Session.Start("go");
+        using CancellationTokenSource cancellation = new();
+
+        await using IAsyncEnumerator<PromptEvent> events = work.Events(cancellation.Token).GetAsyncEnumerator();
+        Assert.True(await events.MoveNextAsync());
+        ValueTask<bool> next = events.MoveNextAsync();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => next.AsTask());
+        Assert.False(work.Result.IsCompleted);
+        going.SetResult();
+
+        Assert.Equal("a\n\nb", (await work.Result).Text);
+        work.Cancel();
+    }
+
+    private async IAsyncEnumerable<PromptEvent> Failing(PromptException failure)
+    {
+        yield return Message("partial");
+        await Task.Yield();
+        throw failure;
+    }
+
+    private async IAsyncEnumerable<PromptEvent> Until(Task going)
+    {
+        yield return Message("a");
+        await going;
+        yield return Message("b");
+    }
 }

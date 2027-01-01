@@ -69,9 +69,10 @@ internal sealed class OpenAiCapabilityImageGenerator(string apiKey, HttpMessageH
             using HttpClient http = handler is null ? new HttpClient { Timeout = TimeSpan.FromSeconds(30) } : new HttpClient(handler, false) { Timeout = TimeSpan.FromSeconds(30) };
             return listed = await new OpenAiImageCatalog(apiKey, baseUrl, http).List(cancellation);
         }
-        catch (InvalidOperationException)
+        catch (PromptException)
         {
-            return listed = [];
+            // The next image asks again.
+            return [];
         }
     }
 }

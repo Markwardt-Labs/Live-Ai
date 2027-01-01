@@ -6,12 +6,12 @@ namespace Markwardt.LiveAi;
 public sealed record PromptTestResult
 {
     /// <summary>
-    /// Gets a value indicating whether the tool answered a prompt, so that it is installed, signed in (or given a working key) and reachable.
+    /// Gets a value indicating whether the tool answered a prompt, so that it is installed, signed in (or given a working key) and reachable: there is no <see cref="Failure" />.
     /// </summary>
-    public required bool IsAvailable { get; init; }
+    public bool IsAvailable => Failure is null;
 
     /// <summary>
-    /// Gets why the tool is not available, or <see langword="null" /> when it is. Its kind tells a missing tool (<see cref="PromptFailureKind.ToolMissing" />) from a missing sign in (<see cref="PromptFailureKind.Authentication" />).
+    /// Gets why the tool is not available, or <see langword="null" /> when it is. Its kind tells a missing tool (<see cref="PromptFailureKind.ToolMissing" />) from a missing sign in (<see cref="PromptFailureKind.Authentication" />), and its code is <c>invalid_setup</c> for a setup that cannot be run.
     /// </summary>
     public PromptFailure? Failure { get; init; }
 

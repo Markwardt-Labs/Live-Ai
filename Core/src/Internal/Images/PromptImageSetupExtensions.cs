@@ -5,47 +5,76 @@ namespace Markwardt.LiveAi;
 /// </summary>
 internal static class PromptImageSetupExtensions
 {
+    private static readonly Uri openAiAddress = new("https://api.openai.com/v1");
+
+    private static void Require(bool isMet, string message)
+    {
+        if (!isMet)
+        {
+            throw PromptException.BadSetup(message);
+        }
+    }
+
     extension(PromptImageSetup options)
     {
         /// <summary>
         /// Checks the options when they are set.
         /// </summary>
-        /// <exception cref="ArgumentException">A value is not allowed.</exception>
+        /// <exception cref="PromptException">A value is not allowed.</exception>
         public void Validate()
         {
             switch (options)
             {
                 case OpenAiImageSetup openAi:
-                    ArgumentException.ThrowIfNullOrWhiteSpace(openAi.ApiKey, nameof(options));
+                    Require(!string.IsNullOrWhiteSpace(openAi.ApiKey), "The image service needs an API key.");
                     break;
                 case LocalImageSetup stable:
-                    ArgumentNullException.ThrowIfNull(stable.Server);
-
-                    PromptCapabilityModels? models = stable.Models;
-                    ArgumentNullException.ThrowIfNull(models, nameof(options));
-
-                    if (new[] { models.Fast, models.Balanced, models.Strong, models.Max }.Any(string.IsNullOrWhiteSpace))
-                    {
-                        throw new ArgumentException("Every capability needs the title of a checkpoint to load.", nameof(options));
-                    }
-
+                    Require(stable.Server is not null, "The Stable Diffusion server has no address.");
+                    Require(stable.Models is { } models && !new[] { models.Fast, models.Balanced, models.Strong, models.Max }.Any(string.IsNullOrWhiteSpace), "Every capability needs the title of a checkpoint to load.");
+                    break;
+                case CustomImageSetup custom:
+                    Require(custom.Generator is not null, "The image generator is missing.");
                     break;
                 default:
-                    throw new ArgumentException($"{options.GetType().Name} is not a kind of image options the library knows.", nameof(options));
+                    throw PromptException.BadSetup($"{options.GetType().Name} is not a kind of image options the library knows.");
             }
+        }
+
+        /// <summary>
+        /// Lists the models of the service.
+        /// </summary>
+        /// <param name="cancellation">Cancels the listing.</param>
+        /// <returns>The models, by the name the service takes.</returns>
+        /// <exception cref="PromptException">The service did not list them, or is a generator of the application's own (<see cref="PromptFailureKind.Unsupported" />).</exception>
+        public async Task<IReadOnlyList<string>> ListModels(CancellationToken cancellation = default)
+        {
+            using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(30) };
+
+            IReadOnlyList<PromptImageModel> models = options switch
+            {
+                LocalImageSetup { Server: null } => throw PromptException.BadSetup("The Stable Diffusion server has no address."),
+                LocalImageSetup stable => await new StableDiffusionImageCatalog(stable.Server, http).List(cancellation),
+                OpenAiImageSetup openAi when !string.IsNullOrWhiteSpace(openAi.ApiKey) => await new OpenAiImageCatalog(openAi.ApiKey, openAiAddress, http).List(cancellation),
+                OpenAiImageSetup => throw PromptException.BadSetup("The image service needs an API key."),
+                CustomImageSetup => throw new PromptException(PromptFailureKind.Unsupported, "An image generator of the application's own lists no models."),
+                _ => throw PromptException.BadSetup($"{options.GetType().Name} is not a kind of image options the library knows.")
+            };
+
+            return [.. models.Select(model => model.Id)];
         }
 
         /// <summary>
         /// Makes the generator that talks to the service, by the type of the options.
         /// </summary>
         /// <returns>The generator.</returns>
-        /// <exception cref="ArgumentException">The options are of a type the library does not know.</exception>
+        /// <exception cref="PromptException">The options are of a type the library does not know.</exception>
         public IPromptImageGenerator CreateGenerator()
             => options switch
             {
+                CustomImageSetup custom => custom.Generator,
                 OpenAiImageSetup openAi => new OpenAiCapabilityImageGenerator(openAi.ApiKey),
-                LocalImageSetup stable => new StableDiffusionImageGenerator(stable.Server, stable.Models, 1024, 1024, [8, 20, 35], 7, null, new HttpClient(new SocketsHttpHandler()) { Timeout = TimeSpan.FromMinutes(10) }),
-                _ => throw new ArgumentException($"{options.GetType().Name} is not a kind of image options the library knows.", nameof(options))
+                LocalImageSetup stable => new StableDiffusionImageGenerator(stable.Server, stable.Models!, 1024, 1024, [8, 20, 35], 7, null, new HttpClient(new SocketsHttpHandler()) { Timeout = TimeSpan.FromMinutes(10) }),
+                _ => throw PromptException.BadSetup($"{options.GetType().Name} is not a kind of image options the library knows.")
             };
     }
 }

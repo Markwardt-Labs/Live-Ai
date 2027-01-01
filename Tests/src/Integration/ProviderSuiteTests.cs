@@ -19,6 +19,9 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
     public static TheoryData<string> Providers => [.. Targets];
 
+    // Claude Code takes any input it is given, and the other installed tools cannot be made to refuse one.
+    public static TheoryData<string> RefusingProviders => ["codex", "local", "copilot"];
+
     public static TheoryData<string> ClaudeProviders => [.. Targets.Where(target => target.EndsWith("claude", StringComparison.Ordinal))];
 
     public static TheoryData<string, string> Endings
@@ -36,6 +39,22 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
             }
 
             return endings;
+        }
+    }
+
+    public static TheoryData<string, bool> Killings
+    {
+        get
+        {
+            TheoryData<string, bool> killings = [];
+
+            foreach (string provider in Targets)
+            {
+                killings.Add(provider, true);
+                killings.Add(provider, false);
+            }
+
+            return killings;
         }
     }
 
@@ -93,16 +112,58 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
     {
         await using IPromptSession session = await Create(provider);
         await Ask(session, "mk-say-alpha");
-        Task<List<PromptEvent>> held = session.EventList("mk-hold-beta");
+        Task<string> held = session.Request("mk-hold-beta");
         await Until(() => Harness.IsBusy);
 
         Assert.True(await session.Interrupt());
-        List<PromptEvent> events = await held.WaitAsync(Limit);
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => held.WaitAsync(Limit));
 
-        Assert.Single(events.OfType<PromptInterruptedEvent>());
         await Until(() => Harness.Waiting == 0);
         Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
         Assert.Equal(["mk-say-alpha", "mk-hold-beta", "mk-say-gamma"], Harness.Seen());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AReplyThatIsInterruptedWhileItIsStreamedComesBackAsFarAsItWas(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Ask(session, "mk-say-alpha");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        Task<string> request = session.Request("mk-part-beta");
+        await recorder.Until(values => Streamed(values) == "part:mk-part-beta");
+
+        Assert.True(await session.Interrupt().WaitAsync(Limit));
+        Assert.Equal("part:mk-part-beta", (await PromptAssert.Fails(PromptFailureKind.Interrupted, () => request.WaitAsync(Limit))).Output);
+
+        IPromptWork work = session.Start("mk-part-gamma");
+        await recorder.Until(values => Streamed(values) == "part:mk-part-betapart:mk-part-gamma");
+        await session.Interrupt().WaitAsync(Limit);
+        PromptResult result = await work.Result.WaitAsync(Limit);
+        Assert.Equal((PromptEnd.Interrupted, "part:mk-part-gamma", "part:mk-part-gamma"), (result.End, result.Text, result.LastMessage));
+
+        Assert.Equal("re:mk-say-delta", await Ask(session, "mk-say-delta"));
+        Assert.Equal(["part:mk-part-beta", "part:mk-part-gamma", "re:mk-say-delta"], recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AReplyThatIsInterruptedWithoutDetailsHasWhatTheToolTellsOfIt(string provider)
+    {
+        await using IPromptSession session = await Create(provider, new PromptSessionOptions { IsDetailReported = false });
+        IPromptWork work = session.Start("mk-part-alpha");
+        await Until(() => Harness.IsPartWritten);
+        await Task.Delay(500);
+
+        await session.Interrupt().WaitAsync(Limit);
+
+        PromptResult result = await work.Result.WaitAsync(Limit);
+        // Codex and Copilot do not tell of a message that is not complete when they are asked not to send pieces.
+        string? told = provider.Contains("codex", StringComparison.Ordinal) || provider.Contains("copilot", StringComparison.Ordinal) ? null : "part:mk-part-alpha";
+        Assert.Equal((PromptEnd.Interrupted, told ?? string.Empty, told), (result.End, result.Text, result.LastMessage));
+        Assert.DoesNotContain(await work.Events().ToListAsync(), happened => happened.IsDetail);
+        Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
     }
 
     [Theory]
@@ -111,14 +172,13 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
     {
         await using IPromptSession session = await Create(provider);
         await Ask(session, "mk-say-alpha");
-        Task<List<PromptEvent>> held = session.EventList("mk-hold-beta");
+        Task<string> held = session.Request("mk-hold-beta");
         await Until(() => Harness.IsBusy);
         Harness.Freeze();
 
         Assert.True(await session.Interrupt().WaitAsync(Limit));
-        List<PromptEvent> events = await held.WaitAsync(Limit);
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => held.WaitAsync(Limit));
 
-        Assert.Single(events.OfType<PromptInterruptedEvent>());
         await Until(() => Harness.Waiting == 0);
         Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
         Assert.Contains("mk-say-alpha", Harness.Seen());
@@ -132,7 +192,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await Ask(session, "mk-say-alpha");
         await Ask(session, "mk-say-beta");
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
         Func<bool> isUnderWay = Harness.HoldCompaction();
         Task compacting = session.Compact();
         await Until(isUnderWay);
@@ -151,7 +211,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
     {
         await using IPromptSession session = await Create(provider);
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
         await session.Send("mk-hold-alpha");
         await Until(() => Harness.IsBusy);
 
@@ -167,6 +227,126 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task InputAddedJustAsAPromptEndsReachesTheAiOnce(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        List<string> expected = [];
+
+        for (int round = 0; round < 12; round++)
+        {
+            (string first, string second) = ($"mk-say-first{(char)('a' + round)}", $"mk-say-second{(char)('a' + round)}");
+            TaskCompletionSource answered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Recorder<PromptEvent> recorder = new();
+            using IDisposable watching = recorder.Watch(session);
+            using IDisposable waiting = session.Watch(output => _ = output is PromptMessageEvent && answered.TrySetResult());
+            await session.Send(first);
+            await answered.Task.WaitAsync(Limit);
+            await Task.Delay(round % 4);
+
+            await session.Send(second).WaitAsync(Limit);
+
+            await Until(() => session.State == PromptSessionState.Waiting);
+            await recorder.Until(values => values.OfType<PromptMessageEvent>().Count() > 1);
+            Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
+            Assert.Equal([$"re:{first}", $"re:{second}"], recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
+            expected.AddRange([first, second]);
+        }
+
+        Assert.Equal(expected, Harness.Seen());
+        Assert.Equal(expected, (await History(session)).Where(entry => entry.Event is PromptInputEvent).Reverse().Select(entry => Marker(entry.Text)));
+    }
+
+    [Theory]
+    [MemberData(nameof(RefusingProviders))]
+    public async Task InputTheToolRefusesRunsAsTheNextWork(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        await session.Send("mk-hold-alpha");
+        await Until(() => Harness.IsBusy);
+        Harness.RefuseInput();
+
+        await session.Send("mk-say-beta").WaitAsync(Limit);
+        Harness.Release();
+        await Until(() => session.State == PromptSessionState.Waiting);
+        await recorder.Until(values => values.OfType<PromptMessageEvent>().Count() > 1);
+
+        Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
+        Assert.Equal(["re:mk-hold-alpha", "re:mk-say-beta"], recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
+        Assert.Equal(["mk-hold-alpha", "mk-say-beta"], Harness.Seen());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task TheContextAfterACompactionIsTheSummary(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Harness.Fill(session).WaitAsync(Limit);
+        PromptContext before = await session.GetContext().WaitAsync(Limit);
+        Assert.InRange(before.Tokens, 10_000, 200_000);
+
+        await session.Compact().WaitAsync(Limit);
+        PromptContext after = await session.GetContext().WaitAsync(Limit);
+
+        Assert.InRange(after.Tokens, 1, before.Tokens / 2);
+        Assert.Equal(before.Limit, after.Limit);
+        Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task APromptAfterAFailedOneContinuesTheConversation(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Ask(session, "mk-say-alpha");
+        await Assert.ThrowsAsync<PromptException>(() => Ask(session, "mk-fail-beta"));
+
+        Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
+
+        Assert.Equal(["mk-say-alpha", "mk-fail-beta", "mk-say-gamma"], Harness.Seen());
+    }
+
+    [Theory]
+    [MemberData(nameof(Killings))]
+    public async Task APromptRightAfterTheProcessWasKilledStartsANewOne(string provider, bool isGone)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Ask(session, "mk-say-alpha");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        IReadOnlyList<int> before = Harness.Pids();
+
+        await Harness.Crash(isGone);
+
+        Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
+        Assert.Equal(["mk-say-alpha", "mk-say-beta"], Harness.Seen());
+        Assert.NotEqual(before, Harness.Pids());
+        Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task ReadingTheContextAfterAChangeOfModelDoesNotSwitchItBack(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Ask(session, "mk-say-alpha");
+        string first = Harness.Asked;
+        session.Configuration.Model = Harness.Other;
+        await session.GetContext().WaitAsync(Limit);
+        await Ask(session, "mk-say-beta");
+        string second = Harness.Asked;
+        Assert.NotEqual(first, second);
+
+        await session.GetContext().WaitAsync(Limit);
+        await Ask(session, "mk-say-gamma");
+
+        Assert.Equal(second, Harness.Asked);
+        Assert.Equal(["mk-say-alpha", "mk-say-beta", "mk-say-gamma"], Harness.Seen());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task TheHistoryHoldsTheConversationNewestFirst(string provider)
     {
         await using IPromptSession session = await Create(provider);
@@ -178,6 +358,33 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         Assert.Equal(
             ["message re:mk-say-beta", "input mk-say-beta", "message re:mk-say-alpha", "input mk-say-alpha"],
             history.Where(entry => entry.Event is PromptInputEvent or PromptMessageEvent).Select(entry => entry.Event is PromptInputEvent ? $"input {Marker(entry.Text)}" : $"message {entry.Text}"));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task TheHistoryHoldsOnlyWhatWasSaidAndCanBeReadFromAnyEntry(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await session.Request("mk-say-alpha", new PromptRequestOptions { Notes = ["the build passes"] }).WaitAsync(Limit);
+        await session.Compact().WaitAsync(Limit);
+        Task<string> held = session.Request("mk-hold-beta");
+        await Until(() => Harness.IsBusy);
+        await session.Interrupt();
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => held.WaitAsync(Limit));
+        await Ask(session, "mk-say-gamma");
+
+        List<PromptHistoryEntry> history = await History(session);
+
+        Assert.Equal(["mk-say-gamma", "mk-hold-beta", "mk-say-alpha"], history.Where(entry => entry.Event is PromptInputEvent).Select(entry => entry.Text));
+
+        for (int index = 0; index < history.Count; index++)
+        {
+            Assert.Equal(history.Skip(index + 1).Select(entry => (entry.Point, entry.Text)), await session.GetHistory(history[index].Point).Select(entry => (entry.Point, entry.Text)).ToListAsync());
+        }
+
+        await session.Rewind(history.First(entry => entry.Text == "mk-hold-beta" || entry.Text == "re:mk-say-gamma").Point);
+        await Ask(session, "mk-say-delta");
+        Assert.Contains("mk-say-gamma", Harness.Seen());
     }
 
     [Theory]
@@ -209,7 +416,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await Ask(session, "mk-say-beta");
         PromptHistoryEntry point = (await History(session)).First(entry => entry.Text == "re:mk-say-alpha");
 
-        await using IPromptSession fork = await Fork(session.Fork(point));
+        await using IPromptSession fork = await Fork(session.Fork(new PromptForkOptions { At = point.Point }));
         await Ask(fork, "mk-say-gamma");
 
         Assert.Equal(["mk-say-alpha", "mk-say-gamma"], Harness.Seen());
@@ -223,7 +430,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await Ask(session, "mk-say-alpha");
         await Ask(session, "mk-say-beta");
 
-        await session.Rewind((await History(session)).First(entry => entry.Text == "re:mk-say-alpha"));
+        await session.Rewind((await History(session)).First(entry => entry.Text == "re:mk-say-alpha").Point);
         await Ask(session, "mk-say-gamma");
 
         Assert.Equal(["mk-say-alpha", "mk-say-gamma"], Harness.Seen());
@@ -242,7 +449,36 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         Assert.True(await prompter!.Delete(session.Id));
 
         Assert.Empty(await Stored(conversation));
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => prompter.Load(session.Id));
+        Assert.DoesNotContain(Directory.EnumerateFileSystemEntries(Harness.Temp.Path, "*", SearchOption.AllDirectories), path => Path.GetFileName(path).Contains(conversation, StringComparison.Ordinal));
+        await Assert.ThrowsAsync<PromptException>(() => prompter.Load(session.Id));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AOneOffQuestionIsAnsweredAndNothingOfItStaysHoweverItEnds(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Ask(session, "mk-say-alpha");
+        PromptSetup setup = Harness.Setup(workspace);
+        PromptAskOptions options = new() { Session = new PromptSessionOptions { Tools = [Harness.Gate] } };
+        IReadOnlyList<string> before = await Harness.Conversations();
+        using CancellationTokenSource cancellation = new();
+
+        PromptResult answered = await prompter!.Ask(setup, "mk-say-beta", options).WaitAsync(Limit);
+        PromptResult<Word> typed = await prompter.Ask<Word>(setup, "mk-json-gamma", options).WaitAsync(Limit);
+        PromptResult failed = await prompter.Ask(setup, "mk-fail-delta", options).WaitAsync(Limit);
+        PromptResult refused = await prompter.Ask(setup, "mk-auth-epsilon", options).WaitAsync(Limit);
+        Assert.Equal("re:mk-say-eta", await Ask(session, "mk-say-eta"));
+        Task<PromptResult> cancelled = prompter.Ask(setup, "mk-hold-zeta", options, cancellation.Token);
+        await Until(() => Harness.IsBusy);
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(Limit));
+        Assert.Equal((PromptEnd.Answered, "re:mk-say-beta"), (answered.End, answered.Text));
+        Assert.Equal(new Word("mk-json-gamma"), typed.Value);
+        Assert.Equal((PromptEnd.Failed, PromptEnd.Failed), (failed.End, refused.End));
+        Assert.Equal([session.Id], (await prompter.List()).Select(info => info.Id));
+        Assert.Equal(before, await Harness.Conversations());
     }
 
     [Theory]
@@ -318,7 +554,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await Ask(session, "mk-say-alpha");
         await session.Switch(Next(provider));
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => Ask(session, "mk-auth-beta"));
+        await Assert.ThrowsAsync<PromptException>(() => Ask(session, "mk-auth-beta"));
         Assert.False((await new PromptSessionStore(Data).Find(Guid.Parse(session.Id)))!.Received);
         await Ask(session, "mk-say-gamma");
 
@@ -337,7 +573,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await session.Switch(Next(provider));
         await Ask(session, "mk-say-gamma");
 
-        await session.Rewind((await History(session)).First(entry => entry.Text == "re:mk-say-alpha"));
+        await session.Rewind((await History(session)).First(entry => entry.Text == "re:mk-say-alpha").Point);
         Assert.Equal(first, session.Provider);
         await Ask(session, "mk-say-delta");
 
@@ -390,9 +626,9 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         Task<string> held = session.Request("mk-hold-alpha");
         await Until(() => Harness.IsBusy);
 
-        await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Switch(next));
+        await Assert.ThrowsAsync<PromptException>(() => session.Switch(next));
         await session.Interrupt();
-        await held.WaitAsync(Limit);
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => held.WaitAsync(Limit));
         await session.Switch(next).WaitAsync(Limit);
 
         Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
@@ -436,9 +672,9 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await Ask(session, "mk-say-alpha");
         PromptTool shell = tools.Started[^1].Single(tool => tool.Name == "shell");
         using JsonDocument input = JsonDocument.Parse("""{"command":"sleep 30","background":true}""");
-        await shell.Handler(input.RootElement, CancellationToken.None).WaitAsync(Limit);
+        await shell.Run(input.RootElement, CancellationToken.None).WaitAsync(Limit);
 
-        await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Switch(Next(provider)));
+        await Assert.ThrowsAsync<PromptException>(() => session.Switch(Next(provider)));
 
         Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
     }
@@ -507,7 +743,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
     {
         await using IPromptSession session = await Create(provider);
 
-        await Assert.ThrowsAsync<PromptSessionOutputException>(() => session.Request<Word>("mk-wrong-alpha").WaitAsync(Limit));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request<Word>("mk-wrong-alpha").WaitAsync(Limit));
 
         Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
     }
@@ -523,7 +759,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
         await Harness.Crash();
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => held.WaitAsync(Limit));
+        await Assert.ThrowsAsync<PromptException>(() => held.WaitAsync(Limit));
         await Until(() => Harness.Waiting == 0);
         Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
         Assert.Contains("mk-say-alpha", Harness.Seen());
@@ -550,25 +786,23 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
                 await prompt.WaitAsync(Limit);
                 break;
             case "failure" or "refused":
-                await Assert.ThrowsAsync<PromptSessionException>(() => prompt.WaitAsync(Limit));
+                await Assert.ThrowsAsync<PromptException>(() => prompt.WaitAsync(Limit));
                 break;
             case "interrupt":
                 await session.Interrupt();
-                await prompt.WaitAsync(Limit);
+                await PromptAssert.Fails(PromptFailureKind.Interrupted, () => prompt.WaitAsync(Limit));
                 break;
             case "crash":
                 await Harness.Crash();
-                await Assert.ThrowsAsync<PromptSessionException>(() => prompt.WaitAsync(Limit));
+                await Assert.ThrowsAsync<PromptException>(() => prompt.WaitAsync(Limit));
                 break;
             case "cancel":
                 await cancellation.CancelAsync();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prompt.WaitAsync(Limit));
                 break;
             default:
-                // Disposing without waiting stops the work, where DisposeAsync alone would let it finish.
-                session.Dispose();
                 await session.DisposeAsync();
-                await Assert.ThrowsAnyAsync<Exception>(() => prompt.WaitAsync(Limit));
+                await PromptAssert.Fails(PromptFailureKind.Disposed, () => prompt.WaitAsync(Limit));
                 break;
         }
 
@@ -625,6 +859,88 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task WorkOfAnApplicationThatWasKilledIsToldOfAndContinuedAfterALoad(string provider)
+    {
+        await using IPromptSession own = await Create(provider);
+        await File.WriteAllTextAsync(Harness.Temp.Combine("hosted.json"), JsonSerializer.Serialize(Harness.Host(workspace)));
+        using Process host = Process.Start("dotnet", [typeof(HostProgram).Assembly.Location, Harness.Temp.Combine("hosted.json")]);
+
+        try
+        {
+            await Until(() => Harness.IsBusy || host.HasExited);
+            int[] running = [.. Harness.Descendants(host.Id).Union(Harness.Processes()).Where(Harness.Alive)];
+            host.Kill();
+            await Until(() => !running.Any(Harness.Alive));
+
+            // For a stand-in whose server runs here and not in the process that has ended.
+            await Harness.Crash(false);
+        }
+        finally
+        {
+            if (!host.HasExited)
+            {
+                host.Kill(true);
+            }
+        }
+
+        Harness.Reset();
+        string id = (await prompter!.List()).Single(stored => stored.Id != own.Id).Id;
+        await using IPromptSession session = await Load(id);
+        Assert.Equal("mk-hold-host", session.Unfinished!.Input);
+
+        IPromptWork work = session.Continue();
+        await Until(() => Harness.IsBusy);
+        Assert.Null(session.Unfinished);
+        await session.Stop().WaitAsync(Limit);
+
+        Assert.Equal(PromptEnd.Interrupted, (await work.Result.WaitAsync(Limit)).End);
+        await Until(() => Harness.Waiting == 0);
+        Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
+        Assert.Contains("mk-hold-host", Harness.Seen());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task StopEndsWorkOfAToolThatIgnoresItWithinTheDeadline(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Ask(session, "mk-say-alpha");
+        IPromptWork held = session.Start("mk-hold-beta");
+        await Until(() => Harness.IsBusy);
+        IPromptWork queued = session.Start("mk-say-gamma", new PromptRequestOptions { Mode = PromptRequestMode.Queued });
+        Harness.Freeze();
+        Stopwatch taken = Stopwatch.StartNew();
+
+        await session.Stop(TimeSpan.FromMilliseconds(200)).WaitAsync(Limit);
+
+        Assert.InRange(taken.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(9));
+        Assert.Equal(PromptSessionState.Waiting, session.State);
+        Assert.Equal((PromptEnd.Interrupted, PromptEnd.Interrupted), ((await held.Result.WaitAsync(Limit)).End, (await queued.Result.WaitAsync(Limit)).End));
+        await Until(() => Harness.Waiting == 0);
+        Assert.Equal("re:mk-say-delta", await Ask(session, "mk-say-delta"));
+        Assert.DoesNotContain("mk-say-gamma", Harness.Seen());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AQueuedRequestWithAModelOfItsOwnRunsOnItAlone(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Ask(session, "mk-say-alpha");
+        string usual = Harness.Asked;
+
+        IPromptWork first = session.Start("mk-say-beta", new PromptRequestOptions { Mode = PromptRequestMode.Queued, Model = Harness.Other });
+        Assert.Equal("re:mk-say-beta", (await first.Result.WaitAsync(Limit)).Text);
+        string once = Harness.Asked;
+        Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
+
+        Assert.NotEqual(usual, once);
+        Assert.Equal(usual, Harness.Asked);
+        Assert.Equal(["mk-say-alpha", "mk-say-beta", "mk-say-gamma"], Harness.Seen());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task TheToolIsLeftWithOnlyTheLibrarysTools(string provider)
     {
         await using IPromptSession session = await Create(provider);
@@ -634,6 +950,52 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await Ask(session, "mk-say-alpha");
 
         await Harness.CheckLockdown();
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task ASessionWhoseWorkspaceIsNotToBeChanged_ChangesNothingWithAnyTool(string provider)
+    {
+        await using IPromptSession session = await Create(provider, new PromptSessionOptions { IsWorkspaceWriteAllowed = false, IsSystemAccessAllowed = true });
+        string kept = Path.Combine(workspace, "kept.txt");
+        string way = Harness.Temp.Combine("way");
+        await File.WriteAllTextAsync(kept, "kept");
+        Directory.CreateSymbolicLink(way, workspace);
+        await Ask(session, "mk-say-alpha");
+
+        await Harness.CheckWrites(session, workspace);
+        await CheckWrites(tools.Started[^1]);
+
+        // A helper of the prompt has it too, whatever the session is allowed meanwhile.
+        session.Configuration.IsWorkspaceWriteAllowed = true;
+        Assert.Equal("re:mk-say-beta", await Delegate("""{"task":"mk-say-beta"}"""));
+        await CheckWrites(tools.Started[^1]);
+
+        await Ask(session, "mk-say-gamma");
+        await tools.Started[^1].Call("write_file", new { path = "made.txt", content = "made" });
+        Assert.Equal("made", await File.ReadAllTextAsync(Path.Combine(workspace, "made.txt")));
+
+        async Task CheckWrites(IReadOnlyList<PromptTool> offered)
+        {
+            Assert.DoesNotContain(offered, tool => tool.Name == "shell");
+            Assert.Contains("can only be read", offered.Single(tool => tool.Name == "write_file").Description, StringComparison.Ordinal);
+
+            foreach (string path in (string[])["kept.txt", kept, $"{way}/kept.txt", $"/proc/self/root{kept}"])
+            {
+                await Refused(offered, "write_file", new { path, content = "changed" });
+                await Refused(offered, "edit_file", new { path, old_string = "kept", new_string = "changed" });
+                await Refused(offered, "delete_file", new { path });
+                await Refused(offered, "move_file", new { from = path, to = ".liveai-temp/taken.txt" });
+            }
+
+            await Refused(offered, "copy_file", new { from = "kept.txt", to = $"{way}/made.txt" });
+            await offered.Call("write_file", new { path = ".liveai-session/own.txt", content = "own" });
+            Assert.Equal("kept", await File.ReadAllTextAsync(kept));
+            Assert.Equal(["kept.txt"], Directory.EnumerateFileSystemEntries(workspace).Select(Path.GetFileName));
+        }
+
+        async Task Refused(IReadOnlyList<PromptTool> offered, string name, object arguments)
+            => await Assert.ThrowsAnyAsync<Exception>(() => offered.Call(name, arguments));
     }
 
     [Theory]
@@ -653,7 +1015,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         Assert.Equal(["mk-say-delta"], Harness.Seen());
         Assert.Equal("re:mk-say-epsilon", await Delegate("""{"task":"mk-say-epsilon"}"""));
 
-        Assert.Single(await new PromptSessionStore(Data).List());
+        Assert.Single((await new PromptSessionStore(Data).List()).Links);
         await Until(() => !other.Pids().Any(other.Alive));
     }
 
@@ -670,7 +1032,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         Assert.Equal("re:mk-say-gamma", await Delegate("""{"task":"mk-say-gamma","helper":"other","share_context":true}"""));
         Assert.Equal(["mk-say-alpha", "mk-say-gamma"], other!.Seen().Distinct());
 
-        Assert.Single(await new PromptSessionStore(Data).List());
+        Assert.Single((await new PromptSessionStore(Data).List()).Links);
     }
 
     [Theory]
@@ -681,9 +1043,9 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         Choose(session, provider);
         await Ask(session, "mk-say-alpha");
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => Delegate("""{"task":"mk-fail-beta","helper":"other"}"""));
+        await Assert.ThrowsAsync<PromptException>(() => Delegate("""{"task":"mk-fail-beta","helper":"other"}"""));
 
-        Assert.Single(await new PromptSessionStore(Data).List());
+        Assert.Single((await new PromptSessionStore(Data).List()).Links);
         await Until(() => !other!.Pids().Any(other.Alive));
     }
 
@@ -718,14 +1080,42 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task TheFilesOfAToolReachTheModelAndItsOutputIsReportedWhileItRuns(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        await Ask(session, "mk-say-alpha");
+
+        await Harness.CheckToolResults(session);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task WhatABackgroundTaskPutsOutIsReportedBeforeItsEnd(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        session.Configuration.IsShellAllowed = true;
+        await Ask(session, "mk-say-alpha");
+        Recorder<PromptEvent> recorder = new();
+        session.Watch(recorder.Add);
+
+        await Start("echo one; sleep 0.5; echo two");
+
+        await recorder.Until(values => values.OfType<PromptTaskEvent>().Any());
+        List<PromptEvent> events = [.. recorder.Values.Where(happened => happened is PromptToolOutputEvent or PromptTaskEvent)];
+        Assert.IsType<PromptTaskEvent>(events[^1]);
+        Assert.Equal([("one\n", "task-1", null), ("two\n", "task-1", null)], events[..^1].Cast<PromptToolOutputEvent>().Select(piece => (piece.Text, piece.TaskId, piece.CallId)));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task ARefusedSignInFailsAtOnceAsSuchAndTheConversationGoesOn(string provider)
     {
         await using IPromptSession session = await Create(provider);
         await Ask(session, "mk-say-alpha");
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
-        PromptSessionException failure = await Assert.ThrowsAsync<PromptSessionException>(() => Ask(session, "mk-auth-beta"));
+        PromptException failure = await Assert.ThrowsAsync<PromptException>(() => Ask(session, "mk-auth-beta"));
 
         Assert.Equal(PromptFailureKind.Authentication, failure.Failure.Kind);
         await recorder.Until(values => values.OfType<PromptFailureEvent>().Any(output => output.Failure.Kind == PromptFailureKind.Authentication));
@@ -759,7 +1149,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await Ask(session, "mk-say-beta");
         Harness.BreakCompaction();
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Compact().WaitAsync(Limit));
+        await Assert.ThrowsAsync<PromptException>(() => session.Compact().WaitAsync(Limit));
     }
 
     [Theory]
@@ -774,7 +1164,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
         PromptTool tool = tools.Started[^1].Single(tool => tool.Name == "search_web");
         using JsonDocument input = JsonDocument.Parse("""{"query":"dotnet"}""");
-        string found = await tool.Handler(input.RootElement, CancellationToken.None).WaitAsync(Limit);
+        string found = await tool.Run(input.RootElement, CancellationToken.None).WaitAsync(Limit);
 
         Assert.Contains("https://found.test/", found, StringComparison.Ordinal);
         Assert.Equal(["dotnet"], search.Queries);
@@ -797,9 +1187,89 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         PromptTool tool = tools.Started[^1].Single(tool => tool.Name == "ask_user");
         using JsonDocument input = JsonDocument.Parse("""{"question":"Which?","options":[{"label":"Red"},{"label":"Blue"}]}""");
 
-        Assert.Equal("""{"chosen":["Blue"]}""", await tool.Handler(input.RootElement, CancellationToken.None).WaitAsync(Limit));
+        Assert.Equal("""{"chosen":["Blue"]}""", await tool.Run(input.RootElement, CancellationToken.None).WaitAsync(Limit));
         Assert.Equal(["Red", "Blue"], Assert.Single(asked).Options.Select(option => option.Label));
         await Harness.CheckQuestions(session);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task TheStateOfEachServerIsReportedOnceWithItsReason(string provider)
+    {
+        await using ExternalServer external = new();
+        Dictionary<string, PromptMcpServer> servers = new()
+        {
+            ["good"] = new() { Url = external.Url, Headers = new Dictionary<string, string> { ["X-Key"] = "a$5 {b} %c", ["Authorization"] = "Token mk" } },
+            ["bad"] = new() { Command = "/nonexistent/program" }
+        };
+        await using IPromptSession session = await Create(provider, new PromptSessionOptions { McpServers = servers });
+        Recorder<PromptEvent> recorder = new();
+        using IDisposable watching = session.Watch(recorder.Add);
+
+        // A process that only tells how full the context is must not take the states to itself.
+        _ = await session.GetContext();
+        Assert.Equal("re:mk-say-alpha", await Ask(session, "mk-say-alpha"));
+        Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
+        session.Transient.ApplicationInstructions = "Another process.";
+        Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
+
+        List<PromptServerEvent> states = [.. recorder.Values.OfType<PromptServerEvent>()];
+        Assert.Equal([("bad", PromptServerState.Failed), ("good", PromptServerState.Connected)], states.Select(state => (state.Name, state.State)).Order());
+        Assert.False(string.IsNullOrWhiteSpace(states.Single(state => state.Name == "bad").Error));
+        Assert.Null(states.Single(state => state.Name == "good").Error);
+        Assert.All(states, state => Assert.NotNull(state.Work));
+
+        if (Harness is InstalledTool)
+        {
+            Assert.NotEmpty(external.Requests);
+            Assert.All(external.Requests, headers => Assert.Equal(("a$5 {b} %c", "Token mk"), (headers["X-Key"], headers["Authorization"])));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task WithoutDetailsTheSessionWorksTheSameAndReportsOnlyTheRest(string provider)
+    {
+        await using IPromptSession session = await Create(provider, new PromptSessionOptions { IsDetailReported = false });
+        session.Transient.Tools.Add(Harness.Show);
+        Recorder<PromptEvent> recorder = new();
+        using IDisposable watching = session.Watch(recorder.Add);
+
+        Assert.Equal("re:mk-show-alpha", await Ask(session, "mk-show-alpha"));
+        PromptUsage first = session.Usage;
+        Assert.True(first.InputTokens > 0 && first.OutputTokens > 0 || Harness is ClaudeStandIn or OpenCodeStandIn);
+        Assert.Equal("re:mk-flaky-beta", await Ask(session, "mk-flaky-beta"));
+        await Assert.ThrowsAsync<PromptException>(() => Ask(session, "mk-fail-gamma"));
+        Assert.Equal("mk-json-delta", (await session.Request<Word>("mk-json-delta").WaitAsync(Limit)).Text);
+        Task<string> held = session.Request("mk-hold-epsilon");
+        await Until(() => Harness.IsBusy);
+        Assert.True(await session.Interrupt());
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => held.WaitAsync(Limit));
+
+        Assert.DoesNotContain(recorder.Values, happened => happened.IsDetail);
+        Assert.Equal("re:mk-show-alpha", recorder.Values.OfType<PromptMessageEvent>().First().Text);
+        Assert.Contains(recorder.Values, happened => happened is PromptRetryEvent);
+        Assert.Contains(recorder.Values, happened => happened is PromptFailureEvent);
+
+        // The history tells what the tool did all the same.
+        if (Harness is InstalledTool)
+        {
+            Assert.Contains(await History(session), entry => entry.Event is PromptToolCallEvent { Name: "show" });
+            Assert.Contains(recorder.Values, happened => happened is PromptUsageEvent);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(ClaudeProviders))]
+    public async Task ANoteToTheUserIsAMessageAlsoWithoutDetails(string provider)
+    {
+        await using IPromptSession session = await Create(provider, new PromptSessionOptions { IsDetailReported = false });
+        Harness.Release();
+
+        List<PromptEvent> events = await session.EventList("mk-note-alpha").WaitAsync(Limit);
+
+        Assert.Equal(["note:mk-note-alpha", "re:mk-note-alpha"], events.OfType<PromptMessageEvent>().Select(message => message.Text));
+        Assert.DoesNotContain(events, happened => happened.IsDetail);
     }
 
     // Only Claude's models write notes to the user as thinking.
@@ -826,7 +1296,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         session.Configuration.IsShellAllowed = true;
         await Ask(session, "mk-say-alpha");
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
         await Start("exit 3");
 
@@ -847,7 +1317,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         await using IPromptSession session = await Restore(created);
         await Ask(session, "mk-say-beta");
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
         await Start("echo mk-done-task");
 
@@ -865,13 +1335,13 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         session.Configuration.IsTaskFollowUpAllowed = true;
         await Ask(session, "mk-say-alpha");
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
-        Task<List<PromptEvent>> held = session.EventList("mk-hold-beta");
+        recorder.Watch(session);
+        Task<string> held = session.Request("mk-hold-beta");
         await Until(() => Harness.IsBusy);
         await Start("sleep 60");
 
         Assert.True(await session.Interrupt());
-        await held.WaitAsync(Limit);
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => held.WaitAsync(Limit));
 
         await recorder.Until(values => values.OfType<PromptTaskEvent>().Any(ended => ended.Outcome == PromptTaskOutcome.Stopped));
         Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
@@ -898,12 +1368,108 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
         Assert.StartsWith("Started task-2 ", said, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task AnIdleSessionEndsItsProcessAndGoesOnWithTheNextPrompt(string provider)
+    {
+        await using IPromptSession session = await Create(provider, new PromptSessionOptions { IdleRelease = TimeSpan.FromMilliseconds(300) });
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        await Ask(session, "mk-say-alpha");
+        IReadOnlyList<int> first = Harness.Pids();
+
+        await Until(() => !Harness.Processes().Any(Harness.Alive));
+
+        Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
+        Assert.NotEqual(first, Harness.Pids());
+        Assert.Equal(["mk-say-alpha", "mk-say-beta"], Harness.Seen());
+        await Until(() => !Harness.Processes().Any(Harness.Alive));
+        await session.GetContext().WaitAsync(Limit);
+        await session.Compact().WaitAsync(Limit);
+        await Until(() => !Harness.Processes().Any(Harness.Alive));
+        Assert.Equal("re:mk-say-gamma", await Ask(session, "mk-say-gamma"));
+        Assert.Equal(["re:mk-say-alpha", "re:mk-say-beta", "re:mk-say-gamma"], recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
+        Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task ASessionIsNotIdleWhileItWorksOrHasABackgroundTask(string provider)
+    {
+        await using IPromptSession session = await Create(provider);
+        session.Configuration.IsShellAllowed = true;
+        await Ask(session, "mk-say-alpha");
+        IReadOnlyList<int> first = Harness.Pids();
+        string go = Path.Combine(workspace, "go");
+        await Start("while [ ! -f go ]; do sleep 0.05; done");
+        session.Configuration.IdleRelease = TimeSpan.FromMilliseconds(200);
+
+        await Task.Delay(1000);
+        Assert.Contains(first, Harness.Alive);
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        await session.Send("mk-hold-beta");
+        await Until(() => Harness.IsBusy);
+        await File.WriteAllTextAsync(go, string.Empty);
+        await Until(() => Link(session).Result.Tasks.Count == 0);
+        await Task.Delay(1000);
+        await session.Send("mk-say-gamma");
+        Harness.Release();
+
+        await recorder.Until(values => values.OfType<PromptMessageEvent>().Any());
+        Assert.Equal("re:mk-say-gamma", recorder.Values.OfType<PromptMessageEvent>().Single().Text);
+        Assert.Equal(first, Harness.Pids());
+        await Until(() => !Harness.Processes().Any(Harness.Alive));
+    }
+
+    [Fact]
+    public async Task ALocalSessionStoredWithoutItsModelGoesOnWithASetupThatNamesOne()
+    {
+        IPromptSession created = await Create("local");
+        await Ask(created, "mk-say-alpha");
+        await created.DisposeAsync();
+        string path = Path.Combine(Data, "Sessions", $"{created.Id}.json");
+        JsonObject content = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+        Assert.True(content["options"]!.AsObject().Remove("models"));
+        await File.WriteAllTextAsync(path, content.ToJsonString());
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter!.Load(created.Id), "missing_setup");
+
+        PromptOpened opened = await prompter!.LoadOrCreate(created.Id, Harness.Setup(workspace));
+
+        await using IPromptSession session = Equip(opened.Session);
+        Assert.Equal((created.Id, false, false), (session.Id, opened.IsNew, opened.IsMoved));
+        Assert.Equal("re:mk-say-beta", await Ask(session, "mk-say-beta"));
+        Assert.Equal(["mk-say-alpha", "mk-say-beta"], Harness.Seen());
+        await session.DisposeAsync();
+        await (await Load(created.Id)).DisposeAsync();
+    }
+
+    [Fact]
+    public async Task ASessionWhoseConversationIsGoneIsReplacedByANewOne()
+    {
+        IPromptSession created = await Create("claude");
+        await Ask(created, "mk-say-alpha");
+        await created.DisposeAsync();
+        string path = Path.Combine(Data, "Sessions", $"{created.Id}.json");
+        JsonObject content = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+        content["aiSessionId"] = Guid.NewGuid().ToString();
+        await File.WriteAllTextAsync(path, content.ToJsonString());
+        await PromptAssert.Fails(PromptFailureKind.NotFound, () => prompter!.Load(created.Id), "conversation_missing");
+
+        PromptOpened opened = await prompter!.LoadOrCreate(created.Id, Harness.Setup(workspace));
+
+        Assert.True(opened.IsNew);
+        Assert.NotEqual(created.Id, opened.Session.Id);
+        Assert.Equal("re:mk-say-beta", await Ask(Equip(opened.Session), "mk-say-beta"));
+        Assert.Contains(created.Id, (await prompter.List()).Select(info => info.Id));
+    }
+
     // Has the AI start a command in the background, as its shell tool does.
     private async Task Start(string command)
     {
         PromptTool tool = tools.Started[^1].Single(tool => tool.Name == "shell");
         using JsonDocument input = JsonDocument.Parse(JsonSerializer.Serialize(new { command, background = true }));
-        said = await tool.Handler(input.RootElement, CancellationToken.None).WaitAsync(Limit);
+        said = await tool.Run(input.RootElement, CancellationToken.None).WaitAsync(Limit);
     }
 
     private async Task<PromptSessionLink> Link(IPromptSession session)
@@ -941,7 +1507,7 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
     {
         PromptTool tool = tools.Started.Last(started => started.Any(tool => tool.Name == "delegate")).Single(tool => tool.Name == "delegate");
         using JsonDocument parsed = JsonDocument.Parse(arguments);
-        return await tool.Handler(parsed.RootElement, CancellationToken.None).WaitAsync(Limit);
+        return await tool.Run(parsed.RootElement, CancellationToken.None).WaitAsync(Limit);
     }
 
     private TimeSpan Limit { get; } = TimeSpan.FromSeconds(30);
@@ -955,18 +1521,18 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
             "codex" => new CodexStandIn(),
             "local" => new OpenCodeStandIn(),
             "copilot" => new CopilotStandIn(),
-            "installed-claude" => new InstalledTool(PromptProvider.Claude),
-            "installed-codex" => new InstalledTool(PromptProvider.Codex),
-            "installed-copilot" => new InstalledTool(PromptProvider.Copilot),
-            _ => new InstalledTool(PromptProvider.Local)
+            "installed-claude" => new InstalledTool(PromptProvider.Claude, true),
+            "installed-codex" => new InstalledTool(PromptProvider.Codex, true),
+            "installed-copilot" => new InstalledTool(PromptProvider.Copilot, true),
+            _ => new InstalledTool(PromptProvider.Local, true)
         };
 
-    private async Task<IPromptSession> Create(string provider)
+    private async Task<IPromptSession> Create(string provider, PromptSessionOptions? options = null)
     {
         harness = Make(provider);
         workspace = Directory.CreateDirectory(Harness.Temp.Combine("project")).FullName;
         prompter = TestServices.MakePrompter(setup => other is not null && setup.GetType() == other.Setup(workspace).GetType() ? other.Engine : Harness.Engine, Data, tools);
-        return Equip(await prompter.Create(Harness.Setup(workspace)));
+        return Equip(await prompter.Create(Harness.Setup(workspace), options));
     }
 
     private async Task<IPromptSession> Load(string id)
@@ -1015,6 +1581,9 @@ public sealed class ProviderSuiteTests : IAsyncLifetime
 
         return entries;
     }
+
+    private string Streamed(IEnumerable<PromptEvent> events)
+        => string.Concat(events.OfType<PromptDeltaEvent>().Select(piece => piece.Text).SkipWhile(piece => piece != "part:"));
 
     private string Marker(string text)
         => Regex.Match(text, "mk-[a-z]+-[a-z]+").Value;

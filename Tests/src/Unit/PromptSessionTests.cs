@@ -23,7 +23,9 @@ public sealed class PromptSessionTests
 
     public PromptSessionTests()
     {
-        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{id:N}"));
+        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => TestWorkspaces.Of(id));
+        store.SetupGet(mock => mock.Locks).Returns(new PromptSessionLocks(null));
+        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions([], true));
         engine.SetupGet(mock => mock.Identifier).Returns("Fake");
         libraryTools.SetupGet(mock => mock.Names).Returns(["read_file"]);
         engine.Setup(mock => mock.Plain(It.IsAny<PromptInput>())).Returns((PromptInput turn) => turn.Text);
@@ -31,7 +33,7 @@ public sealed class PromptSessionTests
         libraryTools.OfferTheEverydayTools();
         libraryTools.Setup(mock => mock.CreateShell(It.IsAny<string>(), It.IsAny<IPromptTasks>())).Returns(() => Tool("shell"));
         libraryTools.Setup(mock => mock.Create(It.IsAny<IStore>())).Returns([]);
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(() => Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(() => Server().Object);
         provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((PromptModelRequest request, string? _, CancellationToken _) => new PromptModelSelection
             {
@@ -40,10 +42,23 @@ public sealed class PromptSessionTests
             });
     }
 
-    private PromptSession Session(PromptSessionRecord record, string? apiKey = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, Func<PromptImageSetup?>? images = null, IToolProcessStarter? starter = null)
+    private PromptSession Session(PromptSessionRecord record, string? apiKey = null, Func<PromptImageSetup, IPromptImageGenerator>? generators = null, PromptImageSetup? images = null, IToolProcessStarter? starter = null, IPromptSessionLock? hold = null)
     {
         engine.Setup(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.ApiKey == apiKey))).Returns(new ProcessStartInfo("tool"));
-        return new PromptSession(record, apiKey, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, generators: generators, images: images, starter: starter is null ? null : () => starter);
+        return new PromptSession(record, apiKey, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, generators: generators, environment: new PromptEnvironment { ImageGeneration = images, ToolProcesses = starter }, hold: hold);
+    }
+
+    private async IAsyncEnumerable<PromptEngineEvent> Failing()
+    {
+        await Task.Yield();
+        bool fails = true;
+
+        if (fails)
+        {
+            throw new PromptException("Fake stopped.");
+        }
+
+        yield break;
     }
 
     private async IAsyncEnumerable<PromptEngineEvent> Events(params PromptEngineEvent[] events)
@@ -68,11 +83,11 @@ public sealed class PromptSessionTests
         List<string> replies = await session.Messages("hi");
 
         Assert.Equal(["one", "two"], replies);
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id.ToString("N") == session.Id && saved.AiSessionId == "abc"), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id.ToString("N") == session.Id && saved.AiSessionId == "abc" && saved.Unfinished != null), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
-    public async Task Send_DoesNotStoreAProviderSessionThatIsAlreadyKnown()
+    public async Task Send_StoresOnlyWhatItWorksOnForAProviderSessionThatIsAlreadyKnown()
     {
         PromptSession session = Session(Record("abc"));
         runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), "hi", It.IsAny<CancellationToken>()))
@@ -80,7 +95,8 @@ public sealed class PromptSessionTests
 
         await session.Messages("hi");
 
-        store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Unfinished != null && link.Unfinished.Input == "hi"), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Unfinished == null), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -99,32 +115,30 @@ public sealed class PromptSessionTests
     }
 
     [Fact]
-    public void Descriptors_StartWithTheProviderAndTheModelOfTheRecord()
+    public void Model_StartsWithThatOfTheRecord()
     {
         PromptSession session = Session(Record());
 
-        Assert.Equal(new Dictionary<string, string> { ["Provider"] = "Fake", ["Model"] = "sonnet", ["Effort"] = "High" }, session.Descriptors);
+        Assert.Equal(("sonnet", "high"), (session.Model?.ModelName, session.Model?.Effort));
     }
 
     [Fact]
-    public async Task Descriptors_ChangeWhenAPromptChoosesAnotherModelAndAnEventSaysSo()
+    public async Task Model_ChangesWhenAPromptChoosesAnotherAndAnEventSaysSo()
     {
         PromptSession session = Session(Record());
         Plain();
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
-        await session.Messages("one");
+        await session.Request("one");
         session.Configuration.Model = PromptCapability.Strong;
         session.Configuration.Effort = PromptEffort.Low;
-        await session.Messages("two");
-        await session.Messages("three");
-        await recorder.Until(values => values.OfType<PromptDescriptorsEvent>().Any());
+        await session.Request("two");
+        await session.Request("three");
 
-        Dictionary<string, string> expected = new() { ["Provider"] = "Fake", ["Model"] = "opus", ["Effort"] = "Low" };
-        Assert.Equal(expected, session.Descriptors);
-        PromptDescriptorsEvent changed = Assert.Single(recorder.Values.OfType<PromptDescriptorsEvent>());
-        Assert.Equal(expected, changed.Descriptors);
+        Assert.Equal(("opus", "low"), (session.Model?.ModelName, session.Model?.Effort));
+        PromptModelEvent changed = Assert.Single(recorder.Values.OfType<PromptModelEvent>());
+        Assert.Equal(session.Model, changed.Running);
     }
 
     [Fact]
@@ -135,8 +149,8 @@ public sealed class PromptSessionTests
             .Returns(Events(Event(PromptEngineEventKind.Reply, "partial"), Event(PromptEngineEventKind.Failed, "broken")));
 
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("hi"));
+        recorder.Watch(session);
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("hi"));
         await recorder.Until(values => values.OfType<PromptFailureEvent>().Any());
         List<string> replies = [.. recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text)];
 
@@ -159,9 +173,8 @@ public sealed class PromptSessionTests
             await Task.Delay(10);
         }
 
-        PromptSessionStateException exception = await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Messages("two"));
+        await PromptAssert.Fails(PromptFailureKind.WrongState, () => session.Messages("two"), "session_busy");
 
-        Assert.Equal(PromptSessionState.Responding, exception.State);
         Assert.Equal(PromptSessionState.Responding, session.State);
         release.SetResult();
         await first;
@@ -231,6 +244,35 @@ public sealed class PromptSessionTests
         check();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Request_WhenTheKeptProcessFailsToTakeThePrompt_IsGivenToANewOneOnlyWhenItHadDied(bool hasDied)
+    {
+        PromptSession session = Persistent();
+        Mock<IPromptProcess> second = new();
+        second.SetupGet(mock => mock.IsRunning).Returns(true);
+        second.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Reply, "again"), Event(PromptEngineEventKind.Finished)));
+        runner.Setup(mock => mock.Open(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<PromptEngineStart>())).Returns(new Queue<IPromptProcess>([process.Object, second.Object]).Dequeue);
+        process.SetupGet(mock => mock.IsRunning).Returns(true);
+        process.SetupSequence(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>()))
+            .Returns(Events(Event(PromptEngineEventKind.Reply, "kept"), Event(PromptEngineEventKind.Finished)))
+            .Returns(Failing());
+        await session.Request("one");
+        process.SetupGet(mock => mock.HasDied).Returns(hasDied);
+        process.SetupGet(mock => mock.IsRunning).Returns(() => process.Invocations.Count(call => call.Method.Name == nameof(IPromptProcess.Run)) < 2);
+
+        if (hasDied)
+        {
+            Assert.Equal("again", await session.Request("two"));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<PromptException>(() => session.Request("two"));
+            second.Verify(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>()), Times.Never());
+        }
+    }
+
     [Fact]
     public async Task Send_WhenTheKeptProcessDiedBetweenPrompts_StartsANewOneAndRunsThePromptThereOnce()
     {
@@ -271,7 +313,7 @@ public sealed class PromptSessionTests
             : Events(Event(PromptEngineEventKind.Failed, "Invalid API key")));
         await session.Messages("one");
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Messages("two"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Messages("two"));
 
         Assert.Equal("Invalid API key", exception.Message);
         process.Verify(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
@@ -412,11 +454,24 @@ public sealed class PromptSessionTests
         runner.Verify(mock => mock.Open(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<PromptEngineStart>()), Times.Never);
     }
 
-    [Fact]
-    public async Task DisposeAsync_EndsTheProcessGracefullyAndRefusesFurtherPrompts()
+    [Theory]
+    [InlineData("finish")]
+    [InlineData("dispose")]
+    [InlineData("dispose and wait")]
+    public async Task Closing_LetsAnIdleProcessExitByItselfAndRefusesFurtherPrompts(string closing)
     {
         PromptSession session = Persistent();
         await session.Messages("one");
+
+        switch (closing)
+        {
+            case "finish":
+                await session.Finish();
+                break;
+            case "dispose":
+                session.Dispose();
+                break;
+        }
 
         await session.DisposeAsync();
         await session.DisposeAsync();
@@ -424,23 +479,7 @@ public sealed class PromptSessionTests
 
         process.Verify(mock => mock.Stop(), Times.Never);
         process.Verify(mock => mock.DisposeAsync(), Times.Once);
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Messages("two"));
-    }
-
-    [Fact]
-    public async Task Dispose_EndsTheProcessAtOnceAndRefusesFurtherPrompts()
-    {
-        PromptSession session = Persistent();
-        await session.Messages("one");
-
-        session.Dispose();
-        session.Dispose();
-
-        process.Verify(mock => mock.Stop(), Times.AtLeastOnce);
-        await Eventually(() => process.Verify(mock => mock.DisposeAsync(), Times.Once));
-        await session.DisposeAsync();
-        process.Verify(mock => mock.DisposeAsync(), Times.Once);
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Messages("two"));
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => session.Messages("two"));
     }
 
     private JsonElement Schema(string json = """{"type":"object"}""")
@@ -537,7 +576,7 @@ public sealed class PromptSessionTests
     }
 
     private PromptTool Tool(string name)
-        => new() { Name = name, Description = name, InputSchema = Schema(), Handler = (_, _) => Task.FromResult("ok") };
+        => new() { Name = name, Description = name, InputSchema = Schema(), Handler = (_, _) => Task.FromResult<PromptToolResult>("ok") };
 
     private Mock<IPromptToolServer> Server(string url = "http://127.0.0.1:1/mcp")
     {
@@ -547,14 +586,16 @@ public sealed class PromptSessionTests
     }
 
     [Fact]
-    public async Task Prompt_TakesAStringAsTextAndAnyOtherObjectAsJson()
+    public async Task Prompt_TakesAStringAsTextAndATypedInputAsJson()
     {
         PromptSession session = Session(Record());
         Plain();
 
         await session.Request("plain text");
-        await session.Request((object)"typed as object");
-        await session.Request(new Question("rate", [], Level.High));
+        await session.Send<object>("typed as object");
+        await Idle(session);
+        await session.Send(new Question("rate", [], Level.High));
+        await Idle(session);
 
         runner.Verify(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), "plain text", It.IsAny<CancellationToken>()), Times.Once);
         runner.Verify(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), "typed as object", It.IsAny<CancellationToken>()), Times.Once);
@@ -620,14 +661,14 @@ public sealed class PromptSessionTests
     {
         PromptSession session = Session(new PromptSessionRecordBuilder().Build(engine.Object));
         Mock<IPromptToolServer> server = Server();
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(server.Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(server.Object);
         Plain();
         SetTools(session, Tool("alpha"), Tool("beta"));
 
         await session.Messages("one");
         await session.Messages("two");
 
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(new[] { "alpha", "beta", "respond" }))), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(new[] { "alpha", "beta", "respond" })), It.IsAny<IPromptToolCalls?>()), Times.Once);
         engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.ApiKey == null && start.Schema == null && start.Reaches(server.Object.Endpoint))), Times.Exactly(2));
         server.Verify(mock => mock.DisposeAsync(), Times.Never);
     }
@@ -638,7 +679,7 @@ public sealed class PromptSessionTests
         PromptSession session = Session(new PromptSessionRecordBuilder().Build(engine.Object));
         Mock<IPromptToolServer> first = Server("http://127.0.0.1:1/mcp");
         Mock<IPromptToolServer> second = Server("http://127.0.0.1:2/mcp");
-        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(first.Object).Returns(second.Object);
+        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(first.Object).Returns(second.Object);
         Plain();
         SetTools(session, Tool("alpha"));
         await session.Messages("one");
@@ -651,11 +692,64 @@ public sealed class PromptSessionTests
     }
 
     [Fact]
+    public async Task Send_WithAToolThatIsOnlyBuiltAnew_KeepsTheServerAndGivesItTheNewHandler()
+    {
+        PromptSession session = Session(new PromptSessionRecordBuilder().Build(engine.Object));
+        Mock<IPromptToolServer> server = Server();
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(server.Object);
+        Plain();
+        SetTools(session, Tool("alpha"));
+        await session.Messages("one");
+        PromptTool rebuilt = Tool("alpha") with { Handler = (_, _) => Task.FromResult<PromptToolResult>("rebuilt") };
+
+        SetTools(session, rebuilt);
+        await session.Messages("two");
+        await session.Messages("three");
+
+        toolHost.Verify(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>()), Times.Once);
+        server.Verify(mock => mock.Replace(It.Is<IReadOnlyList<PromptTool>>(tools => tools.Any(tool => tool.Name == "alpha" && tool.Handler(new PromptToolCall { Arguments = default }, default).Result.Text == "rebuilt"))), Times.Once);
+        server.Verify(mock => mock.DisposeAsync(), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"object","properties":{"a":{"$ref":"#/$defs/none"}}}""")]
+    [InlineData("""{"type":"object","properties":{"a":{"type":1}}}""")]
+    [InlineData("[]")]
+    public void Tools_WithASchemaThatCannotBeChecked_AreRefusedWhenAdded(string schema)
+    {
+        PromptSession session = Session(Record());
+
+        ArgumentException exception = Assert.Throws<ArgumentException>(() => session.Transient.Tools.Add(Tool("alpha") with { InputSchema = Schema(schema) }));
+
+        Assert.Contains("'alpha'", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(session.Transient.Tools);
+    }
+
+    [Fact]
+    public async Task AWatcherThatThrows_IsLoggedAndKeepsGettingEvents()
+    {
+        ListLogger logger = new();
+        PromptSession session = new(Record(), null, store.Object, provider.Object, engine.Object, runner.Object, toolHost.Object, libraryTools.Object, opener.Object, logger);
+        int calls = 0;
+        using IDisposable watch = session.Watch(_ =>
+        {
+            calls++;
+            throw new InvalidOperationException("bad watcher");
+        });
+        Plain();
+
+        await session.Request("one");
+
+        Assert.True(calls >= 2);
+        Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Warning && entry.Message == $"A watcher of session {session.Id} threw." && entry.Exception?.Message == "bad watcher");
+    }
+
+    [Fact]
     public async Task Send_WhenTheToolsAreRemoved_ReplacesTheServerWithOneThatOffersOnlyTheRespondTool()
     {
         PromptSession session = Session(new PromptSessionRecordBuilder().Build(engine.Object));
         Mock<IPromptToolServer> server = Server();
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(server.Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(server.Object);
         Plain();
         SetTools(session, Tool("alpha"));
         await session.Messages("one");
@@ -672,7 +766,7 @@ public sealed class PromptSessionTests
     {
         PromptSession session = Session(new PromptSessionRecordBuilder().Build(engine.Object));
         Mock<IPromptToolServer> server = Server();
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(server.Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(server.Object);
         Plain();
         SetTools(session, Tool("alpha"));
         await session.Messages("one");
@@ -683,10 +777,34 @@ public sealed class PromptSessionTests
     }
 
     [Fact]
+    public async Task DisposeAsync_WhenOnePartFails_StillEndsTheOthersAndLetsTheLockGoLast()
+    {
+        List<string> order = [];
+        Mock<IPromptSessionLock> hold = new();
+        hold.Setup(mock => mock.End()).Callback(() => order.Add("ending"));
+        hold.Setup(mock => mock.Dispose()).Callback(() => order.Add("released"));
+        PromptSession session = Session(new PromptSessionRecordBuilder().Build(engine.Object), hold: hold.Object);
+        Mock<IPromptToolServer> server = Server();
+        server.Setup(mock => mock.DisposeAsync()).Callback(() => order.Add("server")).Throws(new InvalidOperationException("stuck"));
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(server.Object);
+        store.Setup(mock => mock.Find(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptSessionLink { LastLoaded = TestModels.Loaded, Id = Guid.NewGuid(), Provider = PromptProvider.Claude, WorkingFolder = "/work" });
+        Plain();
+        await session.Messages("one");
+        store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback(() => order.Add("saved")).Returns(Task.CompletedTask);
+        session.Configuration.Instructions = "changed";
+
+        await session.DisposeAsync();
+
+        Assert.Equal(("ending", "released"), (order[0] == "saved" ? order[1] : order[0], order[^1]));
+        Assert.Contains("server", order);
+        Assert.Contains("saved", order);
+    }
+
+    [Fact]
     public async Task Send_WhenPersistent_KeepsTheProcessWhileTheToolsStayTheSameAndRestartsItWhenTheyChange()
     {
         PromptSession session = Persistent(new PromptSessionRecordBuilder().Build(engine.Object));
-        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server("http://127.0.0.1:1/mcp").Object).Returns(Server("http://127.0.0.1:2/mcp").Object);
+        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server("http://127.0.0.1:1/mcp").Object).Returns(Server("http://127.0.0.1:2/mcp").Object);
         SetTools(session, Tool("alpha"));
 
         await session.Messages("one");
@@ -707,7 +825,7 @@ public sealed class PromptSessionTests
     private readonly string[] everyday = ["current_time", "tool_search", "delegate"];
 
     private void Served(params string[] names)
-        => toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(names.Append("respond")))), Times.Once);
+        => toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(names.Append("respond"))), It.IsAny<IPromptToolCalls?>()), Times.Once);
 
     [Fact]
     public void Tools_AreAddedToAndRemovedFromOneAtATimeAcrossConfigureCalls()
@@ -763,7 +881,7 @@ public sealed class PromptSessionTests
             built = store;
             return [Tool("read_file")];
         });
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
         await session.Workspace.WriteText(".liveai-session/a.txt", "cached");
 
@@ -787,7 +905,7 @@ public sealed class PromptSessionTests
             built = store;
             return [Tool("read_file")];
         });
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
 
         await session.Messages("one");
@@ -797,13 +915,13 @@ public sealed class PromptSessionTests
     }
 
     [Fact]
-    public async Task Move_ANewWorkspace_RebuildsTheFileToolsAndReplacesTheServer()
+    public async Task Move_ANewWorkspace_RebuildsTheFileTools()
     {
         using TempFolder first = new();
         using TempFolder second = new();
         PromptSession session = Session(Record() with { WorkspacePath = first.Path, WorkingFolder = first.Path });
         Library(Tool("read_file"));
-        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server("http://127.0.0.1:1/mcp").Object).Returns(Server("http://127.0.0.1:2/mcp").Object);
+        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server("http://127.0.0.1:1/mcp").Object).Returns(Server("http://127.0.0.1:2/mcp").Object);
         Plain();
 
         await session.Messages("one");
@@ -821,7 +939,7 @@ public sealed class PromptSessionTests
         using TempFolder folder = new();
         PromptSession session = Session(Record() with { WorkspacePath = folder.Path, WorkingFolder = folder.Path });
         Library(Tool("read_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
         session.Configuration.IsShellAllowed = true;
 
@@ -838,7 +956,7 @@ public sealed class PromptSessionTests
         using TempFolder second = new();
         PromptSession session = Session(Record() with { WorkspacePath = first.Path, WorkingFolder = first.Path });
         Library(Tool("read_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(() => Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(() => Server().Object);
         Plain();
         session.Configuration.IsShellAllowed = true;
         await session.Messages("one");
@@ -855,7 +973,7 @@ public sealed class PromptSessionTests
     {
         PromptSession session = LibrarySession();
         Library(Tool("read_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
 
         await session.Messages("one");
@@ -869,7 +987,7 @@ public sealed class PromptSessionTests
     {
         PromptSession session = LibrarySession();
         Library(Tool("read_file"), Tool("write_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
         SetTools(session, Tool("mine"));
 
@@ -953,7 +1071,7 @@ public sealed class PromptSessionTests
         engine.SetupGet(mock => mock.NeedsFiles).Returns(true);
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Failed, "broke")));
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Messages("look", new PromptRequestOptions { Attachments = [Image()] }));
+        await Assert.ThrowsAsync<PromptException>(() => session.Messages("look", new PromptRequestOptions { Attachments = [Image()] }));
         Assert.Empty(Directory.GetFileSystemEntries(temp.Path));
 
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns((IPromptEngine _, ProcessStartInfo _, string _, CancellationToken token) => UntilCancelled(token));
@@ -969,11 +1087,11 @@ public sealed class PromptSessionTests
         engine.SetupGet(mock => mock.Identifier).Returns("Codex");
         PromptAttachment zip = new() { Name = "a.zip", MediaType = "application/zip", Content = new byte[] { 1 } };
 
-        await Assert.ThrowsAsync<NotSupportedException>(() => session.Messages("look", new PromptRequestOptions { Attachments = [zip] }));
-        await Assert.ThrowsAsync<NotSupportedException>(() => session.Messages("look", new PromptRequestOptions { Attachments = [Image()] }));
+        await PromptAssert.Fails(PromptFailureKind.Unsupported, () => session.Messages("look", new PromptRequestOptions { Attachments = [zip] }));
+        await PromptAssert.Fails(PromptFailureKind.Unsupported, () => session.Messages("look", new PromptRequestOptions { Attachments = [Image()] }));
 
         runner.Verify(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-        toolHost.Verify(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>()), Times.Never);
+        toolHost.Verify(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>()), Times.Never);
     }
 
     [Fact]
@@ -1010,7 +1128,7 @@ public sealed class PromptSessionTests
         PromptSession session = Session(record);
         Library(Tool("read_file"));
         Mock<IPromptToolServer> server = Server();
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(server.Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(server.Object);
         Plain();
         session.Configuration.IsShellAllowed = true;
         session.Transient.Tools.Add(Tool("mine"));
@@ -1047,108 +1165,15 @@ public sealed class PromptSessionTests
     {
         PromptSession session = Session(Record());
         engine.Setup(mock => mock.Accepts("image/png")).Returns(engineTakesImages);
-        libraryTools.Setup(mock => mock.CreateImage(It.IsAny<IStore>(), It.IsAny<Func<string, PromptAttachment, CancellationToken, Task>>())).Returns(() => Tool("view_image"));
+        libraryTools.Setup(mock => mock.CreateImage(It.IsAny<IStore>())).Returns(() => Tool("view_image"));
         Library(Tool("read_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
 
         await session.Messages("one");
 
         string[] expected = [.. new[] { "read_file" }, .. offered ? ["view_image"] : Array.Empty<string>()];
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(expected.Append("respond")))), Times.Once);
-    }
-
-    [Fact]
-    public async Task ImageTool_GivesTheImageToTheAiAsAnInputOfItsOwnWithTheImageAttachedAndANote()
-    {
-        PromptSession session = Session(Record());
-        Func<string, PromptAttachment, CancellationToken, Task>? give = null;
-        List<PromptInput> framed = [];
-        engine.Setup(mock => mock.Accepts("image/png")).Returns(true);
-        engine.Setup(mock => mock.CreateAttachmentStart(It.IsAny<PromptEngineStart>())).Returns(new ProcessStartInfo("attached"));
-        engine.Setup(mock => mock.Frame(It.IsAny<PromptInput>())).Returns((PromptInput turn) =>
-        {
-            framed.Add(turn);
-            return turn.Text;
-        });
-        libraryTools.Setup(mock => mock.CreateImage(It.IsAny<IStore>(), It.IsAny<Func<string, PromptAttachment, CancellationToken, Task>>())).Callback<IStore, Func<string, PromptAttachment, CancellationToken, Task>>((_, given) => give = given).Returns(() => Tool("view_image"));
-        Library(Tool("read_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
-        Answers();
-        await session.Messages("look");
-        PromptAttachment image = new() { Name = "a.png", MediaType = "image/png", Content = new byte[] { 1, 2, 3 } };
-
-        await give!("docs/a.png", image, CancellationToken.None);
-
-        for (int attempt = 0; attempt < 500 && framed.Count < 1; attempt++)
-        {
-            await Task.Delay(10);
-        }
-
-        await Idle(session);
-        PromptInput turn = Assert.Single(framed);
-        Assert.Equal("Here is the image docs/a.png you asked to see.", turn.Text);
-        Assert.Equal([image], turn.Attachments);
-        Assert.Contains("view_image", Assert.Single(turn.Notes), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task ImageTool_DuringARequest_SteersTheImageIntoTheWorkOfTheAiInsteadOfRefusingIt()
-    {
-        PromptSession session = Persistent();
-        Func<string, PromptAttachment, CancellationToken, Task>? give = null;
-        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        List<PromptInput> steered = [];
-        engine.Setup(mock => mock.Accepts("image/png")).Returns(true);
-        libraryTools.Setup(mock => mock.CreateImage(It.IsAny<IStore>(), It.IsAny<Func<string, PromptAttachment, CancellationToken, Task>>())).Callback<IStore, Func<string, PromptAttachment, CancellationToken, Task>>((_, given) => give = given).Returns(() => Tool("view_image"));
-        Library(Tool("read_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
-        process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns(() => Blocked(release.Task, () => started.TrySetResult()));
-        process.Setup(mock => mock.Steer(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Callback<PromptInput, CancellationToken>((input, _) => steered.Add(input)).ReturnsAsync(true);
-        Task<List<string>> running = session.Messages("look");
-        await started.Task;
-        PromptAttachment image = new() { Name = "a.png", MediaType = "image/png", Content = new byte[] { 1, 2, 3 } };
-
-        Assert.Equal(PromptSessionState.Responding, session.State);
-        await give!("docs/a.png", image, CancellationToken.None);
-        release.SetResult();
-        await running;
-
-        PromptInput input = Assert.Single(steered);
-        Assert.Equal([image], input.Attachments);
-        Assert.Contains("view_image", Assert.Single(input.Notes), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task ImageTool_DuringARequestOfAnEngineThatCannotSteer_WaitsAndIsGivenAsWorkOnceTheRequestIsOver()
-    {
-        PromptSession session = Session(Record());
-        Func<string, PromptAttachment, CancellationToken, Task>? give = null;
-        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        List<string> prompts = [];
-        engine.Setup(mock => mock.Accepts("image/png")).Returns(true);
-        engine.Setup(mock => mock.CreateAttachmentStart(It.IsAny<PromptEngineStart>())).Returns(new ProcessStartInfo("attached"));
-        engine.Setup(mock => mock.Frame(It.IsAny<PromptInput>())).Returns((PromptInput turn) =>
-        {
-            prompts.Add(turn.Text);
-            return turn.Text;
-        });
-        libraryTools.Setup(mock => mock.CreateImage(It.IsAny<IStore>(), It.IsAny<Func<string, PromptAttachment, CancellationToken, Task>>())).Callback<IStore, Func<string, PromptAttachment, CancellationToken, Task>>((_, given) => give = given).Returns(() => Tool("view_image"));
-        Library(Tool("read_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
-        runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Blocked(release.Task, () => started.TrySetResult()));
-        Task<List<string>> running = session.Messages("look");
-        await started.Task;
-
-        await give!("docs/a.png", new PromptAttachment { Name = "a.png", MediaType = "image/png", Content = new byte[] { 1 } }, CancellationToken.None);
-        runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events());
-        release.SetResult();
-        await running;
-
-        await Idle(session);
-        Assert.Contains(prompts, prompt => prompt.Contains("docs/a.png", StringComparison.Ordinal));
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(expected.Append("respond"))), It.IsAny<IPromptToolCalls?>()), Times.Once);
     }
 
     [Fact]
@@ -1156,7 +1181,7 @@ public sealed class PromptSessionTests
     {
         PromptSession session = Session(Record());
         libraryTools.Setup(mock => mock.CreateFetch()).Returns(() => Tool("fetch_url"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
         session.Configuration.IsSystemAccessAllowed = true;
         session.Configuration.IsWebAllowed = true;
@@ -1165,7 +1190,7 @@ public sealed class PromptSessionTests
         session.Configuration.IsWebAllowed = false;
         await session.Messages("two");
 
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(new[] { "fetch_url", "download_url", "search_web", "respond" }))), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(new[] { "fetch_url", "download_url", "search_web", "respond" })), It.IsAny<IPromptToolCalls?>()), Times.Once);
         libraryTools.Verify(mock => mock.CreateFetch(), Times.Once);
     }
 
@@ -1176,7 +1201,7 @@ public sealed class PromptSessionTests
     public async Task EnableWeb_KeepsTheWebToolsToThePublicInternetOnlyWithoutShellAndSystemAccess(bool shell, bool systemAccess, bool publicOnly)
     {
         PromptSession session = Session(Record());
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
         session.Configuration.IsWebAllowed = true;
         session.Configuration.IsShellAllowed = shell;
@@ -1196,7 +1221,7 @@ public sealed class PromptSessionTests
         starter.Setup(mock => mock.Confines(It.IsAny<string>())).Returns(true);
         PromptSession session = Session(Record(), starter: starter.Object);
         libraryTools.Setup(mock => mock.CreatePublicFetch()).Returns(() => Tool("fetch_url"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
         session.Configuration.IsWebAllowed = true;
 
@@ -1216,7 +1241,7 @@ public sealed class PromptSessionTests
 
         await session.Messages("one");
 
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).SequenceEqual(new[] { "current_time", "tool_search", "delegate", "respond" }))), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).SequenceEqual(new[] { "current_time", "tool_search", "delegate", "respond" })), It.IsAny<IPromptToolCalls?>()), Times.Once);
     }
 
     [Fact]
@@ -1230,7 +1255,7 @@ public sealed class PromptSessionTests
 
         await session.Messages("one");
 
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).SequenceEqual(new[] { "current_time", "tool_search", "delegate", "task_wait", "task_output", "task_stop", "respond" }))), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).SequenceEqual(new[] { "current_time", "tool_search", "delegate", "task_wait", "task_output", "task_stop", "respond" })), It.IsAny<IPromptToolCalls?>()), Times.Once);
         libraryTools.Verify(mock => mock.CreateShell(It.IsAny<string>(), It.IsAny<IPromptTasks>()), Times.Never);
         libraryTools.Verify(mock => mock.CreateDelegate(It.IsAny<Func<string, bool, string?, CancellationToken, Task<string>>>(), given!, It.IsAny<IReadOnlyList<PromptHelper>>(), It.IsAny<bool>()), Times.Once);
         libraryTools.Verify(mock => mock.CreateTasks(given!), Times.Once);
@@ -1261,7 +1286,7 @@ public sealed class PromptSessionTests
         Library(Tool("read_file"));
         Plain();
         PromptImageSetup setup = new LocalImageSetup { Models = PromptCapabilityModels.All("checkpoint") };
-        PromptSession session = Session(Record(), generators: _ => generator, images: () => setup);
+        PromptSession session = Session(Record(), generators: _ => generator, images: setup);
         session.Configuration.IsImageGenerationAllowed = true;
 
         await session.Messages("one");
@@ -1277,7 +1302,7 @@ public sealed class PromptSessionTests
         Library(Tool("read_file"));
         Plain();
         PromptImageSetup setup = new LocalImageSetup { Models = PromptCapabilityModels.All("checkpoint") };
-        PromptSession notAllowed = Session(Record(), generators: _ => new FakeImageGenerator(), images: () => setup);
+        PromptSession notAllowed = Session(Record(), generators: _ => new FakeImageGenerator(), images: setup);
         PromptSession noSetup = Session(Record(), generators: _ => new FakeImageGenerator());
         noSetup.Configuration.IsImageGenerationAllowed = true;
 
@@ -1294,39 +1319,35 @@ public sealed class PromptSessionTests
         Library(Tool("read_file"));
         Plain();
         PromptImageSetup broken = new OpenAiImageSetup { ApiKey = " " };
-        PromptSession allowed = Session(Record(), generators: _ => new FakeImageGenerator(), images: () => broken);
+        PromptSession allowed = Session(Record(), generators: _ => new FakeImageGenerator(), images: broken);
         allowed.Configuration.IsImageGenerationAllowed = true;
-        PromptSession notAllowed = Session(Record(), generators: _ => new FakeImageGenerator(), images: () => broken);
+        PromptSession notAllowed = Session(Record(), generators: _ => new FakeImageGenerator(), images: broken);
 
-        PromptSessionException failure = await Assert.ThrowsAsync<PromptSessionException>(() => allowed.Messages("one"));
+        PromptException failure = await Assert.ThrowsAsync<PromptException>(() => allowed.Messages("one"));
         await notAllowed.Messages("one");
 
         Assert.Contains("image generation of the environment cannot be used", failure.Message, StringComparison.Ordinal);
-        Assert.IsAssignableFrom<ArgumentException>(failure.InnerException);
+        Assert.Equal((PromptFailureKind.Configuration, "invalid_setup"), (failure.Failure.Kind, failure.Failure.Code));
     }
 
     [Fact]
-    public async Task ImageGeneration_ChangedInTheEnvironmentOrSwitchedOffBetweenPrompts_ReplacesOrRemovesTheTool()
+    public async Task ImageGeneration_SwitchedOffBetweenPrompts_RemovesTheTool()
     {
         FakeImageGenerator first = new();
-        FakeImageGenerator second = new();
         libraryTools.Setup(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), It.IsAny<IPromptImageGenerator>())).Returns(() => Tool("generate_image"));
         Library(Tool("read_file"));
         Plain();
         PromptImageSetup setup = new LocalImageSetup { Models = PromptCapabilityModels.All("a") };
-        PromptSession session = Session(Record(), generators: options => options is LocalImageSetup { Models.Fast: "a" } ? first : second, images: () => setup);
+        PromptSession session = Session(Record(), generators: _ => first, images: setup);
         session.Configuration.IsImageGenerationAllowed = true;
         await session.Messages("one");
 
-        setup = new LocalImageSetup { Models = PromptCapabilityModels.All("b") };
-        await session.Messages("two");
         session.Configuration.IsImageGenerationAllowed = false;
         await session.Messages("three");
 
         libraryTools.Verify(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), first), Times.Once);
-        libraryTools.Verify(mock => mock.CreateGenerateImage(It.IsAny<IStore>(), second), Times.Once);
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "generate_image"))), Times.Exactly(2));
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "read_file") && !started.Any(tool => tool.Name == "generate_image"))), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "generate_image")), It.IsAny<IPromptToolCalls?>()), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "read_file") && !started.Any(tool => tool.Name == "generate_image")), It.IsAny<IPromptToolCalls?>()), Times.Once);
     }
 
     [Fact]
@@ -1458,13 +1479,14 @@ public sealed class PromptSessionTests
         string answer = await run!("look into x", false, null, CancellationToken.None);
 
         Assert.Equal("the helper found it", answer);
+        Assert.True(created!.IsTemporary);
         Assert.Equal((PromptCapability.Balanced, "/work"), (session.Configuration.Model.Capability, created!.WorkspacePath));
         Assert.Equal("Be brief.", helper.Configuration.Instructions);
         Assert.Contains("look into x", turns[^1].Text, StringComparison.Ordinal);
         Assert.Contains("delegated to you", turns[^1].Text, StringComparison.Ordinal);
         provider.Verify(mock => mock.Delete(helper.Id, It.IsAny<CancellationToken>()), Times.Once);
         Assert.Equal(PromptSessionState.Waiting, helper.State);
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => helper.Messages("again"));
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => helper.Messages("again"));
     }
 
     [Fact]
@@ -1480,8 +1502,8 @@ public sealed class PromptSessionTests
 
         await run!("task", false, null, CancellationToken.None);
 
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "delegate"))), Times.Once);
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => !started.Any(tool => tool.Name == "delegate"))), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Any(tool => tool.Name == "delegate")), It.IsAny<IPromptToolCalls?>()), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => !started.Any(tool => tool.Name == "delegate")), It.IsAny<IPromptToolCalls?>()), Times.Once);
     }
 
     [Fact]
@@ -1492,7 +1514,7 @@ public sealed class PromptSessionTests
         List<PromptInput> turns = Turns();
         PromptSession session = Session(Record());
         PromptSession fork = Session(Record());
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(fork);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(fork);
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Reply, "forked answer"), Event(PromptEngineEventKind.Finished)));
         await session.Messages("start");
 
@@ -1518,7 +1540,7 @@ public sealed class PromptSessionTests
         await session.Messages("start");
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(Event(PromptEngineEventKind.Failed, "the helper broke")));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => run!("task", false, null, CancellationToken.None));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => run!("task", false, null, CancellationToken.None));
 
         Assert.Equal("the helper broke", exception.Message);
         provider.Verify(mock => mock.Delete(helper.Id, It.IsAny<CancellationToken>()), Times.Once);
@@ -1538,7 +1560,7 @@ public sealed class PromptSessionTests
         PromptUsage used = new() { InputTokens = 3, OutputTokens = 2 };
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events(new PromptEngineEvent { Kind = PromptEngineEventKind.Event, Event = new PromptUsageEvent { Usage = used } }, Event(PromptEngineEventKind.Failed, "the helper broke")));
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => run!("task", false, null, CancellationToken.None));
+        await Assert.ThrowsAsync<PromptException>(() => run!("task", false, null, CancellationToken.None));
 
         Assert.Equal(before.Plus(used), session.Usage);
     }
@@ -1555,7 +1577,7 @@ public sealed class PromptSessionTests
         Mock<IPromptToolService> other = new();
         PromptToolServiceOptions? created = null;
         other.Setup(mock => mock.Create(It.IsAny<PromptToolServiceOptions?>(), It.IsAny<CancellationToken>())).Callback<PromptToolServiceOptions?, CancellationToken>((options, _) => created = options).ReturnsAsync(helper);
-        provider.Setup(mock => mock.Route(setup)).Returns(new PromptHelperRoute(other.Object, setup with { ApiKey = "filled" }, "filled"));
+        provider.Setup(mock => mock.Route(setup, null)).Returns(new PromptHelperRoute(other.Object, setup with { ApiKey = "filled" }, "filled"));
         session.Configuration.Helpers = [new() { Name = "reviewer", Description = "Checks", Setup = setup, Model = PromptCapability.Max, Effort = PromptEffort.Low }];
         await session.Messages("start");
 
@@ -1580,7 +1602,7 @@ public sealed class PromptSessionTests
         foreign.SetupGet(mock => mock.Provider).Returns(PromptProvider.Local);
         Mock<IPromptToolService> other = new();
         other.SetupGet(mock => mock.Engine).Returns(foreign.Object);
-        provider.Setup(mock => mock.Route(setup)).Returns(new PromptHelperRoute(other.Object, setup, null));
+        provider.Setup(mock => mock.Route(setup, null)).Returns(new PromptHelperRoute(other.Object, setup, null));
         session.Configuration.Helpers = [new() { Name = "reviewer", Description = "Checks", Setup = setup }];
         await session.Messages("start");
 
@@ -1620,7 +1642,7 @@ public sealed class PromptSessionTests
 
         await session.Messages("start");
 
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.All(tool => tool.Name != "delegate" && tool.Name != "task_wait"))), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.All(tool => tool.Name != "delegate" && tool.Name != "task_wait")), It.IsAny<IPromptToolCalls?>()), Times.Once);
     }
 
     [Fact]
@@ -1646,7 +1668,7 @@ public sealed class PromptSessionTests
     {
         PromptSession session = Session(Record());
         Mock<IPromptToolServer> first = Server("http://127.0.0.1:1/mcp");
-        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(first.Object).Returns(Server("http://127.0.0.1:2/mcp").Object);
+        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(first.Object).Returns(Server("http://127.0.0.1:2/mcp").Object);
         Plain();
         session.Configuration.IsShellAllowed = true;
         session.Transient.Tools.Add(Tool("mine"));
@@ -1656,14 +1678,14 @@ public sealed class PromptSessionTests
         await session.Messages("two");
 
         first.Verify(mock => mock.DisposeAsync(), Times.Once);
-        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(new[] { "mine", "respond" }))), Times.Once);
+        toolHost.Verify(mock => mock.Start(It.Is<IReadOnlyList<PromptTool>>(started => started.Select(tool => tool.Name).Where(name => !everyday.Contains(name)).SequenceEqual(new[] { "mine", "respond" })), It.IsAny<IPromptToolCalls?>()), Times.Once);
     }
 
     [Fact]
     public async Task EnableShell_WhenPersistentAndChanged_StartsANewProcess()
     {
         PromptSession session = Persistent();
-        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server("http://127.0.0.1:1/mcp").Object).Returns(Server("http://127.0.0.1:2/mcp").Object);
+        toolHost.SetupSequence(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server("http://127.0.0.1:1/mcp").Object).Returns(Server("http://127.0.0.1:2/mcp").Object);
         session.Configuration.IsShellAllowed = true;
         await session.Messages("one");
 
@@ -1687,7 +1709,7 @@ public sealed class PromptSessionTests
     {
         PromptSession session = LibrarySession();
         Library(Tool("read_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
 
         await session.Messages("one");
@@ -1700,7 +1722,7 @@ public sealed class PromptSessionTests
     {
         PromptSession session = LibrarySession();
         Library(Tool("read_file"), Tool("write_file"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         Plain();
         SetTools(session, Tool("mine"));
 
@@ -1771,8 +1793,8 @@ public sealed class PromptSessionTests
         PromptSession session = Session(Record());
         await session.DisposeAsync();
 
-        Assert.Throws<ObjectDisposedException>(() => session.Configuration.Effort = PromptEffort.High);
-        Assert.Throws<ObjectDisposedException>(() => session.Transient.Tools.Add(Tool("late")));
+        PromptAssert.Refuses(PromptFailureKind.Disposed, () => session.Configuration.Effort = PromptEffort.High);
+        PromptAssert.Refuses(PromptFailureKind.Disposed, () => session.Transient.Tools.Add(Tool("late")));
         Assert.Equal(PromptEffort.High, session.Configuration.Effort.Effort!.Value);
     }
 
@@ -1786,6 +1808,55 @@ public sealed class PromptSessionTests
 
         Assert.Equal(PromptEffort.High, session.Configuration.Effort.Effort!.Value);
         Assert.Empty(session.Transient.Tools);
+    }
+
+    [Fact]
+    public async Task ASettingChangedWhileAPromptStarts_IsNotMixedIntoThePromptAndIsStored()
+    {
+        PromptSession session = Session(Record());
+        ConcurrentQueue<PromptSessionLink> saved = new();
+        store.Setup(mock => mock.Find(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ReturnsAsync(Record().ToLink());
+        store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback((PromptSessionLink link, CancellationToken _) => saved.Enqueue(link)).Returns(Task.CompletedTask);
+        session.Transient.Tools.Add(Tool("alpha"));
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(() =>
+        {
+            session.Configuration.Instructions = "second";
+            return Server().Object;
+        });
+        Plain();
+        session.Configuration.Instructions = "first";
+        await session.Messages("one");
+        await session.DisposeAsync();
+
+        engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.Instructions!.Contains("first"))), Times.Once);
+        engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.Instructions!.Contains("second"))), Times.Never);
+        Assert.Equal("second", saved.Last().Instructions);
+    }
+
+    [Fact]
+    public async Task SystemAccessAllowedWhileAPromptStarts_DoesNotReachTheFilesOfThatPrompt()
+    {
+        string folder = Directory.CreateTempSubdirectory("liveai-test-").FullName;
+        string outside = Path.Combine(folder, "outside.txt");
+        await File.WriteAllTextAsync(outside, "secret");
+        PromptSession session = Session(Record());
+        IStore? files = null;
+        libraryTools.Setup(mock => mock.Create(It.IsAny<IStore>())).Callback<IStore>(given => files = given).Returns([]);
+        provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback(() => session.Configuration.IsSystemAccessAllowed = true)
+            .ReturnsAsync(new PromptModelSelection { Model = TestModels.Model, Settings = new Dictionary<string, string>() });
+        Plain();
+
+        try
+        {
+            await session.Messages("one");
+
+            await Assert.ThrowsAnyAsync<Exception>(() => files!.ReadText(outside));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
     }
 
     [Fact]
@@ -1804,7 +1875,7 @@ public sealed class PromptSessionTests
     }
 
     [Fact]
-    public async Task Send_RunsWithChangedSettingsAndStoresTheModelAndItsSettingsOnce()
+    public async Task Send_RunsWithChangedSettingsAndStoresTheModelAndItsSettings()
     {
         PromptSession session = Session(Record());
         runner.Setup(mock => mock.Run(It.IsAny<IPromptEngine>(), It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Events());
@@ -1815,7 +1886,7 @@ public sealed class PromptSessionTests
         await session.Messages("two");
 
         engine.Verify(mock => mock.CreateStart(It.Is<PromptEngineStart>(start => start.Model == "opus" && start.Settings["effort"] == "low" && start.ApiKey == null && start.Schema == null && start.OffersOnlyRespond())), Times.Exactly(2));
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Capability == PromptCapability.Strong && link.Effort == PromptEffort.Low), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Capability == PromptCapability.Strong && link.Effort == PromptEffort.Low), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
     }
 
     [Fact]
@@ -1837,7 +1908,7 @@ public sealed class PromptSessionTests
         PromptSession graceful = Session(Record());
         PromptSession immediate = Session(Record());
         Plain();
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         graceful.Configuration.IsShellAllowed = true;
         graceful.Configuration.Instructions = "Be brief.";
         graceful.Transient.McpServers["db"] = PromptMcpServer.Http("https://example.com");
@@ -1849,7 +1920,7 @@ public sealed class PromptSessionTests
         await immediate.DisposeAsync();
         await graceful.DisposeAsync();
 
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Id.ToString("N") == graceful.Id && link.IsShellAllowed && link.Instructions == "Be brief."), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Id.ToString("N") == graceful.Id && link.IsShellAllowed && link.Instructions == "Be brief." && link.Unfinished != null), It.IsAny<CancellationToken>()), Times.Once);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Id.ToString("N") == immediate.Id), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -1959,7 +2030,7 @@ public sealed class PromptSessionTests
             .Returns(Events(Event(PromptEngineEventKind.Reply, "ok"), Event(PromptEngineEventKind.Finished)));
         session.Configuration.Instructions = "Be brief.";
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
         await session.Request("go");
 
         Assert.Equal("not now", exception.Message);
@@ -1976,7 +2047,7 @@ public sealed class PromptSessionTests
         PromptSession branch = Session(Record("copy"));
         Answers();
         engine.Setup(mock => mock.Branch(It.Is<PromptEngineStart>(start => start.AiSessionId == "abc"), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { AiSessionId = "copy" });
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(branch);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(branch);
         session.Configuration.Instructions = "Be brief.";
         await session.Request("go");
 
@@ -2068,6 +2139,6 @@ public sealed class PromptSessionTests
         PromptSession session = Session(Record());
         await session.DisposeAsync();
 
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Send("late", new PromptSendOptions { Notes = ["late"] }));
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => session.Send("late", new PromptSendOptions { Notes = ["late"] }));
     }
 }

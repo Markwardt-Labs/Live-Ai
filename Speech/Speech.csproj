@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RootNamespace>Markwardt.LiveAi.Speech</RootNamespace>
+    <AssemblyName>Markwardt.LiveAi.Speech</AssemblyName>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <PackageId>Markwardt.LiveAi.Speech</PackageId>
+    <Authors>Chris Markwardt</Authors>
+    <Description>Turns recorded speech into text with Whisper on this machine, as a companion of Markwardt.LiveAi: the text can be sent to a session as a prompt. The model is downloaded the first time it is needed.</Description>
+    <PackageTags>ai;speech;speech-to-text;transcription;whisper</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/Markwardt-Labs/Live-Ai</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/Markwardt-Labs/Live-Ai</PackageProjectUrl>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <GeneratePackageOnBuild Condition="'$(Configuration)' == 'Release'">true</GeneratePackageOnBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Whisper.net" Version="1.9.0" />
+    <!-- Its build files copy the native library beside an application, which one that uses this package needs too. -->
+    <PackageReference Include="Whisper.net.Runtime" Version="1.9.0" PrivateAssets="none" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <!-- The native library comes with Whisper.net.Runtime, which adds it to what every project packs that uses it. -->
+  <Target Name="LeaveOutNativeLibrary" BeforeTargets="_GetPackageFiles">
+    <ItemGroup>
+      <None Remove="@(None)" Condition="'%(None.Extension)' != '.md'" />
+    </ItemGroup>
+  </Target>
+</Project>

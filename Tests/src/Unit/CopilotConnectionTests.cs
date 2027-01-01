@@ -32,11 +32,11 @@ public sealed class CopilotConnectionTests
 
         Task<JsonElement> refused = connection.Request("ping", []);
         await Write(output, """{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"no"}}""");
-        Assert.Equal("no", (await Assert.ThrowsAsync<PromptSessionException>(() => refused.WaitAsync(TimeSpan.FromSeconds(10)))).Message);
+        Assert.Equal("no", (await Assert.ThrowsAsync<PromptException>(() => refused.WaitAsync(TimeSpan.FromSeconds(10)))).Message);
         Task<JsonElement> unanswered = connection.Request("ping", []);
         output.Dispose();
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => unanswered.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<PromptException>(() => unanswered.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     private async Task Write(Stream output, string body)

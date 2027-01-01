@@ -15,7 +15,7 @@ public sealed class PromptToolSessionTests : IDisposable
         config=''
         prev=''
         for argument in "$@"; do
-        if [ "$prev" = '--mcp-config' ]; then config="$argument"; fi
+        if [ "$prev" = '--mcp-config' ]; then config="$(cat "$argument")"; fi
         prev="$argument"
         done
         url=$(printf '%s' "$config" | sed 's/.*"url":"\([^"]*\)".*/\1/')
@@ -27,6 +27,18 @@ public sealed class PromptToolSessionTests : IDisposable
 
     private IPromptEngine Claude(string claude)
         => new ClaudeEngine(temp.Script("claude", $"IFS= read -r line\nprintf '%s\\n' \"$@\" > \"$PWD/args.txt\"\n{claude}\necho '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}]}}}}'\necho '{{\"type\":\"result\",\"is_error\":false,\"session_id\":\"s\"}}'"), temp.Combine("claude-state"));
+
+    [Fact]
+    public async Task ACommandOfTheAi_HasTheVariablesOfTheEnvironment()
+    {
+        PromptEnvironment environment = new() { CommandVariables = new Dictionary<string, string?> { ["LIVEAI_TEST_GIVEN"] = "given", ["CLAUDE_CONFIG_DIR"] = null } };
+        IPromptSession session = temp.Track(await Service(Claude(CallTool("shell", """{"command":"echo $LIVEAI_TEST_GIVEN > variables.txt"}"""))).Create(TestModels.Options with { Environment = environment }));
+        session.Configuration.IsShellAllowed = true;
+
+        await session.Request("work");
+
+        Assert.Equal("given\n", await File.ReadAllTextAsync(Path.Combine(session.WorkspacePath, "variables.txt")));
+    }
 
     private PromptTool Echo()
         => PromptTool.Create<Details, string>("echo", "Echoes the note.", (input, _) =>
@@ -61,12 +73,53 @@ public sealed class PromptToolSessionTests : IDisposable
         session.Transient.Tools.Add(Echo());
         await session.Request("use it");
         string[] arguments = await File.ReadAllLinesAsync(temp.Combine("args.txt"));
-        string url = JsonDocument.Parse(arguments[Array.IndexOf(arguments, "--mcp-config") + 1]).RootElement.GetProperty("mcpServers").GetProperty("liveai").GetProperty("url").GetString()!;
+        string url = JsonDocument.Parse(await File.ReadAllTextAsync(arguments[Array.IndexOf(arguments, "--mcp-config") + 1])).RootElement.GetProperty("mcpServers").GetProperty("liveai").GetProperty("url").GetString()!;
 
         await session.DisposeAsync();
 
         using HttpClient client = new();
         await Assert.ThrowsAnyAsync<HttpRequestException>(() => client.PostAsync(url, new StringContent("{}")));
+    }
+
+    [Fact]
+    public async Task DisposeAsync_DoesNotWaitForAToolThatIgnoresItsToken()
+    {
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<string> never = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IPromptSession session = temp.Track(await Service(Claude(CallTool("stuck", """{"note":"x"}"""))).Create(TestModels.Options));
+        session.Transient.Tools.Add(PromptTool.Create<Details, string>("stuck", "Never ends.", (_, _) =>
+        {
+            started.TrySetResult();
+            return never.Task;
+        }));
+        Task<string> request = session.Request("use it");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => request.WaitAsync(TimeSpan.FromSeconds(30)));
+        never.SetResult(string.Empty);
+    }
+
+    [Fact]
+    public async Task Finish_DoesNotWaitForABackgroundTaskAndEndsIt()
+    {
+        IPromptSession session = temp.Track(await Service(Claude(CallTool("shell", """{"command":"sleep 300","background":true}"""))).Create(TestModels.Options));
+        session.Configuration.IsShellAllowed = true;
+        session.Configuration.IsTaskFollowUpAllowed = true;
+        List<PromptTaskEvent> ended = [];
+        session.Watch(happened => ended.AddRange(happened is PromptTaskEvent task ? [task] : []));
+        Assert.Equal("done", await session.Request("use it"));
+        Assert.Empty(ended);
+
+        await session.Finish().WaitAsync(TimeSpan.FromSeconds(30));
+
+        for (int attempt = 0; attempt < 500 && ended.Count == 0; attempt++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(PromptTaskOutcome.Stopped, Assert.Single(ended).Outcome);
     }
 
     private string Call(string tool, string arguments, string output)
@@ -75,7 +128,7 @@ public sealed class PromptToolSessionTests : IDisposable
         """;
 
     private string Library(params string[] calls)
-        => string.Join("\n", ["config=''", "prev=''", "for argument in \"$@\"; do", "if [ \"$prev\" = '--mcp-config' ]; then config=\"$argument\"; fi", "prev=\"$argument\"", "done", "url=$(printf '%s' \"$config\" | sed 's/.*\"url\":\"\\([^\"]*\\)\".*/\\1/')", .. calls]);
+        => string.Join("\n", ["config=''", "prev=''", "for argument in \"$@\"; do", "if [ \"$prev\" = '--mcp-config' ]; then config=\"$(cat \"$argument\")\"; fi", "prev=\"$argument\"", "done", "url=$(printf '%s' \"$config\" | sed 's/.*\"url\":\"\\([^\"]*\\)\".*/\\1/')", .. calls]);
 
     private async Task<IPromptSession> Session(string script, string? workspace = null)
     {
@@ -99,7 +152,7 @@ public sealed class PromptToolSessionTests : IDisposable
         Assert.Contains("--strict-mcp-config", arguments);
         Assert.DoesNotContain("--dangerously-skip-permissions", arguments);
         Assert.Equal("mcp__liveai__list_directory,mcp__liveai__find_files,mcp__liveai__search_files,mcp__liveai__read_file,mcp__liveai__write_file,mcp__liveai__edit_file,mcp__liveai__delete_file,mcp__liveai__move_file,mcp__liveai__copy_file,mcp__liveai__diff_files,mcp__liveai__view_image,mcp__liveai__current_time,mcp__liveai__tool_search,mcp__liveai__delegate,mcp__liveai__task_wait,mcp__liveai__task_output,mcp__liveai__task_stop,mcp__liveai__respond", arguments[Array.IndexOf(arguments, "--allowedTools") + 1]);
-        string guidance = arguments[Array.IndexOf(arguments, "--append-system-prompt") + 1];
+        string guidance = await File.ReadAllTextAsync(arguments[Array.IndexOf(arguments, "--append-system-prompt-file") + 1]);
         Assert.Contains("file tools of the MCP server named liveai", guidance);
         Assert.Contains("unless it starts with .liveai-session", guidance);
     }
@@ -240,13 +293,9 @@ public sealed class PromptToolSessionTests : IDisposable
     [Fact]
     public async Task Ask_ASessionThatDownloadsAndRunsCommands_LeavesNothingInTheWorkspace()
     {
-        using HttpListener server = new();
-        TcpListener probe = new(IPAddress.Loopback, 0);
-        probe.Start();
-        string address = $"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}/";
-        probe.Stop();
-        server.Prefixes.Add(address);
-        server.Start();
+        (HttpListener listener, string url) = LocalListener.Start();
+        using HttpListener server = listener;
+        string address = $"{url}/";
         Task serving = Task.Run(async () =>
         {
             HttpListenerContext context = await server.GetContextAsync();

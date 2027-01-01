@@ -103,7 +103,7 @@ public sealed class CodexSessionTests : IDisposable
 
         Assert.Equal<PromptEvent>(
         [
-            new PromptToolCallEvent { Id = "c1", Server = "liveai", Name = "read_file", Input = """{"path":"a.txt"}""" },
+            new PromptToolCallEvent { Id = "c1", Server = "liveai", Name = "read_file", Input = JsonElement.Parse("""{"path":"a.txt"}""") },
             new PromptToolResultEvent { Id = "c1", Output = "file text", IsError = false },
             new PromptToolResultEvent { Id = "c2", Output = "it broke", IsError = true },
             new PromptUsageEvent { Usage = new PromptUsage() }
@@ -123,7 +123,7 @@ public sealed class CodexSessionTests : IDisposable
 
         Assert.Equal<PromptEvent>(
         [
-            new PromptToolCallEvent { Id = "w1", Server = "liveai", Name = "search_web", Input = """{"query":"dotnet release"}""" },
+            new PromptToolCallEvent { Id = "w1", Server = "liveai", Name = "search_web", Input = JsonElement.Parse("""{"query":"dotnet release"}""") },
             new PromptToolResultEvent { Id = "w1", Output = "dotnet release", IsError = false },
             new PromptUsageEvent { Usage = new PromptUsage() }
         ], events);
@@ -140,7 +140,7 @@ public sealed class CodexSessionTests : IDisposable
 
         IReadOnlyList<JsonElement> threads = await fake.Parameters("thread/start");
 
-        Assert.False(threads[0].TryGetProperty("config", out _));
+        Assert.False(threads[0].GetProperty("config").TryGetProperty("web_search", out _));
         Assert.Equal("live", threads[1].GetProperty("config").GetProperty("web_search").GetString());
     }
 
@@ -165,7 +165,7 @@ public sealed class CodexSessionTests : IDisposable
     {
         await using IPromptSession session = await Create(fake.Script(turn: Completed("failed", ""","error":{"message":"{\"error\":{\"message\":\"quota used up\"}}"}""")));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Equal("quota used up", exception.Message);
     }
@@ -187,13 +187,12 @@ public sealed class CodexSessionTests : IDisposable
     {
         string turn = "( while [ ! -f \"$PWD/interrupted\" ]; do sleep 0.05; done; " + Completed("interrupted") + " ) &";
         await using IPromptSession session = await Create(fake.Script(turn: turn), persistent);
-        Task<List<PromptEvent>> running = session.EventList("long");
+        Task<string> running = session.Request("long");
         await WaitFor(async () => (await fake.Parameters("turn/start")).Count == 1);
 
         Assert.True(await session.Interrupt());
-        List<PromptEvent> events = await running.WaitAsync(TimeSpan.FromSeconds(10));
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => running.WaitAsync(TimeSpan.FromSeconds(10)));
 
-        Assert.Contains(events, output => output is PromptInterruptedEvent);
         JsonElement interrupt = Assert.Single(await fake.Parameters("turn/interrupt"));
         Assert.Equal(("codex-thread", "turn-1"), (interrupt.GetProperty("threadId").GetString(), interrupt.GetProperty("turnId").GetString()));
         File.Delete(temp.Combine("interrupted"));
@@ -205,13 +204,12 @@ public sealed class CodexSessionTests : IDisposable
         File.WriteAllText(temp.Combine("slow-start"), string.Empty);
         string turn = "( while [ ! -f \"$PWD/interrupted\" ]; do sleep 0.05; done; " + Completed("interrupted") + " ) &";
         await using IPromptSession session = await Create(fake.Script(turn: turn));
-        Task<List<PromptEvent>> running = session.EventList("long");
+        Task<string> running = session.Request("long");
         await WaitFor(async () => (await fake.Parameters("turn/start")).Count == 1);
 
         Assert.True(await session.Interrupt());
-        List<PromptEvent> events = await running.WaitAsync(TimeSpan.FromSeconds(10));
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => running.WaitAsync(TimeSpan.FromSeconds(10)));
 
-        Assert.Contains(events, output => output is PromptInterruptedEvent);
         Assert.Equal("turn-1", Assert.Single(await fake.Parameters("turn/interrupt")).GetProperty("turnId").GetString());
         File.Delete(temp.Combine("interrupted"));
     }
@@ -257,6 +255,21 @@ public sealed class CodexSessionTests : IDisposable
     }
 
     [Fact]
+    public async Task ChangedInstructionsOfTheApplication_AreToldToTheThreadApartFromThoseOfTheUser()
+    {
+        await using IPromptSession session = await Create(fake.Script());
+        session.Configuration.Instructions = "Be brief.";
+        session.Transient.ApplicationInstructions = "Use the tools.";
+        await session.Request("one");
+        session.Transient.ApplicationInstructions = "Use no tools.";
+        await session.Request("two");
+
+        JsonElement thread = Assert.Single(await fake.Parameters("thread/start"));
+        Assert.Contains("Instructions from the application:\nUse the tools.\n\nInstructions from the user:\nBe brief.", thread.GetProperty("developerInstructions").GetString(), StringComparison.Ordinal);
+        Assert.Contains("Instructions from the application:\nUse no tools.\n\nInstructions from the user:\nBe brief.", Assert.Single(await fake.Parameters("thread/inject_items")).GetProperty("items")[0].GetProperty("content")[0].GetProperty("text").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Compact_AsksTheThreadToCompactAndWaitsForTheCompactionTurn()
     {
         await using IPromptSession session = await Create(fake.Script());
@@ -277,6 +290,7 @@ public sealed class CodexSessionTests : IDisposable
         IPromptToolService service = Service(Codex(fake.Script()));
         IPromptSession first = temp.Track(await service.Create(TestModels.Options));
         await first.Request("one");
+        await first.DisposeAsync();
 
         IPromptSession loaded = await service.Load(first.Id);
 
@@ -289,12 +303,13 @@ public sealed class CodexSessionTests : IDisposable
         CodexEngine engine = new(fake.Script(), temp.Path) { ContextWait = TimeSpan.FromMilliseconds(100) };
         PromptSessionRecord record = new() { LastLoaded = TestModels.Loaded, Id = Guid.NewGuid(), Engine = engine, WorkingFolder = temp.Path };
         PromptEngineStart given = record.ToStart(null, null, null);
+        await engine.Prepare(given);
         await using IPromptProcess process = new TurnRunner().Open(engine, engine.CreatePersistentStart(given), given);
 
         PromptContext context = await process.GetContext();
 
-        Assert.Equal(new PromptContext { Tokens = 0, Limit = 0 }, context);
-        Assert.Equal(0, context.Used);
+        Assert.Equal(new PromptContext { Tokens = 0 }, context);
+        Assert.Null(context.Used);
     }
 
     [Fact]
@@ -327,7 +342,7 @@ public sealed class CodexSessionTests : IDisposable
     {
         await using IPromptSession session = await Create(fake.Script(turn: "exit 3"));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Contains("stopped", exception.Message);
     }
@@ -338,8 +353,8 @@ public sealed class CodexSessionTests : IDisposable
         string refuseThread = temp.Script("refuse-thread", "while IFS= read -r line; do case \"$line\" in *'\"method\":\"initialize\"'*) echo '{\"id\":1,\"result\":{}}';; *thread/start*) echo '{\"id\":2,\"error\":{\"message\":\"not signed in\"}}';; esac; done");
         string refuseTurn = temp.Script("refuse-turn", "while IFS= read -r line; do case \"$line\" in *'\"method\":\"initialize\"'*) echo '{\"id\":1,\"result\":{}}';; *thread/start*) echo '{\"id\":2,\"result\":{\"thread\":{\"id\":\"t\"}}}';; *turn/start*) echo '{\"id\":3,\"error\":{\"message\":\"unknown model\"}}';; esac; done");
 
-        PromptSessionException thread = await Assert.ThrowsAsync<PromptSessionException>(async () => await (await Create(refuseThread)).Request("go"));
-        PromptSessionException turn = await Assert.ThrowsAsync<PromptSessionException>(async () => await (await Create(refuseTurn)).Request("go"));
+        PromptException thread = await Assert.ThrowsAsync<PromptException>(async () => await (await Create(refuseThread)).Request("go"));
+        PromptException turn = await Assert.ThrowsAsync<PromptException>(async () => await (await Create(refuseTurn)).Request("go"));
 
         Assert.Equal("not signed in", thread.Message);
         Assert.Equal("unknown model", turn.Message);
@@ -350,7 +365,7 @@ public sealed class CodexSessionTests : IDisposable
     {
         string script = temp.Script("no-thread", "while IFS= read -r line; do case \"$line\" in *'\"method\":\"initialize\"'*) echo '{\"id\":1,\"result\":{}}';; *thread/start*) echo '{\"id\":2,\"result\":{}}';; esac; done");
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(async () => await (await Create(script)).Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(async () => await (await Create(script)).Request("go"));
 
         Assert.Contains("did not report the thread", exception.Message);
     }
@@ -360,7 +375,7 @@ public sealed class CodexSessionTests : IDisposable
     {
         await using IPromptSession session = await Create(temp.Combine("missing"));
 
-        await Assert.ThrowsAsync<PromptToolStartException>(() => session.Request("go"));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
     }
 
     [Fact]
@@ -450,7 +465,7 @@ public sealed class CodexSessionTests : IDisposable
     {
         await using IPromptSession session = await Create(fake.Script(turn: string.Join('\n', Tokens(15), dies ? "exit 3" : Completed("failed", ""","error":{"message":"boom"}"""))));
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Equal(new PromptUsage { InputTokens = 10, OutputTokens = 5 }, session.Usage);
     }
@@ -496,19 +511,38 @@ public sealed class CodexSessionTests : IDisposable
         => Emit($$$$"""{"method":"error","params":{"threadId":"@TID@","turnId":"@TURN@","willRetry":true,"error":{"message":"Reconnecting","codexErrorInfo":{{{{info}}}},"additionalDetails":"busy"}}}""");
 
     [Fact]
+    public async Task WithoutDetails_AnAnswerThatBeganAfterARetryHasItsTime()
+    {
+        ManualTime time = new();
+        string turn = RetryOf("\"serverOverloaded\"") + "\n" + Emit("""{"method":"item/started","params":{"threadId":"@TID@","turnId":"@TURN@","item":{"type":"agentMessage","id":"m","text":""}}}""") + "\n" + Emit("""{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300}}}}""") + "\nwhile [ ! -f \"$PWD/go\" ]; do sleep 0.05; done\n" + Emit("""{"method":"item/completed","params":{"threadId":"@TID@","turnId":"@TURN@","item":{"type":"agentMessage","id":"m","text":"late"}}}""") + "\n" + Completed();
+        IPromptSession session = temp.Track(await TestServices.Make(Codex(fake.Script(turn: turn)), temp.Combine("data"), time: time).Create(TestModels.Options));
+        session.Transient.IsDetailReported = false;
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+
+        Task<string> request = session.Request("go");
+        await WaitFor(() => recorder.Values.OfType<PromptWindowsEvent>().Any());
+        time.Advance(TimeSpan.FromMinutes(10));
+        await File.WriteAllTextAsync(temp.Combine("go"), string.Empty);
+
+        Assert.Equal("late", await request.WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Contains("item/agentMessage/delta", (await fake.Parameters("initialize"))[0].GetProperty("capabilities").GetProperty("optOutNotificationMethods").EnumerateArray().Select(method => method.GetString()));
+    }
+
+    [Fact]
     public async Task RetriesAreCountedAndTenMinutesOfThemFailTheRequest()
     {
         ManualTime time = new();
         string retry = RetryOf("\"serverOverloaded\"");
         IPromptSession session = temp.Track(await TestServices.Make(Codex(fake.Script(turn: retry + "\n" + retry + "\n( while [ ! -f \"$PWD/interrupted\" ]; do sleep 0.05; done; " + Completed("interrupted") + " ) &")), temp.Combine("data"), time: time).Create(TestModels.Options));
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
         Task request = session.Request("go");
         await WaitFor(() => recorder.Values.OfType<PromptRetryEvent>().Count() == 2);
         time.Advance(TimeSpan.FromMinutes(10));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => request);
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => request);
         Assert.Equal([1, 2], recorder.Values.OfType<PromptRetryEvent>().Select(found => found.Attempt));
         Assert.Equal((PromptFailureKind.Overloaded, "Retried for 10 minutes without success. busy"), (exception.Failure.Kind, exception.Message));
     }

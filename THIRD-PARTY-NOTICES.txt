@@ -6,7 +6,22 @@ restored by NuGet when the package is installed. Both are under the MIT license.
   Microsoft.Extensions.Logging.Abstractions 10.0.0   MIT   https://licenses.nuget.org/MIT
   Microsoft.Extensions.DependencyInjection.Abstractions 10.0.0 (a dependency of the one above)   MIT   https://licenses.nuget.org/MIT
 
+It is built with the analyzers of Microsoft.NET.ILLink.Tasks 10.0.0 (MIT), which are neither in the package nor a dependency of it.
+
 The package contains no third-party code.
 
-The package starts the user's own installed claude (Claude Code), codex (OpenAI Codex) and opencode (OpenCode)
+The package starts the user's own installed claude (Claude Code), codex (OpenAI Codex), copilot (GitHub Copilot) and
+opencode (OpenCode)
 command line tools as separate processes and does not redistribute them.
+
+The published Markwardt.LiveAi.Speech package depends on the following packages, which it does not redistribute either.
+All are under the MIT license.
+
+  Whisper.net 1.9.0   MIT   LICENSE in the package
+  Whisper.net.Runtime 1.9.0   MIT   https://licenses.nuget.org/MIT
+  Whisper.net.Runtime.Metal 1.9.0 (a dependency of the one above)   MIT   https://licenses.nuget.org/MIT
+  Microsoft.Extensions.AI.Abstractions 10.0.0 (a dependency of Whisper.net)   MIT   https://licenses.nuget.org/MIT
+
+It downloads a Whisper model from Hugging Face when it is first used and does not redistribute it.
+
+The published Markwardt.LiveAi.Files package depends on no other package and contains no third-party code.

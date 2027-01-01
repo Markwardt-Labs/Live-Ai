@@ -8,7 +8,7 @@
 | Session storage | `.liveai-session` | memory, spilling to files | the session object |
 | Temporary folder | `.liveai-temp` | a real folder outside the workspace | the session object, and an entry goes after it was unused for the retention |
 
-Both are mounted into the one path space the file tools see (see the file tools), so copying from one place to another is an operation on paths. The session storage is out of reach of commands, because it is not on disk as files the AI can name, so the AI is told to copy a file out of it before a command uses it. The temporary folder is within their reach.
+Both are mounted into the one path space the file tools see, so copying from one place to another is an operation on paths. The session storage is out of reach of commands, because it is not on disk as files the AI can name, so the AI is told to copy a file out of it before a command uses it. The temporary folder is within their reach.
 
 ## Session storage: memory first, files behind it
 
@@ -16,13 +16,13 @@ The session storage is a `TieredStore` of one `StoragePool` per session. A file 
 
 When memory in use passes `PromptStorageSettings.MemoryLimit`, a background worker moves the least recently used file to disk, one at a time, until it is under the limit again. A file that is read at least twice from disk, has been there for ten seconds and fits within three quarters of the budget moves back. The residency and the three quarters are what keep a file near the limit from moving back and forth. The move is an optimization with no effect on content: if the file changed meanwhile, the copy that was made is dropped. If the disk cannot be used (no folder, not writable, held by another session) files simply stay in memory, a failure to write backs the worker off for a minute, and the reason is logged once. The memory limit is therefore a target and not a ceiling.
 
-There is no total limit, only `FileLimit` for one file, which a write over it refuses with an error that says to keep large data in the workspace and which leaves nothing stored (the placeholder the write installed is removed). Zero for `MemoryLimit` keeps everything on disk; the maximum value never uses files.
+There is no total limit, only `FileLimit` for one file, which a write over it refuses with an error that says to keep large data in the workspace and which leaves what was there: a file that is replaced keeps its content until the new one is complete, and a new file is gone again. The same goes for a write that is cancelled or fails. Zero for `MemoryLimit` keeps everything on disk; the maximum value never uses files.
 
 One lock (the pool's gate) guards every file of a session, so swapping a file between memory and disk is atomic for every reader. It is held only for bookkeeping, never for I/O. The time of the session's clock (`TimeProvider`) decides every age, so tests control expiry.
 
 ## The session's folder on disk
 
-The folder is made on first need, readable by its owner only, and holds a lock file for as long as the pool lives, opened exclusively. Whatever a previous run left in it (the lock is free then) is deleted when the lock is taken, and a pool that ends deletes it. Sessions that ended without cleaning up (a crash) are found by the first session of a process that touches the data folder: it deletes the storage of every session folder whose lock is free, the temporary folder included, and nothing else, so a folder that is not named like a session, or anything in a session's folder that is not storage, is left alone. Deleting a session deletes its storage too.
+The folder is made on first need, readable by its owner only, and holds a lock file for as long as the pool lives, opened exclusively. Whatever a previous run left in it (the lock is free then) is moved to `removed` beside it when the lock is taken and deleted from there in the background, and a pool that ends deletes it. The lock file goes last, while it is still held, and whoever opened it meanwhile notices that it is no longer the one in the folder and tries again. Sessions that ended without cleaning up (a crash) are found by the first session of a process that touches the data folder, which does not wait for it: it deletes the storage of every session folder whose lock is free, the temporary folder included, and nothing else, so a folder that is not named like a session, or anything in a session's folder that is not storage, is left alone. Deleting a session deletes its storage too. Every folder is deleted also when something in it is read-only (`FolderExtensions`), as module caches are.
 
 ## The temporary folder
 
@@ -32,7 +32,7 @@ When the data folder lies inside the workspace (links resolved), or the session'
 
 The file tools see the folder through `SessionTempStore`, a sandbox on it even when system access is on, so a link in it cannot lead out. Commands get its path in the environment variable `LIVEAI_TEMP`; `TMPDIR` is left alone, since a long path breaks Unix sockets. `IToolProcessStarter` is given the folder, so that a container or virtual machine can mount it and set the variable itself.
 
-Expiry is judged on the session's clock, from what the session observed: the file tools tell the folder which top level entry they use, and a timer (every quarter of the retention, between a second and a minute) looks at every top level entry's signature (count, size, latest write and file access time, to a bounded depth) and counts a change as a use. What a command reads cannot be seen, so while a command runs nothing is removed, and when it ends everything in the folder counts as used at that moment. A helper that the AI starts shares the folder of the session that started it; a branch has its own.
+Expiry is judged on the session's clock, from what the session observed: the file tools tell the folder which top level entry they use, and a timer (every quarter of the retention, between a second and a minute) looks at every top level entry's signature (count, size, latest write and file access time, to a bounded depth) and counts a change as a use. What a command reads cannot be seen, so while a command runs nothing is removed, and when it ends everything in the folder counts as used at that moment. Neither the look nor the deleting holds the lock of the folder, so a command does not wait for them: what is unused is moved to `removed` under the lock, which is quick, and deleted after. A helper that the AI starts shares the folder of the session that started it; a branch has its own.
 
 ## What the AI is told
 

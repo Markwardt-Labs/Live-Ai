@@ -64,7 +64,8 @@ public sealed class ProcessApartTests : IDisposable
     [InlineData("TERM")]
     public async Task SignalToTheWaitingProcess_IsPassedToTheCommand(string signal)
     {
-        using Process process = shell.Start(temp.Path, $"trap 'echo got; exit 7' {signal}; echo ready; while :; do sleep 0.05; done");
+        using IShellCommand command = shell.Start(temp.Path, $"trap 'echo got; exit 7' {signal}; echo ready; while :; do sleep 0.05; done");
+        Process process = command.Process;
         Assert.Equal("ready", await process.StandardOutput.ReadLineAsync());
 
         using (Process kill = Process.Start("/bin/sh", ["-c", $"kill -{signal} {process.Id}"]))
@@ -72,7 +73,7 @@ public sealed class ProcessApartTests : IDisposable
             await kill.WaitForExitAsync();
         }
 
-        (string output, int exit) = await Run(process);
+        (string output, int exit) = await Run(command);
 
         Assert.Equal("got", output.Trim());
         Assert.Equal(7, exit);
@@ -81,18 +82,89 @@ public sealed class ProcessApartTests : IDisposable
     [Fact]
     public async Task Stop_EndsTheCommandAndWhatItStarted()
     {
-        using Process process = shell.Start(temp.Path, "sleep 300 & echo $!; wait");
-        int child = int.Parse((await process.StandardOutput.ReadLineAsync())!, CultureInfo.InvariantCulture);
+        using IShellCommand command = shell.Start(temp.Path, "sleep 300 & echo $!; wait");
+        int child = int.Parse((await command.Process.StandardOutput.ReadLineAsync())!, CultureInfo.InvariantCulture);
 
-        shell.Stop(process);
-        await process.WaitForExitAsync();
+        command.Stop();
+        await command.Process.WaitForExitAsync();
 
-        for (int attempt = 0; attempt < 400 && Alive(child); attempt++)
+        await AssertEnds(child);
+    }
+
+    [Fact]
+    public async Task Stop_EndsWhatLostItsParent()
+    {
+        using IShellCommand command = shell.Start(temp.Path, "(sleep 300 & echo $!); sleep 300");
+        int orphan = int.Parse((await command.Process.StandardOutput.ReadLineAsync())!, CultureInfo.InvariantCulture);
+
+        command.Stop();
+        await command.Process.WaitForExitAsync();
+
+        await AssertEnds(orphan);
+    }
+
+    [Fact]
+    public async Task WhatACommandLeavesRunning_RunsOnUntilTheTasksAreClosed()
+    {
+        PromptTasks tasks = new();
+        PromptTool tool = new ShellTools { PipeGrace = TimeSpan.Zero }.Create(temp.Path, tasks);
+        await tool.Run(JsonSerializer.SerializeToElement(new { command = $"sleep 300 >/dev/null 2>&1 & echo $! > {temp.Combine("foreground")}" }), default);
+        tasks.StartCommand(temp.Path, $"sleep 300 >/dev/null 2>&1 & echo $! > {temp.Combine("background")}", 60);
+        await tasks.Wait(["task-1"], 60, default);
+        int[] left = [.. new[] { "foreground", "background" }.Select(name => int.Parse(File.ReadAllText(temp.Combine(name)), CultureInfo.InvariantCulture))];
+
+        Assert.All(left, pid => Assert.True(Alive(pid)));
+        await tasks.DisposeAsync();
+
+        foreach (int pid in left)
         {
-            await Task.Delay(50);
+            await AssertEnds(pid);
+        }
+    }
+
+    [Fact]
+    public async Task ACommandThatRunsOutOfTime_TakesWhatItPutInTheBackgroundAlong()
+    {
+        PromptTool tool = new ShellTools().Create(temp.Path, new PromptTasks());
+
+        await tool.Run(JsonSerializer.SerializeToElement(new { command = $"(sleep 300 & echo $! > {temp.Combine("pid")}); sleep 300", timeout_seconds = 1 }), default);
+
+        await AssertEnds(int.Parse(File.ReadAllText(temp.Combine("pid")), CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task ACommandCutOffFromTheProcessThatWaitsForIt_IsEnded()
+    {
+        PromptTasks tasks = new();
+        PromptTool tool = new ShellTools { PipeGrace = TimeSpan.Zero }.Create(temp.Path, tasks);
+
+        await tool.Run(JsonSerializer.SerializeToElement(new { command = $"echo $$ > {temp.Combine("pid")}; kill -9 $PPID; sleep 300" }), default);
+
+        await AssertEnds(int.Parse(File.ReadAllText(temp.Combine("pid")), CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task AGroupWhoseNumberBelongsToAnotherProcess_IsNotEnded()
+    {
+        using IShellCommand other = shell.Start(temp.Path, "echo $$; sleep 300");
+        string number = (await other.Process.StandardOutput.ReadLineAsync())!;
+        File.WriteAllText(temp.Combine("pid"), number);
+
+        Assert.False(new ProcessGroup(temp.Combine("pid")).IsRunning);
+        other.Stop();
+    }
+
+    [Fact]
+    public async Task ACommand_LeavesNoFileThatNamesItsGroup()
+    {
+        string[] before = Directory.GetFiles(Path.GetTempPath(), "liveai-*.pid");
+
+        using (IShellCommand command = shell.Start(temp.Path, "true"))
+        {
+            await command.Process.WaitForExitAsync();
         }
 
-        Assert.False(Alive(child));
+        Assert.Empty(Directory.GetFiles(Path.GetTempPath(), "liveai-*.pid").Except(before));
     }
 
     [Fact]
@@ -107,19 +179,10 @@ public sealed class ProcessApartTests : IDisposable
     }
 
     [Theory]
-    [InlineData("there-is-no-such-program")]
+    [InlineData("sh")]
     [InlineData("/there/is/no/such/program")]
-    public void Apart_WithAMissingProgram_LeavesItForTheStartToReport(string program)
+    public void Apart_WithoutAFullPathOfAProgram_LeavesItAsItIs(string program)
         => Assert.Equal(program, new ProcessStartInfo(program).Apart().FileName);
-
-    [Fact]
-    public void Apart_FindsAProgramOnThePath()
-    {
-        ProcessStartInfo start = new ProcessStartInfo("sh").Apart();
-
-        Assert.Equal("/usr/bin/perl", start.FileName);
-        Assert.EndsWith("/sh", start.ArgumentList[^1]);
-    }
 
     private void AssertApart(string output, int exit)
     {
@@ -134,11 +197,23 @@ public sealed class ProcessApartTests : IDisposable
     private string[] Lines(string output)
         => output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-    private async Task<(string Output, int Exit)> Run(Process process)
+    private async Task<(string Output, int Exit)> Run(IShellCommand started)
     {
+        using IShellCommand command = started;
+        Process process = command.Process;
         string output = await process.StandardOutput.ReadToEndAsync();
         await process.WaitForExitAsync();
         return (output, process.ExitCode);
+    }
+
+    private async Task AssertEnds(int pid)
+    {
+        for (int attempt = 0; attempt < 400 && Alive(pid); attempt++)
+        {
+            await Task.Delay(50);
+        }
+
+        Assert.False(Alive(pid));
     }
 
     private bool Alive(int pid)

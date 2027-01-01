@@ -20,7 +20,9 @@ public sealed class PromptSessionModesTests
 
     public PromptSessionModesTests()
     {
-        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{id:N}"));
+        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => TestWorkspaces.Of(id));
+        store.SetupGet(mock => mock.Locks).Returns(new PromptSessionLocks(null));
+        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions([], true));
         engine.SetupGet(mock => mock.Identifier).Returns("Fake");
         provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptModelSelection { Model = TestModels.Model, Settings = new Dictionary<string, string> { ["effort"] = "medium" } });
         engine.Setup(mock => mock.Plain(It.IsAny<PromptInput>())).Returns((PromptInput input) => input.Text);
@@ -29,7 +31,7 @@ public sealed class PromptSessionModesTests
         libraryTools.SetupGet(mock => mock.ShellName).Returns("shell");
         libraryTools.OfferTheEverydayTools();
         libraryTools.Setup(mock => mock.Create(It.IsAny<IStore>())).Returns([]);
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(() => Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(() => Server().Object);
     }
 
     private PromptSession Session(string? aiSessionId = null, ILogger? logger = null, TimeProvider? time = null)
@@ -99,13 +101,13 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session();
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
         Answers("hi", () => Replying("hello"));
         Assert.Equal(PromptSessionState.Waiting, session.State);
 
         string reply = await session.Request("hi");
-        await recorder.Until(values => values.Count(output => output is not PromptDescriptorsEvent) >= 3);
-        PromptEvent[] events = [.. recorder.Values.Where(output => output is not PromptDescriptorsEvent)];
+        await recorder.Until(values => values.Count(output => output is not PromptModelEvent) >= 3);
+        PromptEvent[] events = [.. recorder.Values.Where(output => output is not PromptModelEvent)];
 
         Assert.Equal("hello", reply);
         Assert.Equal(PromptSessionState.Waiting, session.State);
@@ -121,7 +123,7 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session();
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
         Answers("hello", () => Replying("working on it"));
 
         await session.Send("hello");
@@ -230,7 +232,7 @@ public sealed class PromptSessionModesTests
         Mock<IPromptToolServer> server = Server();
         server.Setup(mock => mock.Interrupt()).Callback(() => order.Add("calls"));
         server.Setup(mock => mock.Finish()).Callback(() => order.Add("finish")).Returns(Task.CompletedTask);
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(server.Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(server.Object);
         PromptSession session = Session();
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int started = 0;
@@ -271,6 +273,10 @@ public sealed class PromptSessionModesTests
         return (stopped, () => Volatile.Read(ref started), () => token.IsCancellationRequested);
     }
 
+    // A request throws when it is interrupted, and a compaction just ends.
+    private Task Stopped(Task work, bool isCompaction = false)
+        => isCompaction ? work.WaitAsync(TimeSpan.FromSeconds(10)) : PromptAssert.Fails(PromptFailureKind.Interrupted, () => work.WaitAsync(TimeSpan.FromSeconds(10)));
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -280,7 +286,7 @@ public sealed class PromptSessionModesTests
         (_, Func<bool> isStarted, Func<bool> isCancelled) = Stubborn(true);
         PromptSession session = Session(time: time);
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
         Task work = compacting ? session.Compact() : session.Request("one");
         await Eventually(isStarted);
 
@@ -289,7 +295,7 @@ public sealed class PromptSessionModesTests
         process.Verify(mock => mock.Stop(), Times.Never);
         time.Advance(TimeSpan.FromSeconds(0.1));
 
-        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        await Stopped(work, compacting);
         await recorder.Until(values => values.Any(output => output is PromptInterruptedEvent));
         Assert.Empty(recorder.Values.OfType<PromptFailureEvent>());
         Assert.False(isCancelled());
@@ -314,7 +320,7 @@ public sealed class PromptSessionModesTests
         Assert.False(isCancelled());
         time.Advance(TimeSpan.FromSeconds(2));
 
-        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        await Stopped(work);
         Assert.True(isCancelled());
     }
 
@@ -330,7 +336,7 @@ public sealed class PromptSessionModesTests
 
         Assert.True(await session.Interrupt());
 
-        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        await Stopped(work, compacting);
         Assert.True(isCancelled());
     }
 
@@ -345,11 +351,146 @@ public sealed class PromptSessionModesTests
         await Eventually(isStarted);
 
         Assert.True(await session.Interrupt());
-        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        await Stopped(work);
         time.Advance(TimeSpan.FromSeconds(30));
 
         process.Verify(mock => mock.Stop(), Times.Never);
         process.Verify(mock => mock.DisposeAsync(), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("interrupt", PromptRequestMode.Direct, PromptFailureKind.Interrupted, false)]
+    [InlineData("interrupt", PromptRequestMode.Direct, PromptFailureKind.Interrupted, true)]
+    [InlineData("interrupt", PromptRequestMode.Mixed, PromptFailureKind.Interrupted, false)]
+    [InlineData("interrupt", PromptRequestMode.Mixed, PromptFailureKind.Interrupted, true)]
+    [InlineData("close", PromptRequestMode.Direct, PromptFailureKind.Disposed, false)]
+    [InlineData("close", PromptRequestMode.Direct, PromptFailureKind.Disposed, true)]
+    [InlineData("close", PromptRequestMode.Mixed, PromptFailureKind.Disposed, false)]
+    [InlineData("close", PromptRequestMode.Mixed, PromptFailureKind.Disposed, true)]
+    [InlineData("fail", PromptRequestMode.Direct, PromptFailureKind.Overloaded, false)]
+    [InlineData("fail", PromptRequestMode.Direct, PromptFailureKind.Overloaded, true)]
+    [InlineData("fail", PromptRequestMode.Mixed, PromptFailureKind.Overloaded, false)]
+    [InlineData("fail", PromptRequestMode.Mixed, PromptFailureKind.Overloaded, true)]
+    public async Task ARequestThatIsEnded_SaysHowAndHasWhatWasWritten(string ending, PromptRequestMode mode, PromptFailureKind kind, bool isStreamed)
+    {
+        PromptSession session = Session();
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        TaskCompletionSource failing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((IPromptEngine _, ProcessStartInfo _, string _, CancellationToken cancellation) => Partly(isStreamed, failing.Task, cancellation));
+        Task<string> request = session.Request("go", new PromptRequestOptions { Mode = mode });
+        await recorder.Until(values => values.Any(happened => happened is PromptMessageEvent or PromptDeltaEvent { Text: "tial" }));
+
+        switch (ending)
+        {
+            case "interrupt":
+                await session.Interrupt();
+                break;
+            case "close":
+                session.Dispose();
+                break;
+            default:
+                failing.SetResult();
+                break;
+        }
+
+        Assert.Equal("partial", (await PromptAssert.Fails(kind, () => request.WaitAsync(TimeSpan.FromSeconds(10)))).Output);
+        await session.DisposeAsync();
+        await recorder.Until(_ => recorder.IsCompleted);
+        Assert.Equal(ending == "fail" ? 1 : 0, recorder.Values.OfType<PromptFailureEvent>().Count());
+    }
+
+    private async IAsyncEnumerable<PromptEngineEvent> Partly(bool isStreamed, Task failing, [EnumeratorCancellation] CancellationToken cancellation)
+    {
+        if (isStreamed)
+        {
+            yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Event, Event = new PromptDeltaEvent { Text = "par" } };
+            yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Event, Event = new PromptDeltaEvent { Text = "tial" } };
+        }
+        else
+        {
+            yield return Event(PromptEngineEventKind.Reply, "partial");
+        }
+
+        await failing.WaitAsync(cancellation);
+        yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Failure = new PromptFailure { Kind = PromptFailureKind.Overloaded, Message = "busy" } };
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhatWasStreamedBeforeTheToolBeganTheMessageAgain_IsNotPartOfWhatWasWritten(bool isFallback)
+    {
+        PromptSession session = Session();
+        PromptFailure failure = new() { Kind = PromptFailureKind.Connection, Message = "lost" };
+        PromptEvent again = isFallback ? new PromptModelChangedEvent { To = "other", Reason = "refusal" } : new PromptRetryEvent { Attempt = 1, Failure = failure };
+        Answers("go", () => Streaming(Piece("half"), new PromptEngineEvent { Kind = PromptEngineEventKind.Event, Event = again }, Piece("who"), Piece("le"), PromptEngineEvent.Failed(failure)));
+        Answers("stay", () => Streaming(Piece("half"), new PromptEngineEvent { Kind = PromptEngineEventKind.Event, Event = again }, PromptEngineEvent.Failed(failure)));
+
+        Assert.Equal("whole", (await PromptAssert.Fails(PromptFailureKind.Connection, () => session.Request("go"))).Output);
+        Assert.Equal("half", (await PromptAssert.Fails(PromptFailureKind.Connection, () => session.Request("stay"))).Output);
+    }
+
+    [Fact]
+    public async Task OnlyBlanksThatWereStreamed_AreNoMessage()
+    {
+        PromptSession session = Session();
+        Answers("go", () => Streaming(Piece("\n\n"), PromptEngineEvent.Failed(new PromptFailure { Kind = PromptFailureKind.Overloaded, Message = "busy" })));
+
+        PromptResult result = await session.Start("go").Result;
+
+        Assert.Equal((PromptEnd.Failed, string.Empty, null), (result.End, result.Text, result.LastMessage));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStructuredAnswerThatIsHeldBack_IsReportedWhenTheProcessBreaks(bool isStreaming)
+    {
+        PromptSession session = Session();
+        engine.Setup(mock => mock.FormatSchema(It.IsAny<JsonElement>())).Returns((JsonElement schema) => schema.GetRawText());
+        runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(() => Breaking(isStreaming ? [Event(PromptEngineEventKind.Reply, "first"), Piece("second")] : [Event(PromptEngineEventKind.Reply, "first")]));
+        IPromptWork work = session.Start("go", new PromptRequestOptions { Schema = JsonElement.Parse("""{"type":"object"}""") });
+
+        PromptResult result = await work.Result;
+
+        Assert.Equal(isStreaming ? ["first", "second"] : ["first"], (await work.Events().ToListAsync()).OfType<PromptMessageEvent>().Select(message => message.Text));
+        Assert.Equal((PromptEnd.Failed, isStreaming ? "second" : "first"), (result.End, result.Text));
+    }
+
+    private PromptEngineEvent Piece(string text)
+        => new() { Kind = PromptEngineEventKind.Event, Event = new PromptDeltaEvent { Text = text } };
+
+    private async IAsyncEnumerable<PromptEngineEvent> Streaming(params PromptEngineEvent[] events)
+    {
+        foreach (PromptEngineEvent happened in events)
+        {
+            await Task.Yield();
+            yield return happened;
+        }
+    }
+
+    private async IAsyncEnumerable<PromptEngineEvent> Breaking(IReadOnlyList<PromptEngineEvent> events)
+    {
+        await foreach (PromptEngineEvent happened in Streaming([.. events]))
+        {
+            yield return happened;
+        }
+
+        throw new IOException("broken pipe");
+    }
+
+    [Fact]
+    public async Task AnAnswer_IsGivenAlsoWhenItsTemporarySessionCannotBeDeleted()
+    {
+        PromptSession session = Session("origin");
+        engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(Session());
+        provider.Setup(mock => mock.Delete(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new UnauthorizedAccessException("no"));
+        Answers("quick", () => Replying("answer"));
+
+        Assert.Equal("answer", await session.Request("quick", new PromptRequestOptions { Mode = PromptRequestMode.Fork }));
     }
 
     [Fact]
@@ -363,7 +504,7 @@ public sealed class PromptSessionModesTests
         await session.Send("one");
         await Eventually(() => Volatile.Read(ref started) == 1);
 
-        await Assert.ThrowsAsync<IOException>(() => session.Send("two", new PromptSendOptions { Notes = ["keep"] }));
+        await PromptAssert.Fails(PromptFailureKind.Unknown, () => session.Send("two", new PromptSendOptions { Notes = ["keep"] }));
         release.SetResult();
         await Eventually(() => session.State == PromptSessionState.Waiting);
         await session.Send("three");
@@ -400,6 +541,106 @@ public sealed class PromptSessionModesTests
     }
 
     [Fact]
+    public async Task Send_WithANoteBeforeTheWorkHasItsModel_TellsTheNoteOnce()
+    {
+        PromptSession session = Session();
+        TaskCompletionSource selecting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource selected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ConcurrentQueue<PromptInput> runs = new();
+        Conversing(() => Replying("done"));
+        process.Setup(mock => mock.Run(It.IsAny<PromptInput>(), It.IsAny<CancellationToken>())).Returns((PromptInput input, CancellationToken _) =>
+        {
+            runs.Enqueue(input);
+            return Replying("done");
+        });
+        provider.Setup(mock => mock.Select(It.IsAny<PromptModelRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).Returns(async () =>
+        {
+            selecting.TrySetResult();
+            await selected.Task;
+            return new PromptModelSelection { Model = TestModels.Model, Settings = new Dictionary<string, string>() };
+        });
+        await session.Send("one", new PromptSendOptions { Notes = ["a"] });
+        await selecting.Task;
+
+        await session.Send("two", new PromptSendOptions { Notes = ["b"] });
+        selected.SetResult();
+        await Eventually(() => session.State == PromptSessionState.Waiting);
+
+        Assert.True(runs.TryPeek(out PromptInput? run));
+        Assert.Equal("one\n\ntwo", run.Text);
+        Assert.Equal(["a", "b"], run.Notes);
+    }
+
+    [Fact]
+    public async Task ARequestThatWaitsWhileTheSessionMoves_GivesItsFilesTheWayTheNewProviderTakesThem()
+    {
+        Mock<IPromptEngine> next = new();
+        next.SetupGet(mock => mock.Identifier).Returns("Next");
+        next.SetupGet(mock => mock.Provider).Returns(PromptProvider.Codex);
+        next.Setup(mock => mock.Accepts("application/pdf")).Returns(false);
+        engine.Setup(mock => mock.Accepts("application/pdf")).Returns(true);
+        engine.Setup(mock => mock.Materialize(It.IsAny<PromptEngineStart>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch());
+        Mock<IPromptToolService> owner = new();
+        owner.SetupGet(mock => mock.Engine).Returns(next.Object);
+        PromptSetup setup = new CodexSetup();
+        provider.Setup(mock => mock.Route(setup, null)).Returns(new PromptHelperRoute(owner.Object, setup, null));
+        TaskCompletionSource saving = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource saved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Returns(() =>
+        {
+            saving.TrySetResult();
+            return saved.Task;
+        });
+        PromptSession session = Session();
+        Task switching = session.Switch(setup);
+        await saving.Task;
+
+        Task<string> asking = session.Request("read it", new PromptRequestOptions { Attachments = [new PromptAttachment { Name = "a.pdf", MediaType = "application/pdf", Content = new byte[] { 1 } }] });
+        saved.SetResult();
+        await switching;
+
+        PromptException refused = await PromptAssert.Fails(PromptFailureKind.Unsupported, () => asking);
+        Assert.Contains("Next cannot be given", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(PromptSessionState.Waiting, session.State);
+    }
+
+    [Fact]
+    public async Task ASessionClosedWhileItMoves_IsNotStoredWithAModelOfTheProviderItLeft()
+    {
+        Mock<IPromptEngine> next = new();
+        next.SetupGet(mock => mock.Identifier).Returns("Next");
+        next.SetupGet(mock => mock.Provider).Returns(PromptProvider.Codex);
+        engine.Setup(mock => mock.Materialize(It.IsAny<PromptEngineStart>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch());
+        Mock<IPromptToolService> owner = new();
+        owner.SetupGet(mock => mock.Engine).Returns(next.Object);
+        PromptSetup setup = new CodexSetup();
+        provider.Setup(mock => mock.Route(setup, null)).Returns(new PromptHelperRoute(owner.Object, setup, null));
+        PromptSession session = Session();
+        session.Configuration.Model = PromptModelTarget.Named("opus");
+        session.Configuration.Effort = PromptEffortTarget.Named("xhigh");
+        TaskCompletionSource saving = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource saved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ConcurrentQueue<PromptSessionLink> links = new();
+        store.Setup(mock => mock.Find(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ReturnsAsync(() => links.LastOrDefault());
+        store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Returns(async (PromptSessionLink link, CancellationToken _) =>
+        {
+            saving.TrySetResult();
+            await saved.Task;
+            links.Enqueue(link);
+        });
+        Task switching = session.Switch(setup);
+        await saving.Task;
+
+        Task closing = session.DisposeAsync().AsTask();
+        saved.SetResult();
+        await switching;
+        await closing;
+
+        Assert.All(links, link => Assert.Equal((PromptProvider.Codex, null, null), (link.Provider, link.Model, link.EffortLevel)));
+        Assert.Equal(PromptCapability.Strong, links.Last().Capability);
+    }
+
+    [Fact]
     public async Task ASessionWithALogger_ReportsItsStatesAndTheFailuresOfItsWork()
     {
         ListLogger logger = new();
@@ -416,27 +657,8 @@ public sealed class PromptSessionModesTests
         Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Debug && entry.Message.Contains("is now Working"));
         (LogLevel level, string message, Exception? exception) = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Warning);
         Assert.Contains(session.Id, message);
-        Assert.IsType<PromptSessionException>(exception);
+        Assert.IsType<PromptException>(exception);
         Assert.DoesNotContain(logger.Entries, entry => entry.Message.Contains("hello") || entry.Message.Contains("\"hi\""));
-    }
-
-    [Fact]
-    public async Task Send_WhileRespondingToADirectRequest_ThrowsAStateException()
-    {
-        PromptSession session = Session();
-        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        int started = 0;
-        Answers("ask", () => Blocked(release.Task, () => Interlocked.Increment(ref started)));
-        Task<string> asking = session.Request("ask");
-        await Eventually(() => Volatile.Read(ref started) == 1);
-
-        PromptSessionStateException exception = await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Send("more"));
-
-        Assert.Equal(PromptSessionState.Responding, exception.State);
-        release.SetResult();
-        await asking;
-        await session.Send("now it works");
-        await Eventually(() => session.State == PromptSessionState.Waiting);
     }
 
     [Fact]
@@ -449,9 +671,8 @@ public sealed class PromptSessionModesTests
         await session.Send("work");
         await Eventually(() => Volatile.Read(ref started) == 1);
 
-        PromptSessionStateException exception = await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Request("ask"));
+        await PromptAssert.Fails(PromptFailureKind.WrongState, () => session.Request("ask"), "session_busy");
 
-        Assert.Equal(PromptSessionState.Working, exception.State);
         release.SetResult();
         await Eventually(() => session.State == PromptSessionState.Waiting);
     }
@@ -461,7 +682,7 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session();
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), "bad", It.IsAny<CancellationToken>())).Returns(() => FailedTurn());
         Answers("good", () => Replying("fine"));
 
@@ -479,10 +700,10 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session();
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), "bad", It.IsAny<CancellationToken>())).Returns(() => FailedTurn());
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("bad"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("bad"));
         await recorder.Until(values => values.OfType<PromptFailureEvent>().Any());
 
         Assert.Equal("broke", exception.Message);
@@ -495,7 +716,7 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session();
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
         await session.DisposeAsync();
         await recorder.Ended();
@@ -511,7 +732,7 @@ public sealed class PromptSessionModesTests
         await session.Request("hi");
         Recorder<PromptEvent> late = new();
 
-        session.Subscribe(late);
+        late.Watch(session);
 
         Assert.Empty(late.Values);
     }
@@ -522,10 +743,10 @@ public sealed class PromptSessionModesTests
         PromptSession session = Session("origin");
         PromptSession fork = Session();
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(fork);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(fork);
         Answers("side question", () => Replying("side answer"));
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
         string reply = await session.Request("side question", new PromptRequestOptions { Mode = PromptRequestMode.Fork });
 
@@ -533,7 +754,7 @@ public sealed class PromptSessionModesTests
         Assert.Empty(recorder.Values);
         Assert.Equal(PromptSessionState.Waiting, session.State);
         provider.Verify(mock => mock.Delete(fork.Id, It.IsAny<CancellationToken>()), Times.Once);
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => fork.Send("late"));
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => fork.Send("late"));
     }
 
     [Fact]
@@ -541,7 +762,7 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session("origin");
         engine.Setup(mock => mock.Branch(It.IsAny<PromptEngineStart>(), It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new PromptBranch { ForkedFrom = "origin" });
-        opener.SetupSequence(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(Session()).Returns(Session());
+        opener.SetupSequence(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(Session()).Returns(Session());
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int started = 0;
         Answers("work", () => Blocked(release.Task, () => Interlocked.Increment(ref started)));
@@ -560,7 +781,7 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session();
         IReadOnlyList<PromptTool>? offered = null;
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Callback<IReadOnlyList<PromptTool>>(tools => offered = tools).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Callback<IReadOnlyList<PromptTool>, IPromptToolCalls?>((tools, _) => offered = tools).Returns(Server().Object);
         string? seen = null;
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns((IPromptEngine _, ProcessStartInfo _, string text, CancellationToken token) =>
         {
@@ -575,7 +796,7 @@ public sealed class PromptSessionModesTests
         Assert.Matches("Request r[0-9a-f]{12}:", seen);
         Assert.Contains("respond", seen);
         Assert.Equal(["respond"], offered!.Select(tool => tool.Name).Where(name => name is not ("current_time" or "tool_search" or "delegate")));
-        Assert.Equal(PromptSessionState.Waiting, session.State);
+        await Eventually(() => session.State == PromptSessionState.Waiting);
     }
 
     [Fact]
@@ -583,10 +804,10 @@ public sealed class PromptSessionModesTests
     {
         PromptSession session = Session();
         Answers("question", () => Replying("I will think about it"));
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Returns(Server().Object);
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.Is<string>(text => text.Contains("question")), It.IsAny<CancellationToken>())).Returns(() => Replying("I will think about it"));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("question", new PromptRequestOptions { Mode = PromptRequestMode.Mixed }));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("question", new PromptRequestOptions { Mode = PromptRequestMode.Mixed }));
 
         Assert.Contains("without answering", exception.Message);
     }
@@ -598,7 +819,7 @@ public sealed class PromptSessionModesTests
         IReadOnlyList<PromptTool>? offered = null;
         string? identifier = null;
         TaskCompletionSource<Exception> refused = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>())).Callback<IReadOnlyList<PromptTool>>(tools => offered = tools).Returns(Server().Object);
+        toolHost.Setup(mock => mock.Start(It.IsAny<IReadOnlyList<PromptTool>>(), It.IsAny<IPromptToolCalls?>())).Callback<IReadOnlyList<PromptTool>, IPromptToolCalls?>((tools, _) => offered = tools).Returns(Server().Object);
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns((IPromptEngine _, ProcessStartInfo _, string text, CancellationToken token) => Refusing(offered!, text, refused, id => identifier = id, token));
 
         Task<Answer> asking = session.Request<Answer>("rate it", new PromptRequestOptions { Mode = PromptRequestMode.Mixed });
@@ -607,7 +828,7 @@ public sealed class PromptSessionModesTests
 
         Assert.Contains("missing the property", first.Message);
         PromptTool respond = Assert.Single(offered!, tool => tool.Name == "respond");
-        ArgumentException unknown = await Assert.ThrowsAsync<ArgumentException>(() => respond.Handler(JsonDocument.Parse("""{"request_id":"rnone","answer":{}}""").RootElement, CancellationToken.None));
+        ArgumentException unknown = await Assert.ThrowsAsync<ArgumentException>(() => respond.Run(JsonDocument.Parse("""{"request_id":"rnone","answer":{}}""").RootElement, CancellationToken.None));
         Assert.Contains("rnone", unknown.Message);
         Assert.NotNull(identifier);
     }
@@ -622,7 +843,7 @@ public sealed class PromptSessionModesTests
         Task<string> asking = session.Request("ask");
         await Eventually(() => Volatile.Read(ref started) == 1);
 
-        await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Request("mixed", new PromptRequestOptions { Mode = PromptRequestMode.Mixed }));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request("mixed", new PromptRequestOptions { Mode = PromptRequestMode.Mixed }));
 
         release.SetResult();
         await asking;
@@ -642,7 +863,7 @@ public sealed class PromptSessionModesTests
     {
         string id = System.Text.RegularExpressions.Regex.Match(text, "Request (r[0-9a-f]{12}):").Groups[1].Value;
         PromptTool respond = tools.Single(tool => tool.Name == "respond");
-        await respond.Handler(JsonDocument.Parse($$$"""{"request_id":"{{{id}}}","answer":{"summary":"fine","score":4}}""").RootElement, cancellation);
+        await respond.Run(JsonDocument.Parse($$$"""{"request_id":"{{{id}}}","answer":{"summary":"fine","score":4}}""").RootElement, cancellation);
         yield return Event(PromptEngineEventKind.Reply, "carrying on with my work");
     }
 
@@ -653,7 +874,7 @@ public sealed class PromptSessionModesTests
 
         try
         {
-            await tools.Single(tool => tool.Name == "respond").Handler(JsonDocument.Parse($$$"""{"request_id":"{{{id}}}","answer":{"score":4}}""").RootElement, cancellation);
+            await tools.Single(tool => tool.Name == "respond").Run(JsonDocument.Parse($$$"""{"request_id":"{{{id}}}","answer":{"score":4}}""").RootElement, cancellation);
         }
         catch (ArgumentException exception)
         {

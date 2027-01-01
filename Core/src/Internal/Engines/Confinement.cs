@@ -9,7 +9,7 @@ internal interface IConfinement
     /// Keeps the engine from running git, which runs programs that the settings of a repository name.
     /// </summary>
     /// <param name="start">What will be started.</param>
-    /// <exception cref="PromptSessionException">The computer cannot be protected this way.</exception>
+    /// <exception cref="PromptException">The computer cannot be protected this way.</exception>
     void BlockGit(ProcessStartInfo start);
 
     /// <summary>
@@ -17,6 +17,12 @@ internal interface IConfinement
     /// </summary>
     /// <param name="start">What will be started.</param>
     void RefuseBareRepositories(ProcessStartInfo start);
+
+    /// <summary>
+    /// Keeps the engine from asking the GitHub command line for its account, which Copilot runs on when it has none of its own.
+    /// </summary>
+    /// <param name="start">What will be started.</param>
+    void BlockGitHub(ProcessStartInfo start);
 }
 
 /// <summary>
@@ -43,23 +49,42 @@ internal sealed class Confinement(string? folder = null) : IConfinement
     {
         if (OperatingSystem.IsWindows())
         {
-            throw new PromptSessionException("A confined workspace cannot be worked in on Windows.");
+            throw new PromptException(PromptFailureKind.Unsupported, "A confined workspace cannot be worked in on Windows.");
         }
 
+        Block(start, bin, "git");
+    }
+
+    /// <inheritdoc />
+    public void BlockGitHub(ProcessStartInfo start)
+    {
+        // A script cannot stand in for gh.exe, which is in a folder of its own there.
+        if (OperatingSystem.IsWindows())
+        {
+            start.Environment["PATH"] = string.Join(Path.PathSeparator, (start.Environment.TryGetValue("PATH", out string? found) ? found ?? string.Empty : string.Empty).Split(Path.PathSeparator).Where(entry => !File.Exists(Path.Combine(entry.Trim('"'), "gh.exe"))));
+            return;
+        }
+
+        Block(start, Path.Combine(Path.GetDirectoryName(bin)!, "alone"), "gh");
+    }
+
+    private void Block(ProcessStartInfo start, string place, string program)
+    {
         lock (writing)
         {
-            string git = Path.Combine(bin, "git");
+            string file = Path.Combine(place, program);
 
-            if (!File.Exists(git))
+            if (!File.Exists(file) && !OperatingSystem.IsWindows())
             {
-                Directory.CreateDirectory(bin);
-                string made = $"{git}.{Guid.NewGuid():N}";
+                Directory.CreateDirectory(place);
+                string made = $"{file}.{Guid.NewGuid():N}";
                 File.WriteAllText(made, "#!/bin/sh\nexit 128\n");
                 File.SetUnixFileMode(made, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-                File.Move(made, git, true);
+                File.Move(made, file, true);
             }
         }
 
-        start.Environment["PATH"] = $"{bin}{Path.PathSeparator}{start.Environment["PATH"]}";
+        // An empty entry would be the working folder.
+        start.Environment["PATH"] = start.Environment.TryGetValue("PATH", out string? found) && !string.IsNullOrEmpty(found) ? $"{place}{Path.PathSeparator}{found}" : place;
     }
 }

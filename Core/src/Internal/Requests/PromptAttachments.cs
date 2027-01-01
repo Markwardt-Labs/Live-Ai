@@ -18,13 +18,18 @@ internal static class PromptAttachments
     extension(IReadOnlyList<PromptAttachment> attachments)
     {
         /// <summary>
+        /// Gets a value indicating whether one prompt can have all the attachments, by their number and their size together.
+        /// </summary>
+        public bool FitPrompt => attachments.Count <= maxCount && attachments.Sum(attachment => (long)attachment.Content.Length) <= maxTotalBytes;
+
+        /// <summary>
         /// Checks the attachments against what the engine can take and puts the text files into the prompt.
         /// </summary>
         /// <param name="prompt">The prompt text.</param>
         /// <param name="engine">The engine the prompt goes to.</param>
         /// <returns>The prompt with the text files in it, and the attachments the engine is given as they are.</returns>
         /// <exception cref="ArgumentException">There are too many attachments, one is too large, or a text file is not valid UTF-8 text.</exception>
-        /// <exception cref="NotSupportedException">An attachment is of a type that cannot be given to the engine or put into the prompt.</exception>
+        /// <exception cref="PromptException">An attachment is of a type that cannot be given to the engine or put into the prompt.</exception>
         public (string Prompt, IReadOnlyList<PromptAttachment> Binary) Prepare(string prompt, IPromptEngine engine)
         {
             if (attachments.Count > maxCount)
@@ -57,7 +62,7 @@ internal static class PromptAttachments
                 }
                 else
                 {
-                    throw new NotSupportedException($"{engine.Identifier} cannot be given the attachment '{attachment.Name}' of type '{attachment.MediaType}'. Images (PNG, JPEG, GIF, WebP) are shown to the AI{(engine.Accepts("application/pdf") ? ", and so are PDF documents" : string.Empty)}, and text files are put into the prompt; put anything else in the session storage (the .liveai-session folder of the session's Workspace) so that the AI can read it with the file tools.");
+                    throw new PromptException(PromptFailureKind.Unsupported, $"{engine.Identifier} cannot be given the attachment '{attachment.Name}' of type '{attachment.MediaType}'. Images (PNG, JPEG, GIF, WebP) are shown to the AI{(engine.Accepts("application/pdf") ? ", and so are PDF documents" : string.Empty)}, and text files are put into the prompt; put anything else in the session storage (the .liveai-session folder of the session's Workspace) so that the AI can read it with the file tools.");
                 }
             }
 

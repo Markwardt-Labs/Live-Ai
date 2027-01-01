@@ -7,6 +7,20 @@ namespace Markwardt.LiveAi;
 /// <param name="name">The name of the store, which is the name of its folder on disk.</param>
 internal sealed class TieredStore(IStoragePool pool, string name) : IStore, IStoreTransfer
 {
+    private static void Erase(IEnumerable<string> paths)
+    {
+        foreach (string path in paths)
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
     private readonly Dictionary<string, StoredFile> files = new(StringComparer.Ordinal);
 
     private readonly HashSet<string> folders = new(StringComparer.Ordinal) { string.Empty };
@@ -358,20 +372,6 @@ internal sealed class TieredStore(IStoragePool pool, string name) : IStore, ISto
         Erase(garbage);
     }
 
-    private static void Erase(IEnumerable<string> paths)
-    {
-        foreach (string path in paths)
-        {
-            try
-            {
-                File.Delete(path);
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-            }
-        }
-    }
-
     private string Parent(string path)
         => path.Contains('/') ? path[..path.LastIndexOf('/')] : string.Empty;
 
@@ -509,7 +509,8 @@ internal sealed class TieredStore(IStoragePool pool, string name) : IStore, ISto
                 seedFile = file.DiskPath;
             }
 
-            if (mode is StoreOpenMode.Create or StoreOpenMode.Replace || mode == StoreOpenMode.Append && !exists)
+            // A file that is replaced keeps what it has until the new content is complete.
+            if (!exists && mode is not StoreOpenMode.Open)
             {
                 Install(path, new StoredFile { Memory = [], Length = 0 }, garbage);
                 MakeParents(path);
@@ -518,7 +519,7 @@ internal sealed class TieredStore(IStoragePool pool, string name) : IStore, ISto
         }
 
         Erase(garbage);
-        return Task.FromResult<Stream>(new SpoolStream(this, path, seed, seedFile, mode == StoreOpenMode.Append, placeholder));
+        return Task.FromResult<Stream>(new SpoolStream(this, path, seed, seedFile, mode == StoreOpenMode.Append, placeholder, mode == StoreOpenMode.Replace));
     }
 
     private async Task<StoredFile> Duplicate(StoredFile source, CancellationToken cancellation)

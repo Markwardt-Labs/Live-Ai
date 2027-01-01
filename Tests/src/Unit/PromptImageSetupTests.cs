@@ -7,7 +7,29 @@ public sealed class PromptImageSetupTests
     [InlineData("")]
     [InlineData("   ")]
     public void Validate_RefusesAnOpenAiKeyThatIsMissingOrBlank(string? key)
-        => Assert.ThrowsAny<ArgumentException>(() => new OpenAiImageSetup { ApiKey = key! }.Validate());
+        => PromptAssert.Refuses(PromptFailureKind.Configuration, () => new OpenAiImageSetup { ApiKey = key! }.Validate());
+
+    [Fact]
+    public void Factory_MakesTheGeneratorOfAService_AndChecksTheSetup()
+    {
+        IPromptImageGenerator.Factory factory = new();
+
+        Assert.True(factory.Create(new OpenAiImageSetup { ApiKey = "key" }).Features.HasFlag(PromptImageFeatures.Transparency));
+        PromptAssert.Refuses(PromptFailureKind.Configuration, () => factory.Create(new OpenAiImageSetup { ApiKey = " " }));
+    }
+
+    [Fact]
+    public void CustomSetup_GivesTheGeneratorOfTheApplication_AndHasNoJsonForm()
+    {
+        FakeImageGenerator own = new();
+        PromptImageSetup setup = new CustomImageSetup { Generator = own };
+
+        setup.Validate();
+
+        Assert.Same(own, setup.CreateGenerator());
+        PromptAssert.Refuses(PromptFailureKind.Configuration, () => new CustomImageSetup { Generator = null! }.Validate());
+        Assert.Throws<NotSupportedException>(() => JsonSerializer.Serialize(setup));
+    }
 
     [Fact]
     public void OpenAiSetupStoredWithoutAKey_CannotBeRead()
@@ -19,15 +41,15 @@ public sealed class PromptImageSetupTests
 
     [Fact]
     public void Validate_RefusesAMissingCheckpointMapping()
-        => Assert.Throws<ArgumentNullException>(() => new LocalImageSetup { Models = null! }.Validate());
+        => PromptAssert.Refuses(PromptFailureKind.Configuration, () => new LocalImageSetup { Models = null! }.Validate());
 
     [Fact]
     public void Validate_RefusesACheckpointMappingWithABlankTitle()
-        => Assert.Throws<ArgumentException>(() => new LocalImageSetup { Models = new PromptCapabilityModels { Fast = "a", Balanced = " ", Strong = "c", Max = "d" } }.Validate());
+        => PromptAssert.Refuses(PromptFailureKind.Configuration, () => new LocalImageSetup { Models = new PromptCapabilityModels { Fast = "a", Balanced = " ", Strong = "c", Max = "d" } }.Validate());
 
     [Fact]
     public void Validate_RefusesAStableDiffusionServerThatIsMissing()
-        => Assert.Throws<ArgumentNullException>(() => new LocalImageSetup { Server = null!, Models = PromptCapabilityModels.All("a") }.Validate());
+        => PromptAssert.Refuses(PromptFailureKind.Configuration, () => new LocalImageSetup { Server = null!, Models = PromptCapabilityModels.All("a") }.Validate());
 
     [Fact]
     public void Validate_AcceptsAStableDiffusionServerWithACheckpoint()
@@ -35,7 +57,7 @@ public sealed class PromptImageSetupTests
 
     [Fact]
     public void Validate_RefusesAKindOfSetupTheLibraryDoesNotKnow()
-        => Assert.Throws<ArgumentException>(() => new UnknownImageSetup().Validate());
+        => PromptAssert.Refuses(PromptFailureKind.Configuration, () => new UnknownImageSetup().Validate());
 
     [Fact]
     public void CreateGenerator_ForOpenAi_MakesOneThatOffersTransparencyAndACapabilityChoiceAndNeedsNoAdvice()
@@ -56,7 +78,7 @@ public sealed class PromptImageSetupTests
 
     [Fact]
     public void CreateGenerator_ForAKindOfSetupTheLibraryDoesNotKnow_Fails()
-        => Assert.Throws<ArgumentException>(() => new UnknownImageSetup().CreateGenerator());
+        => PromptAssert.Refuses(PromptFailureKind.Configuration, () => new UnknownImageSetup().CreateGenerator());
 
     [Fact]
     public void Json_KeepsTheKindAndEveryValueTheApiKeyIncluded()

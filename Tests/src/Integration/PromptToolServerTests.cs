@@ -240,7 +240,7 @@ public sealed class PromptToolServerTests : IAsyncLifetime
     [Fact]
     public async Task Finish_CancelsAndWaitsForAHandlerThatDoesNotStopAtOnce()
     {
-        TaskCompletionSource<string> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<PromptToolResult> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CancellationToken seen = default;
         await using IPromptToolServer other = new PromptToolHost().Start([new PromptTool
         {
@@ -287,5 +287,126 @@ public sealed class PromptToolServerTests : IAsyncLifetime
 
         Assert.NotEqual(server.Endpoint.Url, other.Endpoint.Url);
         Assert.NotEqual(server.Endpoint.Token, other.Endpoint.Token);
+    }
+
+    [Theory]
+    [InlineData("""{"level":7,"notes":[]}""", "$.level: has to be")]
+    [InlineData("""{"level":"Low","notes":[null]}""", "$.notes[0]: has to be of type")]
+    [InlineData("""{"level":"Low"}""", "$: missing the property 'notes'.")]
+    public async Task ToolsCall_WithArgumentsThatDoNotFitTheSchema_DoesNotRunTheTool(string arguments, string problem)
+    {
+        int ran = 0;
+        await ReplaceServer(PromptTool.Create<Leveled, string>("level", "d", (_, _) => Task.FromResult($"{++ran}")));
+
+        JsonElement result = (await Rpc("tools/call", $$"""{"name":"level","arguments":{{arguments}}}""")).GetProperty("result");
+        string text = result.GetProperty("content")[0].GetProperty("text").GetString()!;
+
+        Assert.True(result.GetProperty("isError").GetBoolean());
+        Assert.StartsWith("level was not run, because the arguments do not fit its input schema:\n", text, StringComparison.Ordinal);
+        Assert.Contains(problem, text, StringComparison.Ordinal);
+        Assert.DoesNotContain("answer", text, StringComparison.Ordinal);
+        Assert.Equal(0, ran);
+    }
+
+    [Fact]
+    public async Task ToolsCall_TakesWhatTheInputTypesTook()
+    {
+        await ReplaceServer(PromptTool.Create<Leveled, string>("level", "d", (input, _) => Task.FromResult($"{input.Level} {input.Notes.Count} {input.Count}")));
+
+        JsonElement result = (await Rpc("tools/call", """{"name":"level","arguments":{"Level":"high","notes":["a"],"count":null,"extra":true}}""")).GetProperty("result");
+
+        Assert.Equal("High 1 ", result.GetProperty("content")[0].GetProperty("text").GetString());
+    }
+
+    [Fact]
+    public async Task Replace_SwapsWhatRunsBehindTheSameEndpoint()
+    {
+        ToolEndpoint before = server.Endpoint;
+
+        server.Replace([PromptTool.Create<Details, string>("echo", "Echoes the note.", (input, _) => Task.FromResult($"new: {input.Note}"))]);
+        JsonElement result = (await Rpc("tools/call", """{"name":"echo","arguments":{"note":"x"}}""")).GetProperty("result");
+
+        Assert.Equal("new: x", result.GetProperty("content")[0].GetProperty("text").GetString());
+        Assert.Equal(before, server.Endpoint);
+    }
+
+    private async Task ReplaceServer(PromptTool tool)
+    {
+        await server.DisposeAsync();
+        server = new PromptToolHost().Start([tool]);
+    }
+
+    private sealed record Leveled(Level Level, List<string> Notes, int? Count = null);
+
+    [Fact]
+    public async Task Call_GivesImagesBesideTheTextAndTheOutputUnderTheCallsIdentifier()
+    {
+        List<PromptToolOutputEvent> output = [];
+        PromptToolCalls reported = new(TimeProvider.System, output.Add);
+        PromptTool draw = PromptTool.Create<PromptToolResult>("draw", "Draws.", (call, _) =>
+        {
+            call.Output.Report("drawing");
+            return Task.FromResult(new PromptToolResult { Text = "drawn", Files = [new PromptAttachment { Name = "a.png", MediaType = "image/png", Content = FakeImageGenerator.Png }] });
+        });
+        await server.DisposeAsync();
+        server = new PromptToolHost().Start([draw], reported);
+
+        foreach (string name in (string[])["claudecode/toolUseId", "callId", "com.github.copilot/toolCallId"])
+        {
+            reported.Report(new PromptToolCallEvent { Id = name, Server = "liveai", Name = "draw", Input = JsonElement.Parse("{}") });
+            JsonElement answer = await Rpc("tools/call", $$$"""{"name":"draw","arguments":{},"_meta":{"{{{name}}}":"{{{name}}}"}}""");
+            Assert.Equal($$"""[{"type":"text","text":"drawn"},{"type":"image","data":"{{Convert.ToBase64String(FakeImageGenerator.Png)}}","mimeType":"image/png"}]""", answer.GetProperty("result").GetProperty("content").GetRawText());
+        }
+
+        Assert.Equal([("claudecode/toolUseId", "drawing"), ("callId", "drawing"), ("com.github.copilot/toolCallId", "drawing")], output.Select(piece => (piece.CallId, piece.Text)));
+    }
+
+    [Fact]
+    public async Task Interrupt_DoesNotWaitForWhatACallDoesWhenItIsCancelled()
+    {
+        object gate = new();
+        using ManualResetEventSlim publishing = new();
+        PromptToolCalls reported = new(TimeProvider.System, _ =>
+        {
+            publishing.Set();
+
+            lock (gate)
+            {
+            }
+        });
+        TaskCompletionSource<IProgress<string>> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using IPromptToolServer other = new PromptToolHost().Start([new PromptTool
+        {
+            Name = "chatty",
+            Description = "Puts something out.",
+            InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement,
+            Handler = async (call, cancellation) =>
+            {
+                cancellation.Register(() => throw new InvalidOperationException("it broke"));
+                started.SetResult(call.Output);
+                await Task.Delay(Timeout.Infinite, cancellation);
+                return "never";
+            }
+        }], reported);
+        reported.Report(new PromptToolCallEvent { Id = "1", Server = "liveai", Name = "chatty", Input = JsonDocument.Parse("{}").RootElement });
+        using HttpRequestMessage request = new(HttpMethod.Post, other.Endpoint.Url) { Content = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chatty","arguments":{}}}""", Encoding.UTF8, "application/json") };
+        request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {other.Endpoint.Token}");
+        Task<HttpResponseMessage> running = client.SendAsync(request);
+        IProgress<string> output = await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // As a session interrupts: under the lock that what is put out waits for.
+        Task interrupting = Task.Run(() =>
+        {
+            lock (gate)
+            {
+                _ = Task.Run(() => output.Report("text"));
+                publishing.Wait();
+                other.Interrupt();
+            }
+        });
+
+        await interrupting.WaitAsync(TimeSpan.FromSeconds(5));
+        using HttpResponseMessage response = await running.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Contains("The call was cancelled.", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
     }
 }

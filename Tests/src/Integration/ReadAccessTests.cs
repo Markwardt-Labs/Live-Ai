@@ -132,7 +132,7 @@ public sealed class ReadAccessTests : IDisposable
         Assert.Equal("from the other side", await tools.ReadText(Path.Combine(shared, "note.txt")));
         second.Dispose();
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => tools.ReadText(Path.Combine(shared, "note.txt")));
-        Assert.Throws<DirectoryNotFoundException>(() => session.GrantReadAccess(temp.Combine("missing")));
+        PromptAssert.Refuses(PromptFailureKind.NotFound, () => session.GrantReadAccess(temp.Combine("missing")));
     }
 
     [Fact]

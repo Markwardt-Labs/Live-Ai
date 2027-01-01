@@ -13,19 +13,19 @@ internal interface IOpenAiImageCatalog
     PromptImageFeatures GetFeatures(string model);
 
     /// <summary>
-    /// Reads the message of an error answer.
+    /// Makes the exception for an error answer.
     /// </summary>
     /// <param name="text">The body of the answer.</param>
     /// <param name="response">The answer.</param>
-    /// <returns>The message the service gave, with the API key left out where it repeats it, or a description of the status.</returns>
-    string GetReason(string text, HttpResponseMessage response);
+    /// <returns>The exception, with the message the service gave, in which the API key is left out, or a description of the status.</returns>
+    PromptException Refusal(string text, HttpResponseMessage response);
 
     /// <summary>
     /// Lists the models the service offers that make images, in the order of their names.
     /// </summary>
     /// <param name="cancellation">Cancels the listing.</param>
     /// <returns>The models.</returns>
-    /// <exception cref="InvalidOperationException">The service refused, could not be reached or answered something unreadable.</exception>
+    /// <exception cref="PromptException">The service refused, could not be reached or answered something unreadable.</exception>
     Task<IReadOnlyList<PromptImageModel>> List(CancellationToken cancellation = default);
 }
 
@@ -44,22 +44,23 @@ internal sealed class OpenAiImageCatalog(string apiKey, Uri baseUrl, HttpClient 
         => model.Equals("gpt-image-2", StringComparison.OrdinalIgnoreCase) || model.StartsWith("gpt-image-2-", StringComparison.OrdinalIgnoreCase) ? PromptImageFeatures.None : PromptImageFeatures.Transparency;
 
     /// <inheritdoc />
-    public string GetReason(string text, HttpResponseMessage response)
+    public PromptException Refusal(string text, HttpResponseMessage response)
     {
         try
         {
             using JsonDocument document = JsonDocument.Parse(text);
 
-            if (document.RootElement.TryGetProperty("error", out JsonElement error) && error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out JsonElement message) && message.GetString() is { Length: > 0 } reason)
+            if (document.RootElement.TryGetProperty("error", out JsonElement error) && error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out JsonElement message) && message.ValueKind == JsonValueKind.String && message.GetString() is { Length: > 0 } reason)
             {
-                return reason.Replace(apiKey, "<key>", StringComparison.Ordinal);
+                string? code = error.TryGetProperty("code", out JsonElement given) && given.ValueKind == JsonValueKind.String ? given.GetString() : null;
+                return response.Refusal(reason.Replace(apiKey, "<key>", StringComparison.Ordinal), code);
             }
         }
         catch (JsonException)
         {
         }
 
-        return $"The image service answered {(int)response.StatusCode} {response.ReasonPhrase}.";
+        return response.Refusal($"The image service answered {(int)response.StatusCode} {response.ReasonPhrase}.");
     }
 
     /// <inheritdoc />
@@ -74,14 +75,14 @@ internal sealed class OpenAiImageCatalog(string apiKey, Uri baseUrl, HttpClient 
 
             if (!response.IsSuccessStatusCode)
             {
-                throw new InvalidOperationException(GetReason(text, response));
+                throw Refusal(text, response);
             }
 
             return Read(text);
         }
         catch (Exception exception) when ((exception is HttpRequestException or TaskCanceledException or JsonException) && !cancellation.IsCancellationRequested)
         {
-            throw new InvalidOperationException($"The image service could not be asked for its models: {exception.Message}");
+            throw exception.Unanswered($"The image service could not be asked for its models: {exception.Message}");
         }
     }
 
@@ -91,7 +92,7 @@ internal sealed class OpenAiImageCatalog(string apiKey, Uri baseUrl, HttpClient 
 
         if (!document.RootElement.TryGetProperty("data", out JsonElement data) || data.ValueKind != JsonValueKind.Array)
         {
-            throw new InvalidOperationException("The image service answered without a list of models.");
+            throw new PromptException("The image service answered without a list of models.");
         }
 
         List<PromptImageModel> models = [];

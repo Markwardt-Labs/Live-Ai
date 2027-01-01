@@ -107,7 +107,7 @@ public sealed class AttachmentSessionTests : IDisposable
         await using IPromptSession session = await Create(Codex);
         PromptAttachment pdf = new() { Name = "a.pdf", MediaType = "application/pdf", Content = new byte[] { 7 } };
 
-        NotSupportedException exception = await Assert.ThrowsAsync<NotSupportedException>(() => session.Request("summarize", new PromptRequestOptions { Attachments = [pdf] }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Unsupported, () => session.Request("summarize", new PromptRequestOptions { Attachments = [pdf] }));
 
         Assert.Contains("Codex cannot be given the attachment 'a.pdf'", exception.Message);
         Assert.False(File.Exists(temp.Combine("codex-requests.txt")));
@@ -121,7 +121,7 @@ public sealed class AttachmentSessionTests : IDisposable
             await using IPromptSession session = await Create(engine);
             PromptAttachment zip = new() { Name = "a.zip", MediaType = "application/zip", Content = new byte[] { 1 } };
 
-            await Assert.ThrowsAsync<NotSupportedException>(() => session.Request("open it", new PromptRequestOptions { Attachments = [zip] }));
+            await PromptAssert.Fails(PromptFailureKind.Unsupported, () => session.Request("open it", new PromptRequestOptions { Attachments = [zip] }));
 
             Assert.Equal(engine == Claude ? "claude saw it" : "codex saw it", await session.Request("hello"));
         }

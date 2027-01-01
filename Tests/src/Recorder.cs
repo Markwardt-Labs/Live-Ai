@@ -1,10 +1,12 @@
 namespace Markwardt.LiveAi.Tests;
 
-public sealed class Recorder<T> : IObserver<T>
+public sealed class Recorder<T>
 {
     private readonly object gate = new();
 
     private readonly List<T> values = [];
+
+    private volatile bool isCompleted;
 
     public IReadOnlyList<T> Values
     {
@@ -17,9 +19,7 @@ public sealed class Recorder<T> : IObserver<T>
         }
     }
 
-    public bool IsCompleted { get; private set; }
-
-    public Exception? Error { get; private set; }
+    public bool IsCompleted => isCompleted;
 
     public async Task Until(Func<IReadOnlyList<T>, bool> condition)
     {
@@ -29,15 +29,10 @@ public sealed class Recorder<T> : IObserver<T>
         }
     }
 
-    public async Task Ended()
-    {
-        for (int attempt = 0; attempt < 500 && !IsCompleted && Error is null; attempt++)
-        {
-            await Task.Delay(10);
-        }
-    }
+    public Task Ended()
+        => Until(_ => IsCompleted);
 
-    public void OnNext(T value)
+    public void Add(T value)
     {
         lock (gate)
         {
@@ -45,9 +40,24 @@ public sealed class Recorder<T> : IObserver<T>
         }
     }
 
-    public void OnCompleted()
-        => IsCompleted = true;
+    // Completed once the events have ended and the watcher has been called with all of them.
+    public async Task Follow(IAsyncEnumerable<T> events)
+    {
+        int count = await events.CountAsync();
+        await Until(values => values.Count >= count);
+        isCompleted = true;
+    }
+}
 
-    public void OnError(Exception error)
-        => Error = error;
+public static class RecorderExtensions
+{
+    extension(Recorder<PromptEvent> recorder)
+    {
+        public IDisposable Watch(IPromptSession session)
+        {
+            IDisposable watching = session.Watch(recorder.Add);
+            _ = recorder.Follow(session.Events());
+            return watching;
+        }
+    }
 }

@@ -34,16 +34,6 @@ internal sealed record PromptModelSetting
     }
 
     /// <summary>
-    /// Makes a setting that is on or off.
-    /// </summary>
-    /// <param name="id">The identifier of the setting.</param>
-    /// <param name="name">The name to show.</param>
-    /// <param name="defaultValue">Whether it is on until another is chosen.</param>
-    /// <returns>The setting.</returns>
-    public static PromptModelSetting Switch(string id, string name, bool defaultValue = false)
-        => new() { Id = id, Name = name, Kind = PromptModelSettingKind.Toggle, Default = defaultValue ? "true" : "false" };
-
-    /// <summary>
     /// Makes a setting whose value is a whole number.
     /// </summary>
     /// <param name="id">The identifier of the setting.</param>
@@ -74,11 +64,6 @@ internal sealed record PromptModelSetting
     public required string Name { get; init; }
 
     /// <summary>
-    /// Gets what the setting does, or <see langword="null" /> when there is nothing to add to its name.
-    /// </summary>
-    public string? Description { get; init; }
-
-    /// <summary>
     /// Gets what kind of value the setting takes.
     /// </summary>
     public required PromptModelSettingKind Kind { get; init; }
@@ -107,12 +92,11 @@ internal sealed record PromptModelSetting
     /// Tells whether a value is one this setting takes.
     /// </summary>
     /// <param name="value">The value, as text.</param>
-    /// <returns>Whether the value is a choice of the setting, <c>true</c> or <c>false</c> for a toggle, or a whole number in range.</returns>
+    /// <returns>Whether the value is a choice of the setting or a whole number in range.</returns>
     public bool Accepts(string value)
         => Kind switch
         {
             PromptModelSettingKind.Choice => Choices.Contains(value),
-            PromptModelSettingKind.Toggle => value is "true" or "false",
             PromptModelSettingKind.Number => int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int number) && number >= (Minimum ?? int.MinValue) && number <= (Maximum ?? int.MaxValue),
             _ => false
         };

@@ -31,13 +31,7 @@ internal sealed class TranscriptReplay : IAsyncDisposable
 
         if (provider == PromptProvider.Local)
         {
-            TcpListener probe = new(IPAddress.Loopback, 0);
-            probe.Start();
-            string url = $"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}";
-            probe.Stop();
-            listener = new HttpListener();
-            listener.Prefixes.Add($"{url}/");
-            listener.Start();
+            (listener, string url) = LocalListener.Start();
             _ = Task.Run(Accept);
             serving = Task.Run(Serve);
             Engine = new OpenCodeEngine(temp.Script("replay", $$"""

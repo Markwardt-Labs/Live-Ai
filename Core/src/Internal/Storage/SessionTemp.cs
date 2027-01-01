@@ -43,7 +43,61 @@ internal interface ISessionTemp : IDisposable
 /// <param name="shared">The folder under which the folders of sessions are made when the data folder cannot take them, or <see langword="null" /> for <see cref="SharedFolder" />.</param>
 internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, string? shared = null) : ISessionTemp
 {
+    /// <summary>
+    /// Gets the folder under the temporary folder of the system that takes the folders of sessions the data folder cannot take, one for each user of the machine.
+    /// </summary>
+    public static string SharedFolder => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{Environment.UserName}");
+
+    /// <summary>
+    /// Removes what sessions that ended without cleaning up left in a folder that is shared with them, when it is one only this user can reach.
+    /// </summary>
+    /// <param name="parent">The folder.</param>
+    public static void ClearOrphans(string parent)
+    {
+        if (Directory.Exists(parent) && TryOwn(parent))
+        {
+            StoragePool.ClearOrphans(parent);
+            PrivateFolder.ClearOrphans(parent);
+        }
+    }
+
+    /// <summary>
+    /// Makes a folder that only this user can reach, or makes one that is there so.
+    /// </summary>
+    /// <param name="path">The folder.</param>
+    /// <returns>Whether it is one now, which it is not when it is a link or belongs to another user.</returns>
+    public static bool TryOwn(string path)
+    {
+        try
+        {
+            if (new DirectoryInfo(path).LinkTarget is not null)
+            {
+                return false;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                Directory.CreateDirectory(path);
+            }
+            else
+            {
+                UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                Directory.CreateDirectory(path, mode);
+                // Only the owner can change the mode, so this fails for a folder another user made.
+                File.SetUnixFileMode(path, mode);
+            }
+
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     private readonly object gate = new();
+
+    private readonly object scanning = new();
 
     private readonly Dictionary<string, Seen> seen = [];
 
@@ -59,18 +113,13 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
 
     private string? fallback;
 
-    private FileStream? held;
+    private IFileLock? held;
 
     private int running;
 
     private bool reported;
 
     private bool disposed;
-
-    /// <summary>
-    /// Gets the folder under the temporary folder of the system that takes the folders of sessions the data folder cannot take, one for each user of the machine.
-    /// </summary>
-    public static string SharedFolder => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{Environment.UserName}");
 
     /// <inheritdoc />
     public string? Existing
@@ -81,18 +130,6 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
             {
                 return !disposed && folder is not null && Directory.Exists(folder) && new DirectoryInfo(folder).LinkTarget is null ? folder : null;
             }
-        }
-    }
-
-    /// <summary>
-    /// Removes what sessions that ended without cleaning up left in a folder that is shared with them, when it is one only this user can reach.
-    /// </summary>
-    /// <param name="parent">The folder.</param>
-    public static void ClearOrphans(string parent)
-    {
-        if (Directory.Exists(parent) && TryOwn(parent))
-        {
-            StoragePool.ClearOrphans(parent);
         }
     }
 
@@ -166,8 +203,6 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
             }
 
             disposed = true;
-            held?.Dispose();
-            held = null;
 
             try
             {
@@ -175,10 +210,7 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
                 {
                     Unlink(primary);
 
-                    if (Directory.Exists(primary))
-                    {
-                        Directory.Delete(primary, true);
-                    }
+                    new DirectoryInfo(primary).Remove();
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -186,39 +218,20 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
                 pool.Report($"The temporary folder '{primary}' could not be removed ({exception.Message}).");
             }
 
-            if (fallback is not null && !StoragePool.TryClear(fallback))
+            try
             {
-                pool.Report($"The temporary folder under '{fallback}' could not be removed.");
+                if (fallback is not null && held is not null)
+                {
+                    StoragePool.Clear(fallback, held);
+                }
             }
-        }
-    }
-
-    private static bool TryOwn(string path)
-    {
-        try
-        {
-            if (new DirectoryInfo(path).LinkTarget is not null)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                return false;
+                pool.Report($"The temporary folder under '{fallback}' could not be removed ({exception.Message}).");
             }
 
-            if (OperatingSystem.IsWindows())
-            {
-                Directory.CreateDirectory(path);
-            }
-            else
-            {
-                UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-                Directory.CreateDirectory(path, mode);
-                // Only the owner can change the mode, so this fails for a folder another user made.
-                File.SetUnixFileMode(path, mode);
-            }
-
-            return true;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return false;
+            held?.Dispose();
+            held = null;
         }
     }
 
@@ -253,15 +266,12 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
 
             if (fallback is null)
             {
-                StoragePool.ClearOrphans(fallbackParent);
+                // What others left can be large, and the command that asks for the folder does not wait for it.
+                _ = Task.Run(() => StoragePool.ClearOrphans(fallbackParent));
                 string root = Path.Combine(fallbackParent, Guid.NewGuid().ToString("N"));
 
-                if (!TryOwn(root))
-                {
-                    throw new IOException($"'{root}' could not be made.");
-                }
-
-                held = new FileStream(Path.Combine(root, "live"), new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None });
+                // This also makes the folder, which would be taken for a leftover if it was there before its lock.
+                held = StoragePool.Hold(root);
                 fallback = root;
             }
 
@@ -314,64 +324,26 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
         }
     }
 
-    private void Remove(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path) && !new DirectoryInfo(path).Attributes.HasFlag(FileAttributes.ReparsePoint))
-            {
-                Directory.Delete(path, true);
-            }
-            else
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            pool.Report($"'{path}' in the temporary folder of the session could not be removed ({exception.Message}).");
-        }
-    }
-
+    // Looking through the folder and deleting take a while with many files, so neither holds the lock that starting a command and a file tool need.
     private void Scan(bool remove)
     {
-        lock (gate)
+        lock (scanning)
         {
-            if (Existing is not { } path)
+            string? path = Existing;
+
+            if (path is null)
             {
                 return;
             }
 
             DateTimeOffset now = pool.Time.GetUtcNow();
-            DateTimeOffset cutoff = now - pool.Settings.Retention;
-            HashSet<string> present = [];
+            Dictionary<string, string> found = [];
 
             try
             {
                 foreach (string item in Directory.EnumerateFileSystemEntries(path).ToList())
                 {
-                    string entry = Path.GetFileName(item);
-                    present.Add(entry);
-                    string signature = Signature(item);
-
-                    if (!seen.TryGetValue(entry, out Seen known))
-                    {
-                        seen[entry] = new Seen(signature, now);
-                    }
-                    else if (known.Signature is null)
-                    {
-                        seen[entry] = known with { Signature = signature };
-                    }
-                    else if (known.Signature != signature)
-                    {
-                        seen[entry] = new Seen(signature, now);
-                    }
-                    else if (remove && running == 0 && known.Used <= cutoff)
-                    {
-                        Remove(item);
-                        seen.Remove(entry);
-                        present.Remove(entry);
-                    }
+                    found[Path.GetFileName(item)] = Signature(item);
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -379,10 +351,90 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
                 return;
             }
 
-            foreach (string gone in seen.Keys.Where(entry => !present.Contains(entry)).ToList())
+            foreach (DirectoryInfo unused in Settle(path, found, now, remove))
+            {
+                try
+                {
+                    unused.Remove();
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    pool.Report($"What was unused in the temporary folder of the session could not be removed ({exception.Message}).");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Notes what a look through the folder found, and takes what is unused out of it.
+    /// </summary>
+    /// <param name="path">The folder.</param>
+    /// <param name="found">The entries of the folder with their signatures.</param>
+    /// <param name="now">When the look began.</param>
+    /// <param name="remove">Whether what is unused is taken out.</param>
+    /// <returns>The folders that were taken out and are to be removed.</returns>
+    private List<DirectoryInfo> Settle(string path, Dictionary<string, string> found, DateTimeOffset now, bool remove)
+    {
+        List<DirectoryInfo> unused = [];
+
+        lock (gate)
+        {
+            if (disposed || folder != path)
+            {
+                return unused;
+            }
+
+            DateTimeOffset cutoff = now - pool.Settings.Retention;
+
+            foreach ((string entry, string signature) in found)
+            {
+                if (!seen.TryGetValue(entry, out Seen known))
+                {
+                    seen[entry] = new Seen(signature, now);
+                }
+                else if (known.Signature is null)
+                {
+                    seen[entry] = known with { Signature = signature };
+                }
+                else if (known.Signature != signature)
+                {
+                    seen[entry] = new Seen(signature, now);
+                }
+                else if (remove && running == 0 && known.Used <= cutoff)
+                {
+                    TakeOut(path, entry, unused);
+                    seen.Remove(entry);
+                }
+            }
+
+            // One used since the look began is new.
+            foreach (string gone in seen.Where(entry => !found.ContainsKey(entry.Key) && entry.Value.Used <= now).Select(entry => entry.Key).ToList())
             {
                 seen.Remove(gone);
             }
+        }
+
+        return unused;
+    }
+
+    private void TakeOut(string path, string entry, List<DirectoryInfo> unused)
+    {
+        string item = Path.Combine(path, entry);
+
+        try
+        {
+            if (Directory.Exists(item) && !new DirectoryInfo(item).Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                unused.Add(new DirectoryInfo(item).Detach(Path.Combine(Path.GetDirectoryName(path)!, StoragePool.RemovedName)));
+            }
+            else
+            {
+                File.Delete(item);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            pool.Report($"'{item}' in the temporary folder of the session could not be removed ({exception.Message}).");
         }
     }
 

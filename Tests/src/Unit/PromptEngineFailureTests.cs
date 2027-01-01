@@ -4,7 +4,7 @@ public sealed class PromptEngineFailureTests
 {
     private readonly ClaudeEngine claude = new("claude", "/state");
 
-    private readonly CodexEngine codex = new("codex", Path.Combine(Path.GetTempPath(), "liveai-codex-tests"));
+    private readonly CodexEngine codex = new("codex", TestWorkspaces.Of(Guid.Empty));
 
     private readonly OpenCodeEngine openCode = new("opencode", [], null, null, new PromptCapabilityContexts());
 
@@ -18,6 +18,7 @@ public sealed class PromptEngineFailureTests
     [InlineData("""{"api_error_status":401}""", PromptFailureKind.Authentication)]
     [InlineData("""{"api_error_status":429}""", PromptFailureKind.RateLimit)]
     [InlineData("""{"api_error_status":529}""", PromptFailureKind.Overloaded)]
+    [InlineData("""{"api_error_status":503}""", PromptFailureKind.Overloaded)]
     [InlineData("""{"terminal_reason":"prompt_too_long","api_error_status":400}""", PromptFailureKind.ContextFull)]
     [InlineData("""{"stop_reason":"refusal"}""", PromptFailureKind.Refused)]
     [InlineData("""{"api_error_status":400}""", PromptFailureKind.InvalidRequest)]
@@ -35,6 +36,7 @@ public sealed class PromptEngineFailureTests
     [InlineData("429", PromptFailureKind.RateLimit, true)]
     [InlineData("401", PromptFailureKind.Authentication, false)]
     [InlineData("529", PromptFailureKind.Overloaded, true)]
+    [InlineData("503", PromptFailureKind.Overloaded, true)]
     [InlineData("null", PromptFailureKind.Connection, true)]
     public void Claude_ReportsARetry(string status, PromptFailureKind kind, bool retryable)
     {

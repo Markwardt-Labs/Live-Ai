@@ -12,7 +12,7 @@ internal interface ICopilotProcess : IPromptProcess
     /// <param name="parameters">The parameters.</param>
     /// <param name="cancellation">Cancels the request.</param>
     /// <returns>The result.</returns>
-    /// <exception cref="PromptSessionException">The request was refused, or the process stopped.</exception>
+    /// <exception cref="PromptException">The request was refused, or the process stopped.</exception>
     Task<JsonElement> Call(string method, JsonObject parameters, CancellationToken cancellation = default);
 }
 
@@ -22,23 +22,25 @@ internal interface ICopilotProcess : IPromptProcess
 /// <param name="start">What the process was started for.</param>
 internal sealed class CopilotProcess(CopilotEngine engine, Process process, PromptEngineStart start) : ICopilotProcess
 {
-    private readonly Task<string> errors = process.StandardError.ReadToEndAsync(CancellationToken.None);
+    private readonly IProcessHost host = new ProcessHost(engine.Identifier, process);
+
+    private readonly ITurnTracker turn = new TurnTracker();
+
+    private readonly ITurnReport report = new TurnReport();
 
     private readonly ICopilotConnection connection = new CopilotConnection(process.StandardInput.BaseStream, process.StandardOutput.BaseStream, start.Trace);
 
-    private readonly TimeSpan grace = TimeSpan.FromSeconds(5);
+    private readonly IPromptSchema schemas = new PromptSchema();
 
     private readonly TimeSpan answer = TimeSpan.FromSeconds(60);
 
     // How long a turn that reported an error is given to recover or end by itself.
     private readonly TimeSpan recovery = TimeSpan.FromSeconds(5);
 
-    private readonly object gate = new();
-
-    // The inputs that were sent and not yet recorded by the tool: its identifier of the message, and the library's.
-    private readonly Dictionary<string, string?> sent = [];
-
     private string? session = start.AiSessionId;
+
+    // The one that is asked for, which Copilot can have made when its answer did not come.
+    private string? conversation = start.AiSessionId;
 
     private string? model;
 
@@ -48,37 +50,20 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
 
     private bool opened;
 
-    private bool running;
-
-    private bool sending;
-
-    private bool abortWhenSent;
-
-    private bool compacting;
-
-    private int steering;
+    private volatile bool compacting;
 
     private string? windows;
 
     private PromptContext? context;
 
-    private int disposed;
+    /// <inheritdoc />
+    public bool IsRunning => host.IsRunning;
 
     /// <inheritdoc />
-    public bool IsRunning
-    {
-        get
-        {
-            try
-            {
-                return !process.HasExited;
-            }
-            catch (InvalidOperationException)
-            {
-                return false;
-            }
-        }
-    }
+    public bool HasDied => host.HasDied;
+
+    /// <inheritdoc />
+    public string? Conversation => conversation;
 
     /// <inheritdoc />
     public async Task<JsonElement> Call(string method, JsonObject parameters, CancellationToken cancellation = default)
@@ -90,19 +75,16 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
     /// <inheritdoc />
     public async IAsyncEnumerable<PromptEngineEvent> Run(PromptInput prompt, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
-        bool completed = false;
+        bool asked = false;
+        turn.Begin();
+        report.Begin();
 
         try
         {
             await Open(prompt, cancellation);
+            turn.Send(prompt.Id);
 
-            lock (gate)
-            {
-                (sending, abortWhenSent) = (true, false);
-                sent.Clear();
-            }
-
-            connection.Drain();
+            IReadOnlyList<JsonElement> earlier = connection.Drain();
             // Copilot tells the model nothing of an interrupt, and the model would then finish what was stopped before anything else.
             PromptInput given = await engine.WasInterrupted(session!, cancellation) ? prompt with { Notes = [.. prompt.Notes, engine.Interrupted] } : prompt;
             JsonObject parameters = Message(given, "enqueue");
@@ -113,75 +95,52 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
             }
             else if (prompt.Schema is not null)
             {
+                asked = true;
                 parameters["displayPrompt"] = prompt.Text;
                 parameters["prompt"] = $"{parameters["prompt"]}\n\nAnswer with a single JSON object that follows this JSON Schema and nothing else: no code fence and no commentary.\n{prompt.Schema}";
             }
 
-            await Request("session.send", parameters, result => Sent(result, prompt.Id), cancellation);
+            JsonElement sent = await Request("session.send", parameters, cancellation: cancellation);
 
-            lock (gate)
-            {
-                sending = false;
-                running = true;
-            }
-
-            bool abort;
-
-            lock (gate)
-            {
-                abort = abortWhenSent;
-            }
-
-            if (abort)
+            if (turn.Start(Text(sent, "messageId")))
             {
                 await Interrupt(cancellation);
             }
 
             yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Session, Text = session! };
 
-            await foreach (PromptEngineEvent output in Consume(cancellation))
+            foreach (PromptEngineEvent output in earlier.SelectMany(Server))
             {
                 yield return output;
             }
 
-            completed = true;
+            await foreach (PromptEngineEvent output in Consume(cancellation))
+            {
+                yield return asked && output.Kind == PromptEngineEventKind.Reply ? output with { Text = schemas.Bare(output.Text) } : output;
+            }
         }
         finally
         {
-            lock (gate)
-            {
-                running = false;
-                sending = false;
-            }
-
-            if (!completed)
-            {
-                Stop();
-            }
+            Finish();
         }
     }
 
     /// <inheritdoc />
     public async Task<bool> Steer(PromptInput input, CancellationToken cancellation = default)
     {
-        lock (gate)
+        if (await turn.Add(input.Id, work: input.Work, cancellation: cancellation) is not { } added)
         {
-            if (!running)
-            {
-                return false;
-            }
-
-            steering++;
+            return false;
         }
 
         try
         {
             using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             limit.CancelAfter(answer);
-            await connection.Request("session.send", Message(input, "immediate"), result => Sent(result, input.Id), limit.Token);
+            await connection.Request("session.send", Message(input, "immediate"), result => turn.Accept(added, Text(result, "messageId")), limit.Token);
             return true;
         }
-        catch (PromptSessionException)
+        catch (PromptException)
         {
             return false;
         }
@@ -192,9 +151,10 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
         }
         finally
         {
-            lock (gate)
+            // Input without a name cannot be seen to be recorded, so nothing waits for it.
+            if (added.Name is null)
             {
-                steering--;
+                turn.Drop(added);
             }
         }
     }
@@ -202,35 +162,42 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
     /// <inheritdoc />
     public async IAsyncEnumerable<PromptEngineEvent> Compact([EnumeratorCancellation] CancellationToken cancellation = default)
     {
-        bool completed = false;
+        turn.Begin();
+        report.Begin();
 
         try
         {
             await Open(null, cancellation);
-            connection.Drain();
 
-            lock (gate)
+            foreach (PromptEngineEvent output in connection.Drain().SelectMany(Server))
             {
-                compacting = true;
+                yield return output;
             }
+
+            compacting = true;
+            turn.Send(takesInput: false);
 
             // The answer comes when the summary has been written, which a large conversation takes a while for.
             Task<JsonElement> request = connection.Request("session.history.compact", new JsonObject { ["sessionId"] = session }, cancellation: cancellation);
             PromptFailure? failure = null;
-            PromptUsage used = new();
+
+            if (turn.Start())
+            {
+                await Interrupt(cancellation);
+            }
 
             while (true)
             {
                 using CancellationTokenSource reading = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                 Task<JsonElement?> next = connection.Next(reading.Token);
 
+                // The answer can be seen before what was reported ahead of it, which is still read.
                 if (await Task.WhenAny(next, request) == request)
                 {
                     await reading.CancelAsync();
-                    break;
                 }
 
-                if (await next is not { } message)
+                if (await Taken(next, cancellation) is not { } message)
                 {
                     break;
                 }
@@ -248,9 +215,16 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
                 {
                     yield return Retry(failure);
                 }
+                else if (type == "session.mcp_server_status_changed")
+                {
+                    foreach (PromptEngineEvent output in Server(message))
+                    {
+                        yield return output;
+                    }
+                }
                 else if (type == "session.compaction_complete" && data.TryGetProperty("compactionTokensUsed", out JsonElement tokens) && tokens.ValueKind == JsonValueKind.Object)
                 {
-                    used = used.Plus(Usage(tokens));
+                    report.Add(Usage(tokens));
                 }
             }
 
@@ -261,17 +235,12 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
             {
                 result = await request;
             }
-            catch (PromptSessionException exception)
+            catch (PromptException exception)
             {
-                refused = failure ?? exception.Failure;
+                refused = failure ?? (connection.IsClosed ? await Ended() : exception.Failure);
             }
 
-            completed = true;
-
-            if (used != new PromptUsage())
-            {
-                yield return Happened(new PromptUsageEvent { Usage = used });
-            }
+            turn.Complete();
 
             if (refused is null && result.ValueKind == JsonValueKind.Object && result.TryGetProperty("success", out JsonElement success) && success.ValueKind == JsonValueKind.False)
             {
@@ -280,25 +249,26 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
 
             if (refused is not null)
             {
-                yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = refused.Message, Failure = refused };
+                foreach (PromptEngineEvent output in report.Failed(refused))
+                {
+                    yield return output;
+                }
             }
             else
             {
+                if (report.Total != new PromptUsage())
+                {
+                    yield return PromptEngineEvent.Happened(new PromptUsageEvent { Usage = report.Total });
+                }
+
                 yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Session, Text = session! };
                 yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Finished };
             }
         }
         finally
         {
-            lock (gate)
-            {
-                compacting = false;
-            }
-
-            if (!completed)
-            {
-                Stop();
-            }
+            compacting = false;
+            Finish();
         }
     }
 
@@ -312,32 +282,23 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
 
         // There is none before the first prompt of a conversation.
         return result.TryGetProperty("contextInfo", out JsonElement info) && info.ValueKind == JsonValueKind.Object
-            ? new PromptContext { Tokens = Count(info, "totalTokens"), Limit = Count(info, "promptTokenLimit") }
-            : context ?? new PromptContext { Tokens = 0, Limit = 0 };
+            ? new PromptContext { Tokens = Count(info, "totalTokens"), Limit = Known(Count(info, "promptTokenLimit")) }
+            : context ?? new PromptContext { Tokens = 0 };
     }
 
     /// <inheritdoc />
     public async Task<bool> Interrupt(CancellationToken cancellation = default)
     {
-        bool compaction;
+        TurnInterrupt interrupt = turn.Interrupt();
 
-        lock (gate)
+        if (interrupt != TurnInterrupt.Now)
         {
-            if (sending)
-            {
-                abortWhenSent = true;
-                return true;
-            }
-
-            compaction = compacting;
-
-            if (!running && !compaction)
-            {
-                return false;
-            }
+            return interrupt == TurnInterrupt.Later;
         }
 
-        // The answer is not waited for: the turn ending is what counts.
+        bool compaction = compacting;
+
+        // The turn ending is what counts, so the answer is waited for only a moment.
         string method = compaction ? "session.history.abortManualCompaction" : "session.abort";
         JsonObject parameters = new() { ["sessionId"] = session };
 
@@ -362,47 +323,12 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
 
     /// <inheritdoc />
     public void Stop()
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(true);
-            }
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception)
-        {
-        }
-    }
+        => host.Stop();
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref disposed, 1) == 1)
-        {
-            return;
-        }
-
-        try
-        {
-            process.StandardInput.Close();
-        }
-        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
-        {
-        }
-
-        using CancellationTokenSource timeout = new(grace);
-
-        try
-        {
-            await process.WaitForExitAsync(timeout.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            Stop();
-        }
-
-        process.Dispose();
+        await host.DisposeAsync();
 
         if (start.IsEphemeral && session is not null)
         {
@@ -410,13 +336,24 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
         }
     }
 
+    // Copilot may still be busy with a turn that was left before its end.
+    private void Finish()
+    {
+        turn.End();
+
+        if (!turn.IsReusable)
+        {
+            Stop();
+        }
+    }
+
     private async IAsyncEnumerable<PromptEngineEvent> Consume([EnumeratorCancellation] CancellationToken cancellation = default)
     {
-        PromptUsage used = new();
         PromptFailure? failure = null;
         PromptFailure? error = null;
         int attempts = 0;
         bool aborted = false;
+        bool idle = false;
 
         while (true)
         {
@@ -426,7 +363,7 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
             using (CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
             {
                 // A turn that does not end after an error, or an input that never gets recorded, is not waited for.
-                if (error is not null)
+                if (error is not null || idle)
                 {
                     limit.CancelAfter(recovery);
                 }
@@ -442,24 +379,28 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
                 }
             }
 
+            if (message is null && waited && error is null)
+            {
+                ClearQueue();
+                turn.Complete();
+
+                foreach (PromptEngineEvent output in report.Finished())
+                {
+                    yield return output;
+                }
+
+                yield break;
+            }
+
             if (message is null)
             {
-                if (Spent(used) is { } before)
-                {
-                    yield return before;
-                }
+                PromptFailure cause = error ?? await Ended();
+                Stop();
+                turn.Complete();
 
-                if (!waited)
+                foreach (PromptEngineEvent output in report.Failed(cause))
                 {
-                    Stop();
-                }
-
-                PromptFailure cause = error ?? new PromptFailure { Kind = PromptFailureKind.Unknown, Message = await Ended() };
-                yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = cause.Message, Failure = cause };
-
-                if (waited)
-                {
-                    Stop();
+                    yield return output;
                 }
 
                 yield break;
@@ -471,23 +412,25 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
                 continue;
             }
 
+            idle = false;
+
             switch (type)
             {
                 case "permission.requested":
                     await Permit(data, cancellation);
                     break;
                 case "user.message":
-                    if (Recorded(data) is { } read)
+                    if (Text(data, "messageId") is { } recorded && turn.Record(recorded) is { } read)
                     {
                         yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Read, Text = read };
                     }
 
                     break;
                 case "assistant.message_delta" when Text(data, "deltaContent") is { } delta:
-                    yield return Happened(new PromptDeltaEvent { Text = delta });
+                    yield return PromptEngineEvent.Happened(new PromptDeltaEvent { Text = delta });
                     break;
                 case "assistant.reasoning_delta" when Text(data, "deltaContent") is { } thought:
-                    yield return Happened(new PromptThinkingEvent { Text = thought });
+                    yield return PromptEngineEvent.Happened(new PromptThinkingEvent { Text = thought });
                     break;
                 case "assistant.message":
                     (error, attempts) = (null, 0);
@@ -499,28 +442,35 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
 
                     break;
                 case "tool.execution_start":
-                    yield return Happened(engine.ToolCall(data));
+                    yield return PromptEngineEvent.Happened(engine.ToolCall(data));
                     break;
                 case "tool.execution_complete":
-                    yield return Happened(engine.ToolResult(data));
+                    yield return PromptEngineEvent.Happened(engine.ToolResult(data));
                     break;
                 case "assistant.usage":
-                    used = used.Plus(Usage(data));
+                    report.Add(Usage(data));
 
                     if (Quotas(data) is { } changed)
                     {
-                        yield return Happened(new PromptWindowsEvent { Windows = changed });
+                        yield return PromptEngineEvent.Happened(new PromptWindowsEvent { Windows = changed });
                     }
 
                     break;
                 case "session.usage_info":
-                    context = new PromptContext { Tokens = Count(data, "currentTokens"), Limit = Count(data, "tokenLimit") };
+                    context = new PromptContext { Tokens = Count(data, "currentTokens"), Limit = Known(Count(data, "tokenLimit")) };
+                    break;
+                case "session.mcp_server_status_changed":
+                    foreach (PromptEngineEvent output in Server(message.Value))
+                    {
+                        yield return output;
+                    }
+
                     break;
                 case "session.compaction_start":
-                    yield return Happened(new PromptNoticeEvent { Text = engine.Compacting });
+                    yield return PromptEngineEvent.Happened(new PromptNoticeEvent { Text = engine.Compacting });
                     break;
                 case "session.compaction_complete" when data.TryGetProperty("compactionTokensUsed", out JsonElement tokens) && tokens.ValueKind == JsonValueKind.Object:
-                    used = used.Plus(Usage(tokens));
+                    report.Add(Usage(tokens));
                     break;
                 case "model.call_failure":
                     failure = Failure(data);
@@ -532,15 +482,15 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
                 case "session.model_change" when Text(data, "cause") is { } cause && Text(data, "newModel") is { } other:
                     // The next prompt sets the chosen model again.
                     model = other;
-                    yield return Happened(new PromptModelChangedEvent { From = Text(data, "previousModel"), To = other, Reason = cause });
+                    yield return PromptEngineEvent.Happened(new PromptModelChangedEvent { From = Text(data, "previousModel"), To = other, Reason = cause });
                     break;
                 case "session.error":
                     error = Failure(data, failure);
 
                     // Input that waits would be run by the tool although the library takes the work for failed.
-                    if (Steered)
+                    if (turn.IsPromptUnread || turn.Waiting.Count > 0)
                     {
-                        _ = connection.Request("session.queue.clear", new JsonObject { ["sessionId"] = session }, cancellation: CancellationToken.None).ContinueWith(static task => task.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                        ClearQueue();
                     }
 
                     break;
@@ -551,24 +501,17 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
                     aborted |= data.TryGetProperty("aborted", out JsonElement stopped) && stopped.ValueKind == JsonValueKind.True;
 
                     // Input given as the turn ended starts another one, which belongs to this work.
-                    if (!aborted && error is null && Steered)
+                    if (!aborted && error is null && (turn.IsPromptUnread || !turn.Complete(true)))
                     {
+                        idle = true;
                         break;
                     }
 
-                    if (error is not null && !aborted)
-                    {
-                        if (Spent(used) is { } before)
-                        {
-                            yield return before;
-                        }
+                    turn.Complete();
 
-                        yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = error.Message, Failure = error };
-                    }
-                    else
+                    foreach (PromptEngineEvent output in error is not null && !aborted ? report.Failed(error) : report.Finished())
                     {
-                        yield return Happened(new PromptUsageEvent { Usage = used });
-                        yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Finished };
+                        yield return output;
                     }
 
                     yield break;
@@ -576,40 +519,23 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
         }
     }
 
-    private bool Steered
+    private async Task<JsonElement?> Taken(Task<JsonElement?> next, CancellationToken cancellation = default)
     {
-        get
+        try
         {
-            lock (gate)
-            {
-                return steering > 0 || sent.Count > 0;
-            }
+            return await next;
         }
-    }
-
-    private void Sent(JsonElement result, string? id)
-    {
-        if (Text(result, "messageId") is { } message)
-        {
-            lock (gate)
-            {
-                sent[message] = id;
-            }
-        }
-    }
-
-    private string? Recorded(JsonElement data)
-    {
-        if (Text(data, "messageId") is not { } message)
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
             return null;
         }
-
-        lock (gate)
-        {
-            return sent.Remove(message, out string? id) ? id : null;
-        }
     }
+
+    private IReadOnlyList<PromptEngineEvent> Server(JsonElement message)
+        => Event(message, out string type, out JsonElement data) && type == "session.mcp_server_status_changed" ? PromptEngineEvent.Server(Text(data, "serverName"), Text(data, "status"), Text(data, "error")) : [];
+
+    private void ClearQueue()
+        => _ = connection.Request("session.queue.clear", new JsonObject { ["sessionId"] = session }, cancellation: CancellationToken.None).ContinueWith(static task => task.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
 
     private JsonObject Message(PromptInput input, string mode)
     {
@@ -682,14 +608,15 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
 
             string id = session ?? engine.NewSessionId();
             parameters["sessionId"] = id;
+            conversation = id;
 
             try
             {
                 await Request(session is null ? "session.create" : "session.resume", parameters, cancellation: cancellation);
             }
-            catch (PromptSessionException exception) when (IsRunning)
+            catch (PromptException exception) when (IsRunning)
             {
-                throw await SignedOut(cancellation) ? new PromptSessionException(new PromptFailure { Kind = PromptFailureKind.Authentication, Message = exception.Message, IsRetryable = false }) : exception;
+                throw await SignedOut(cancellation) ? new PromptException(new PromptFailure { Kind = PromptFailureKind.Authentication, Message = exception.Message, IsRetryable = false }) : exception;
             }
 
             session = id;
@@ -708,7 +635,7 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
 
             opened = true;
         }
-        else if (wanted is not null && (wanted != model || level != effort))
+        else if (prompt is not null && wanted is not null && (wanted != model || level != effort))
         {
             await Request("session.model.switchTo", new JsonObject { ["sessionId"] = session, ["modelId"] = engine.Qualified(wanted), ["reasoningEffort"] = level }, cancellation: cancellation);
             (model, effort) = (wanted, level);
@@ -722,45 +649,36 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
             JsonElement status = await Request("auth.getStatus", [], cancellation: cancellation);
             return status.TryGetProperty("isAuthenticated", out JsonElement signed) && signed.ValueKind == JsonValueKind.False;
         }
-        catch (PromptSessionException)
+        catch (PromptException)
         {
             return false;
         }
     }
 
-    private async Task<JsonElement> Request(string method, JsonObject parameters, Action<JsonElement>? answered = null, CancellationToken cancellation = default)
+    private async Task<JsonElement> Request(string method, JsonObject parameters, CancellationToken cancellation = default)
     {
         using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         limit.CancelAfter(answer);
 
         try
         {
-            return await connection.Request(method, parameters, answered, limit.Token);
+            return await connection.Request(method, parameters, cancellation: limit.Token);
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            Stop();
-            throw new PromptSessionException("GitHub Copilot did not answer a request in time.");
+            throw new PromptException(host.Unanswered());
         }
-        catch (PromptSessionException) when (!IsRunning)
+        catch (PromptException) when (connection.IsClosed || !IsRunning)
         {
-            throw new PromptSessionException(await Ended());
+            throw new PromptException(await Ended());
         }
     }
 
-    private async Task<string> Ended()
+    private async Task<PromptFailure> Ended()
     {
-        string detail = string.Empty;
-
-        try
-        {
-            detail = (await errors.WaitAsync(recovery)).Trim();
-        }
-        catch (TimeoutException)
-        {
-        }
-
-        return detail.Length > 0 ? detail : "GitHub Copilot stopped.";
+        PromptFailure ended = await host.Ended();
+        Stop();
+        return ended;
     }
 
     private bool Event(JsonElement message, out string type, out JsonElement data)
@@ -778,12 +696,6 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
         return data.ValueKind == JsonValueKind.Object;
     }
 
-    private PromptEngineEvent Happened(PromptEvent happened)
-        => new() { Kind = PromptEngineEventKind.Event, Event = happened };
-
-    private PromptEngineEvent? Spent(PromptUsage used)
-        => used == new PromptUsage() ? null : Happened(new PromptUsageEvent { Usage = used });
-
     // A failed model call says how it failed, and the retry that follows only why it is made.
     private PromptEngineEvent Retry(PromptFailure? failure, int attempt = 1)
     {
@@ -794,7 +706,7 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
             cause = cause with { Kind = PromptFailureKind.Connection, IsRetryable = true };
         }
 
-        return Happened(new PromptRetryEvent { Attempt = attempt, Failure = cause });
+        return PromptEngineEvent.Happened(new PromptRetryEvent { Attempt = attempt, Failure = cause });
     }
 
     private PromptFailure Failure(JsonElement data, PromptFailure? call = null)
@@ -857,6 +769,9 @@ internal sealed class CopilotProcess(CopilotEngine engine, Process process, Prom
 
     private string? Text(JsonElement element, string name)
         => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } text ? text : null;
+
+    private long? Known(long size)
+        => size > 0 ? size : null;
 
     private long Count(JsonElement element, string name)
         => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long count) ? count : 0;

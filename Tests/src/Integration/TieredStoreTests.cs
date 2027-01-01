@@ -208,6 +208,19 @@ public sealed class TieredStoreTests : IAsyncLifetime
         Assert.Empty(Spilled("session"));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1000)]
+    public async Task AReplaceThatFails_KeepsTheOldContent(long memoryLimit)
+    {
+        IStore store = Pool(memoryLimit, fileLimit: 10).Create("session");
+        await store.WriteText("a.txt", "old");
+
+        await Assert.ThrowsAsync<IOException>(() => store.WriteText("a.txt", Text(20, 'x')));
+
+        Assert.Equal("old", await store.ReadText("a.txt"));
+    }
+
     [Fact]
     public async Task AWriteOfExactlyTheFileLimit_Succeeds()
     {

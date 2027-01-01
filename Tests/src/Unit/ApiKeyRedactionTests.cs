@@ -20,7 +20,7 @@ public sealed class ApiKeyRedactionTests
     [Fact]
     public void TheEnvironment_HidesItsKeysWhenPrintedButKeepsTheOtherMembers()
     {
-        string text = new PromptEnvironment { ClaudeApiKey = key, CodexApiKey = key, ClaudeCommand = "my-claude", ImageGeneration = new OpenAiImageSetup { ApiKey = key } }.ToString();
+        string text = new PromptEnvironment { ClaudeApiKey = key, CodexApiKey = key, ClaudeCommand = "my-claude", ImageGeneration = new OpenAiImageSetup { ApiKey = key }, ToolVariables = new Dictionary<string, string?> { ["FIRST"] = key }, CommandVariables = new Dictionary<string, string?> { ["SECOND"] = key } }.ToString();
 
         Assert.DoesNotContain(key, text, StringComparison.Ordinal);
         Assert.Contains("ClaudeApiKey = ***", text, StringComparison.Ordinal);

@@ -20,7 +20,7 @@ public sealed class PromptSessionUpgradeTests : IDisposable
     }
 
     private Prompter Subject()
-        => new(temp.Path) { Environment = new PromptEnvironment { ClaudeCommand = "/no/such/claude", ClaudeConfigFolder = temp.Combine("claude") } };
+        => new(temp.Path, environment: new PromptEnvironment { ClaudeCommand = "/no/such/claude", ClaudeConfigFolder = temp.Combine("claude") });
 
     [Fact]
     public async Task ASessionOfTheFirstLayout_IsListedAndLoadsWithWhatItStored()
@@ -60,6 +60,6 @@ public sealed class PromptSessionUpgradeTests : IDisposable
         await (await prompter.Create(new ClaudeSetup { WorkspacePath = temp.Combine("app") })).DisposeAsync();
 
         Assert.Empty(Directory.GetFiles(temp.Combine("Sessions"), "*.bak"));
-        Assert.Equal(6, JsonNode.Parse(await File.ReadAllTextAsync(Directory.GetFiles(temp.Combine("Sessions"), "*.json").Single()))!["version"]!.GetValue<int>());
+        Assert.Equal(7, JsonNode.Parse(await File.ReadAllTextAsync(Directory.GetFiles(temp.Combine("Sessions"), "*.json").Single()))!["version"]!.GetValue<int>());
     }
 }

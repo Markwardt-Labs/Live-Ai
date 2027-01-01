@@ -16,14 +16,16 @@ public sealed class PromptToolServiceTests
 
     public PromptToolServiceTests()
     {
-        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{id:N}"));
+        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => TestWorkspaces.Of(id));
+        store.SetupGet(mock => mock.Locks).Returns(new PromptSessionLocks(null));
+        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions([], true));
         engine.SetupGet(mock => mock.Identifier).Returns("Fake");
         engine.Setup(mock => mock.HasSession("abc")).Returns(true);
     }
 
     private PromptToolService Subject()
     {
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback<PromptSessionLink, CancellationToken>((record, _) => folders.Add(record.WorkingFolder)).Returns(Task.CompletedTask);
         return new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object);
     }
@@ -36,29 +38,10 @@ public sealed class PromptToolServiceTests
     }
 
     [Fact]
-    public async Task List_DescribesTheStoredSessionsOfItsOwnEngineOnly()
-    {
-        Guid mine = Guid.NewGuid();
-        DateTimeOffset created = new(2026, 5, 1, 0, 0, 0, TimeSpan.Zero);
-        engine.SetupGet(mock => mock.Provider).Returns(PromptProvider.Codex);
-        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(
-        [
-            new PromptSessionLink { Id = mine, LastLoaded = created, Provider = PromptProvider.Codex, WorkingFolder = "/project", WorkspacePath = "/project", AiSessionId = "abc" },
-            new PromptSessionLink { LastLoaded = TestModels.Loaded, Id = Guid.NewGuid(), Provider = PromptProvider.Local, WorkingFolder = "/w" },
-            new PromptSessionLink { LastLoaded = TestModels.Loaded, Id = Guid.NewGuid(), Provider = PromptProvider.Codex, WorkingFolder = "/w" }
-        ]);
-
-        IReadOnlyList<PromptSessionInfo> sessions = await Subject().List();
-
-        Assert.Equal(2, sessions.Count);
-        Assert.Equal(new PromptSessionInfo { Id = mine.ToString("N"), Provider = PromptProvider.Codex, LastLoaded = created, WorkspacePath = "/project" }, sessions[0]);
-    }
-
-    [Fact]
     public async Task Create_RecordsWhenTheSessionWasMadeOnTheClockOfTheProvider()
     {
         ManualTime clock = new();
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback<PromptSessionLink, CancellationToken>((record, _) => folders.Add(record.WorkingFolder)).Returns(Task.CompletedTask);
 
         await new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object, clock).Create(TestModels.Options);
@@ -75,7 +58,7 @@ public sealed class PromptToolServiceTests
         Assert.Same(session.Object, created);
         Func<PromptSessionLink, bool> expected = record => record.Id != Guid.Empty && record.Provider == PromptProvider.Claude && record.AiSessionId == null && record.ForkedFrom == null;
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(record => expected(record)), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(record => expected(record)), It.IsAny<IPromptToolService>(), engine.Object, "key"), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(record => expected(record)), It.IsAny<IPromptToolService>(), engine.Object, "key", It.IsAny<IPromptSessionLock?>()), Times.Once);
         Directory.Delete(folders.Single());
     }
 
@@ -88,14 +71,14 @@ public sealed class PromptToolServiceTests
 
         Func<PromptSessionLink, bool> expected = link => link.WorkingFolder == workspace.Path && link.WorkspacePath == workspace.Path;
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => expected(link)), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(link => expected(link)), It.IsAny<IPromptToolService>(), engine.Object, null), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(link => expected(link)), It.IsAny<IPromptToolService>(), engine.Object, null, It.IsAny<IPromptSessionLock?>()), Times.Once);
         Assert.Equal([workspace.Path], folders);
     }
 
     [Fact]
     public async Task Create_WithAWorkspacePathThatDoesNotExist_ThrowsAndStoresNothing()
     {
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => Subject().Create(new PromptToolServiceOptions { WorkspacePath = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}") }));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => Subject().Create(new PromptToolServiceOptions { WorkspacePath = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}") }));
 
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -110,11 +93,17 @@ public sealed class PromptToolServiceTests
     }
 
     [Fact]
-    public async Task Load_WithAWorkspacePath_IsRefusedBecauseTheWorkspaceIsStoredWithTheSession()
+    public async Task Load_WithAWorkspacePath_TakesTheSessionThereAndRefusesOneThatIsMissing()
     {
-        await Assert.ThrowsAsync<ArgumentException>(() => Subject().Load(Guid.NewGuid().ToString("N"), new PromptToolServiceOptions { WorkspacePath = "/somewhere" }));
+        using TempFolder temp = new();
+        PromptSessionLink record = Stored();
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => Subject().Load(record.Id.ToString("N"), new PromptToolServiceOptions { WorkspacePath = temp.Combine("missing") }));
+        store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
 
-        store.Verify(mock => mock.Find(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        await Subject().Load(record.Id.ToString("N"), new PromptToolServiceOptions { WorkspacePath = temp.Path });
+
+        engine.Verify(mock => mock.MoveSession("abc", temp.Path, It.IsAny<CancellationToken>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == record.Id && opened.WorkspacePath == temp.Path && opened.WorkingFolder == temp.Path), It.IsAny<IPromptToolService>(), engine.Object, null, It.IsAny<IPromptSessionLock?>()), Times.Once);
     }
 
     [Fact]
@@ -127,7 +116,7 @@ public sealed class PromptToolServiceTests
         await Subject().Load(record.Id.ToString("N"));
 
         Assert.False(Directory.Exists(folder));
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == record.Id), It.IsAny<IPromptToolService>(), engine.Object, null), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == record.Id), It.IsAny<IPromptToolService>(), engine.Object, null, It.IsAny<IPromptSessionLock?>()), Times.Once);
     }
 
     [Fact]
@@ -136,12 +125,12 @@ public sealed class PromptToolServiceTests
         ManualTime clock = new();
         PromptSessionLink record = Stored() with { LastLoaded = clock.GetUtcNow().AddDays(-3) };
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
 
         await new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object, clock).Load(record.Id.ToString("N"));
 
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == record.Id && saved.LastLoaded == clock.GetUtcNow()), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.LastLoaded == clock.GetUtcNow()), It.IsAny<IPromptToolService>(), engine.Object, null), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.LastLoaded == clock.GetUtcNow()), It.IsAny<IPromptToolService>(), engine.Object, null, It.IsAny<IPromptSessionLock?>()), Times.Once);
     }
 
     [Fact]
@@ -149,9 +138,9 @@ public sealed class PromptToolServiceTests
     {
         PromptSessionLink record = Stored();
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Throws(new DirectoryNotFoundException("gone"));
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Throws(PromptException.NoWorkspace("gone"));
 
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object).Load(record.Id.ToString("N")));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object).Load(record.Id.ToString("N")));
 
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -162,7 +151,7 @@ public sealed class PromptToolServiceTests
         PromptSessionLink record = Stored();
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).ThrowsAsync(new UnauthorizedAccessException("read only"));
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
 
         IPromptSession loaded = await new PromptToolService(engine.Object, store.Object, opener.Object, runner.Object).Load(record.Id.ToString("N"));
 
@@ -172,7 +161,7 @@ public sealed class PromptToolServiceTests
     [Fact]
     public async Task Delete_NeverRemovesAWorkspaceFolderTheCallerGave()
     {
-        string folder = Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{Guid.NewGuid():N}");
+        string folder = TestWorkspaces.Of(Guid.NewGuid());
         Directory.CreateDirectory(folder);
         PromptSessionLink record = Stored() with { WorkingFolder = folder, WorkspacePath = folder };
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
@@ -227,7 +216,7 @@ public sealed class PromptToolServiceTests
     {
         using TempFolder target = new();
         using TempFolder given = new();
-        string made = Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{Guid.NewGuid():N}");
+        string made = TestWorkspaces.Of(Guid.NewGuid());
         Directory.CreateDirectory(made);
         PromptSessionLink automatic = Stored() with { WorkingFolder = made, WorkspacePath = null };
         PromptSessionLink chosen = Stored() with { WorkingFolder = given.Path, WorkspacePath = given.Path };
@@ -247,7 +236,7 @@ public sealed class PromptToolServiceTests
     {
         PromptSessionLink record = Stored();
 
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => Subject().Move(record.Id.ToString("N"), Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{Guid.NewGuid():N}")));
+        await PromptAssert.Fails(PromptFailureKind.WorkspaceMissing, () => Subject().Move(record.Id.ToString("N"), TestWorkspaces.Of(Guid.NewGuid())));
 
         engine.Verify(mock => mock.MoveSession(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -258,9 +247,9 @@ public sealed class PromptToolServiceTests
     {
         using TempFolder target = new();
         PromptSessionLink record = Stored();
-        engine.Setup(mock => mock.MoveSession("abc", target.Path, It.IsAny<CancellationToken>())).ThrowsAsync(new PromptSessionException("The Claude Code session abc to move was not found."));
+        engine.Setup(mock => mock.MoveSession("abc", target.Path, It.IsAny<CancellationToken>())).ThrowsAsync(new PromptException("The Claude Code session abc to move was not found."));
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => Subject().Move(record.Id.ToString("N"), target.Path));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Move(record.Id.ToString("N"), target.Path));
 
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -272,8 +261,8 @@ public sealed class PromptToolServiceTests
         PromptSessionLink other = Stored() with { Provider = PromptProvider.Codex };
         store.Setup(mock => mock.Find(other.Id, It.IsAny<CancellationToken>())).ReturnsAsync(other);
 
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Move(Guid.NewGuid().ToString("N"), target.Path));
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Move("not a guid", target.Path));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Move(Guid.NewGuid().ToString("N"), target.Path));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Move("not a guid", target.Path));
         await Assert.ThrowsAsync<ArgumentException>(() => Subject().Move(other.Id.ToString("N"), target.Path));
     }
 
@@ -310,14 +299,13 @@ public sealed class PromptToolServiceTests
     }
 
     [Fact]
-    public async Task Create_MakesTheFolderTheToolsRunInInTheSystemTempFolderNamedAfterTheSession()
+    public async Task Create_MakesTheFolderOfTheStoreThatTheToolsRunIn()
     {
         await Subject().Create(TestModels.Options);
 
         string folder = folders.Single();
         Assert.True(Directory.Exists(folder));
-        Assert.Equal(Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar), Path.GetDirectoryName(folder));
-        Assert.Matches("^markwardt\\.liveai-[0-9a-f]{32}$", Path.GetFileName(folder));
+        Assert.Equal(TestWorkspaces.Of(Guid.Parse(Path.GetFileName(folder))), folder);
         Assert.Empty(Directory.GetFileSystemEntries(folder));
         Directory.Delete(folder);
     }
@@ -330,7 +318,7 @@ public sealed class PromptToolServiceTests
         IPromptSession loaded = await Subject().Load(record.Id.ToString("N"), new PromptToolServiceOptions { ApiKey = "key" });
 
         Assert.Same(session.Object, loaded);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == record.Id), It.IsAny<IPromptToolService>(), engine.Object, "key"), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == record.Id), It.IsAny<IPromptToolService>(), engine.Object, "key", It.IsAny<IPromptSessionLock?>()), Times.Once);
     }
 
     [Fact]
@@ -339,9 +327,9 @@ public sealed class PromptToolServiceTests
         string id = Guid.NewGuid().ToString("N");
         store.Setup(mock => mock.Find(Guid.Parse(id), It.IsAny<CancellationToken>())).ReturnsAsync((PromptSessionLink?)null);
 
-        PromptSessionNotFoundException exception = await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Load(id));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => Subject().Load(id));
 
-        Assert.Equal(id, exception.Id);
+        Assert.Equal("session_missing", exception.Failure.Code);
     }
 
     [Theory]
@@ -349,9 +337,9 @@ public sealed class PromptToolServiceTests
     [InlineData("not-a-guid")]
     public async Task Load_ForAnIdentifierThatIsNotAGuid_ThrowsWithoutReadingTheStore(string id)
     {
-        PromptSessionNotFoundException exception = await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Load(id));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => Subject().Load(id));
 
-        Assert.Equal(id, exception.Id);
+        Assert.Equal("session_missing", exception.Failure.Code);
         store.Verify(mock => mock.Find(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -361,11 +349,11 @@ public sealed class PromptToolServiceTests
         PromptSessionLink record = Stored();
         engine.Setup(mock => mock.HasSession("abc")).Returns(false);
 
-        PromptSessionNotFoundException exception = await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Load(record.Id.ToString("N")));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => Subject().Load(record.Id.ToString("N")));
 
-        Assert.Equal(record.Id.ToString("N"), exception.Id);
+        Assert.Equal((PromptFailureKind.NotFound, "conversation_missing"), (exception.Failure.Kind, exception.Failure.Code));
         store.Verify(mock => mock.Delete(It.IsAny<Guid>()), Times.Never);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>()), Times.Never);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>()), Times.Never);
     }
 
     [Fact]
@@ -397,7 +385,7 @@ public sealed class PromptToolServiceTests
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
         engine.Setup(mock => mock.HasSession("origin")).Returns(false);
 
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Load(record.Id.ToString("N")));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Load(record.Id.ToString("N")));
 
         store.Verify(mock => mock.Delete(It.IsAny<Guid>()), Times.Never);
         engine.Setup(mock => mock.HasSession("origin")).Returns(true);
@@ -408,7 +396,7 @@ public sealed class PromptToolServiceTests
     public async Task Delete_RemovesTheProvidersConversationTheAutomaticWorkspaceAndTheLink()
     {
         PromptSessionLink created = Stored();
-        string folder = Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{created.Id:N}");
+        string folder = TestWorkspaces.Of(created.Id);
         Directory.CreateDirectory(folder);
         PromptSessionLink record = created with { WorkingFolder = folder };
         store.Setup(mock => mock.Find(record.Id, It.IsAny<CancellationToken>())).ReturnsAsync(record);
@@ -465,7 +453,7 @@ public sealed class PromptToolServiceTests
         PromptSessionLink record = Stored();
         engine.Setup(mock => mock.DeleteSession("abc", It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("locked"));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => Subject().Delete(record.Id.ToString("N")));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => Subject().Delete(record.Id.ToString("N")));
 
         Assert.Contains("locked", exception.Message);
         store.Verify(mock => mock.Delete(It.IsAny<Guid>()), Times.Never);
@@ -483,7 +471,7 @@ public sealed class PromptToolServiceTests
         Assert.Contains("Local", load.Message);
         store.Verify(mock => mock.Delete(It.IsAny<Guid>()), Times.Never);
         engine.Verify(mock => mock.DeleteSession(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>()), Times.Never);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>()), Times.Never);
     }
 
     [Fact]
@@ -551,7 +539,7 @@ public sealed class PromptToolServiceTests
     {
         engine.Setup(mock => mock.GetModels(It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => Subject().Select(PromptCapability.Fast, PromptEffort.Low));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => Subject().Select(PromptCapability.Fast, PromptEffort.Low));
 
         Assert.Contains("Check that it is installed and signed in", exception.Message);
     }

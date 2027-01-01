@@ -92,9 +92,23 @@ public sealed class OpenAiImageGeneratorTests
     {
         answer = _ => Json("""{"error":{"message":"Your request was rejected by the safety system.","type":"invalid_request_error"}}""", HttpStatusCode.BadRequest);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.InvalidRequest, () => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
 
         Assert.Equal("Your request was rejected by the safety system.", exception.Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests, "rate_limit_exceeded", PromptFailureKind.RateLimit, true)]
+    [InlineData(HttpStatusCode.TooManyRequests, "insufficient_quota", PromptFailureKind.UsageLimit, false)]
+    [InlineData(HttpStatusCode.BadRequest, "moderation_blocked", PromptFailureKind.Refused, false)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, "server_overloaded", PromptFailureKind.Overloaded, true)]
+    public async Task Generate_TellsWhatKindOfErrorTheServiceGives(HttpStatusCode status, string code, PromptFailureKind kind, bool isRetryable)
+    {
+        answer = _ => Json($$$"""{"error":{"message":"no","code":"{{{code}}}"}}""", status);
+
+        PromptException exception = await PromptAssert.Fails(kind, () => Generator().Generate(new PromptImageRequest { Prompt = "x" }), code);
+
+        Assert.Equal(isRetryable, exception.Failure.IsRetryable);
     }
 
     [Fact]
@@ -102,7 +116,7 @@ public sealed class OpenAiImageGeneratorTests
     {
         answer = _ => Json("""{"error":{"message":"Incorrect API key provided: sk-secret-123."}}""", HttpStatusCode.Unauthorized);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Generator("sk-secret-123").Generate(new PromptImageRequest { Prompt = "x" }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Authentication, () => Generator("sk-secret-123").Generate(new PromptImageRequest { Prompt = "x" }));
 
         Assert.DoesNotContain("sk-secret-123", exception.Message, StringComparison.Ordinal);
     }
@@ -114,7 +128,7 @@ public sealed class OpenAiImageGeneratorTests
     {
         answer = _ => Json(body, HttpStatusCode.InternalServerError);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Unknown, () => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
 
         Assert.Contains("500", exception.Message, StringComparison.Ordinal);
     }
@@ -128,7 +142,7 @@ public sealed class OpenAiImageGeneratorTests
     {
         answer = _ => Json(body);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Unknown, () => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
 
         Assert.Contains("without any image", exception.Message, StringComparison.Ordinal);
     }
@@ -138,7 +152,7 @@ public sealed class OpenAiImageGeneratorTests
     {
         answer = _ => throw new HttpRequestException("no route");
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Connection, () => Generator().Generate(new PromptImageRequest { Prompt = "x" }));
 
         Assert.Contains("no route", exception.Message, StringComparison.Ordinal);
     }

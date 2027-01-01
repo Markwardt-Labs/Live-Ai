@@ -53,7 +53,16 @@ internal sealed class GuardedList<T>(object gate, Action<T, IReadOnlyList<T>> ch
 
     /// <inheritdoc />
     public void Add(T item)
-        => Insert(Count, item);
+    {
+        lock (gate)
+        {
+            begin();
+            check(item, items);
+            items.Add(item);
+        }
+
+        changed();
+    }
 
     /// <inheritdoc />
     public void Insert(int index, T item)
@@ -97,6 +106,20 @@ internal sealed class GuardedList<T>(object gate, Action<T, IReadOnlyList<T>> ch
         }
 
         changed();
+    }
+
+    /// <summary>
+    /// Replaces all the items at once without checking them or reporting a change, for a caller that does both itself.
+    /// </summary>
+    /// <param name="replacements">The new items.</param>
+    public void Replace(IEnumerable<T> replacements)
+    {
+        lock (gate)
+        {
+            begin();
+            items.Clear();
+            items.AddRange(replacements);
+        }
     }
 
     /// <inheritdoc />

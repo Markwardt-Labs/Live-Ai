@@ -8,22 +8,16 @@ public sealed class FileToolReachTests
 
     private readonly MemoryStore workspace = new();
 
-    private readonly List<string> shown = [];
-
     private async Task<IReadOnlyList<PromptTool>> Tools(bool hasWorkspace)
     {
-        await cache.WriteText("in-cache.png", "x");
-        await workspace.WriteText("in-workspace.png", "x");
+        await cache.WriteText("in-cache.png", "GIF89a");
+        await workspace.WriteText("in-workspace.png", "GIF89a");
         MountedStore store = new(hasWorkspace ? workspace : null, new Dictionary<string, IStore> { [library.SessionName] = cache });
-        return [.. library.Create(store), library.CreateImage(store, (path, _, _) =>
-        {
-            shown.Add(path);
-            return Task.CompletedTask;
-        })];
+        return [.. library.Create(store), library.CreateImage(store)];
     }
 
     private async Task<string> Run(IReadOnlyList<PromptTool> tools, string name, string path)
-        => await tools.Single(tool => tool.Name == name).Handler(JsonDocument.Parse($$"""{"path":"{{path}}"}""").RootElement, CancellationToken.None);
+        => await tools.Single(tool => tool.Name == name).Run(JsonDocument.Parse($$"""{"path":"{{path}}"}""").RootElement, CancellationToken.None);
 
     [Theory]
     [InlineData("read_file")]
@@ -32,13 +26,11 @@ public sealed class FileToolReachTests
     {
         foreach (bool hasWorkspace in new[] { true, false })
         {
-            shown.Clear();
             IReadOnlyList<PromptTool> tools = await Tools(hasWorkspace);
 
             string answer = await Run(tools, tool, ".liveai-session/in-cache.png");
 
             Assert.False(string.IsNullOrEmpty(answer));
-            Assert.Equal(tool == "view_image" ? [".liveai-session/in-cache.png"] : [], shown);
         }
     }
 

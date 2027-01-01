@@ -16,9 +16,11 @@ public sealed class PrompterTests
 
     public PrompterTests()
     {
-        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => Path.Combine(Path.GetTempPath(), $"markwardt.liveai-{id:N}"));
+        store.Setup(mock => mock.GetWorkspaceFolder(It.IsAny<Guid>())).Returns((Guid id) => TestWorkspaces.Of(id));
+        store.SetupGet(mock => mock.Locks).Returns(new PromptSessionLocks(null));
+        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions([], true));
         store.Setup(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>())).Callback<PromptSessionLink, CancellationToken>((link, _) => folders.Add(link.WorkingFolder)).Returns(Task.CompletedTask);
-        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>())).Returns(session.Object);
+        opener.Setup(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>())).Returns(session.Object);
     }
 
     private Prompter Subject(PromptProvider provider = PromptProvider.Claude)
@@ -58,7 +60,7 @@ public sealed class PrompterTests
         Assert.Same(session.Object, created);
         Assert.Equal([options], asked);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Setup == options && link.Provider == PromptProvider.Claude && link.WorkspacePath == workspace.Path), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "key"), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
     }
 
     [Fact]
@@ -68,10 +70,10 @@ public sealed class PrompterTests
         Prompter prompter = Subject();
 
         await prompter.Create(new CodexSetup { ApiKey = "codex-key" });
-        await prompter.Create(new LocalSetup { Overrides = new PromptServerSettings { Models = PromptCapabilityModels.All("gemma4:26b") }, WorkspacePath = workspace.Path });
+        await prompter.Create(new LocalSetup { Models = PromptCapabilityModels.All("gemma4:26b"), WorkspacePath = workspace.Path });
 
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "codex-key"), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(link => link.WorkspacePath == workspace.Path), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "codex-key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(link => link.WorkspacePath == workspace.Path), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
         foreach (string folder in folders.Where(folder => folder != workspace.Path))
         {
             Directory.Delete(folder);
@@ -81,29 +83,29 @@ public sealed class PrompterTests
     [Fact]
     public async Task Create_WithSetupOfAKindTheLibraryDoesNotKnow_IsRefused()
     {
-        await Assert.ThrowsAsync<ArgumentException>(() => Subject().Create(new UnknownOptions()));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => Subject().Create(new UnknownOptions()));
         await Assert.ThrowsAsync<ArgumentNullException>(() => Subject().Create(null!));
 
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
-    public async Task Create_ReusesTheEngineForTheSameToolAndMakesAnotherWhenTheEnvironmentOrTheOverridesOfTheSessionChangeIt()
+    public async Task Create_ReusesTheEngineForTheSameToolAndMakesAnotherWhenTheEnvironmentOrTheSetupChangesIt()
     {
         Prompter prompter = Subject();
 
         await prompter.Create(new ClaudeSetup { ApiKey = "a" });
         await prompter.Create(new ClaudeSetup { ApiKey = "b" });
-        prompter.Environment = new PromptEnvironment { ClaudeCommand = "other-claude" };
+        prompter.Reconfigure(new PromptEnvironment { ClaudeCommand = "other-claude" });
         await prompter.Create(new ClaudeSetup());
-        prompter.Environment = new PromptEnvironment { ClaudeConfigFolder = "/config", LocalSettings = new PromptServerSettings { Models = PromptCapabilityModels.All("a") } };
+        prompter.Reconfigure(new PromptEnvironment { ClaudeConfigFolder = "/config" });
         await prompter.Create(new ClaudeSetup());
-        await prompter.Create(new LocalSetup());
-        await prompter.Create(new LocalSetup());
-        await prompter.Create(new LocalSetup { Overrides = new PromptServerSettings { Models = new PromptCapabilityModels { Fast = "a", Balanced = "a", Strong = "a", Max = "b" } } });
-        await prompter.Create(new LocalSetup { Overrides = new PromptServerSettings { Contexts = PromptCapabilityContexts.All(4096) } });
-        await prompter.Create(new LocalSetup { Overrides = new PromptServerSettings { Contexts = new PromptCapabilityContexts { Max = 4096 } } });
-        await prompter.Create(new LocalSetup { Overrides = new PromptServerSettings { Server = new Uri("http://box:11434/v1") } });
+        await prompter.Create(new LocalSetup { Model = "a" });
+        await prompter.Create(new LocalSetup { Models = PromptCapabilityModels.All("a"), Server = LocalSetup.DefaultServer });
+        await prompter.Create(new LocalSetup { Models = new PromptCapabilityModels { Fast = "a", Balanced = "a", Strong = "a", Max = "b" } });
+        await prompter.Create(new LocalSetup { Model = "a", Contexts = PromptCapabilityContexts.All(4096) });
+        await prompter.Create(new LocalSetup { Model = "a", Contexts = new PromptCapabilityContexts { Max = 4096 } });
+        await prompter.Create(new LocalSetup { Model = "a", Server = new Uri("http://box:11434/v1") });
 
         Assert.Equal(8, asked.Count);
         foreach (string folder in folders)
@@ -113,20 +115,20 @@ public sealed class PrompterTests
     }
 
     [Fact]
-    public async Task Create_UsesTheKeyOfTheEnvironmentUnlessTheSetupHasItsOwnAndStoresTheKeyItUsed()
+    public async Task Create_UsesTheKeyOfTheEnvironmentUnlessTheSetupHasItsOwnAndStoresOnlyThatItDid()
     {
         Prompter prompter = Subject();
-        prompter.Environment = new PromptEnvironment { ClaudeApiKey = "claude-env", CodexApiKey = "codex-env" };
+        prompter.Reconfigure(new PromptEnvironment { ClaudeApiKey = "claude-env", CodexApiKey = "codex-env" });
 
         await prompter.Create(new ClaudeSetup());
         await prompter.Create(new ClaudeSetup { ApiKey = "own" });
         await prompter.Create(new CodexSetup());
 
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "claude-env"), Times.Once);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "own"), Times.Once);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "codex-env"), Times.Once);
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => new ClaudeSetup { ApiKey = "claude-env" }.Equals(link.Setup)), It.IsAny<CancellationToken>()), Times.Once);
-        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => new CodexSetup { ApiKey = "codex-env" }.Equals(link.Setup)), It.IsAny<CancellationToken>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "claude-env", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "own", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "codex-env", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => new ClaudeSetup().Equals(link.Setup) && link.FromEnvironment == PromptEnvironmentParts.ApiKey), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => new CodexSetup().Equals(link.Setup) && link.FromEnvironment == PromptEnvironmentParts.ApiKey), It.IsAny<CancellationToken>()), Times.Once);
         foreach (string folder in folders)
         {
             Directory.Delete(folder);
@@ -137,15 +139,15 @@ public sealed class PrompterTests
     public async Task Load_UsesTheKeyTheSessionWasCreatedWithEvenWhenTheEnvironmentHasAnother()
     {
         Prompter prompter = Subject();
-        prompter.Environment = new PromptEnvironment { ClaudeApiKey = "claude-env" };
+        prompter.Reconfigure(new PromptEnvironment { ClaudeApiKey = "claude-env" });
         PromptSessionLink withKey = Stored(new ClaudeSetup { ApiKey = "stored" });
         PromptSessionLink without = Stored(new ClaudeSetup());
 
         await prompter.Load(withKey.Id.ToString("N"));
         await prompter.Load(without.Id.ToString("N"));
 
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == withKey.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "stored"), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == without.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == withKey.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "stored", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == without.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
     }
 
     [Fact]
@@ -155,7 +157,7 @@ public sealed class PrompterTests
         engine.SetupGet(mock => mock.Identifier).Returns("Claude Code");
         engine.Setup(mock => mock.CreateTestStart("claude-env", It.IsAny<CancellationToken>())).ReturnsAsync(new ProcessStartInfo("tool"));
         runner.Setup(mock => mock.Run(engine.Object, It.IsAny<ProcessStartInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(Finished());
-        Prompter prompter = new(store.Object, opener.Object, runner.Object, TimeProvider.System, _ => engine.Object) { Environment = new PromptEnvironment { ClaudeApiKey = "claude-env" } };
+        Prompter prompter = new(store.Object, opener.Object, runner.Object, TimeProvider.System, _ => engine.Object, new PromptEnvironment { ClaudeApiKey = "claude-env" });
 
         PromptTestResult result = await prompter.Test(new ClaudeSetup());
 
@@ -167,57 +169,55 @@ public sealed class PrompterTests
     {
         Prompter prompter = Subject();
 
-        Assert.Equal(("claude", null, "codex", null, "opencode", new PromptServerSettings { Server = PromptServerSettings.DefaultServer }), (prompter.Environment.ClaudeCommand, prompter.Environment.ClaudeConfigFolder, prompter.Environment.CodexCommand, prompter.Environment.CodexConfigFolder, prompter.Environment.LocalCommand, prompter.Environment.LocalSettings));
+        Assert.Equal(("claude", null, "codex", null, "opencode"), (prompter.Environment.ClaudeCommand, prompter.Environment.ClaudeConfigFolder, prompter.Environment.CodexCommand, prompter.Environment.CodexConfigFolder, prompter.Environment.LocalCommand));
         Assert.Null(prompter.Environment.ImageGeneration);
         Assert.Equal((null, null), (prompter.Environment.ClaudeApiKey, prompter.Environment.CodexApiKey));
-        Assert.Equal((PromptCapability.Balanced, PromptEffort.High, false, false, false, false, null), (prompter.Environment.Capability, prompter.Environment.Effort, prompter.Environment.IsShellAllowed, prompter.Environment.IsSystemAccessAllowed, prompter.Environment.IsWebAllowed, prompter.Environment.IsImageGenerationAllowed, prompter.Environment.Instructions));
-        Assert.Throws<ArgumentNullException>(() => prompter.Environment = null!);
+        Assert.Throws<ArgumentNullException>(() => prompter.Reconfigure(null!));
     }
 
     [Fact]
-    public async Task Create_StartsTheConfigurationOfTheSessionWithTheConfigurationOfTheEnvironment()
+    public async Task Create_StartsTheConfigurationOfTheSessionWithTheOptions()
     {
         Prompter prompter = Subject();
-        prompter.Environment = new PromptEnvironment { Capability = PromptCapability.Max, Effort = PromptEffort.Low, IsShellAllowed = true, IsSystemAccessAllowed = true, IsWebAllowed = true, Instructions = "Be brief.", IsImageGenerationAllowed = true };
 
-        await prompter.Create(new ClaudeSetup());
+        await prompter.Create(new ClaudeSetup(), new PromptSessionOptions { Model = PromptCapability.Max, Effort = PromptEffort.Low, IsShellAllowed = true, IsSystemAccessAllowed = true, IsWebAllowed = true, Instructions = "Be brief.", IsImageGenerationAllowed = true });
 
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(link => link.Capability == PromptCapability.Max && link.Effort == PromptEffort.Low && link.IsShellAllowed && link.IsSystemAccessAllowed && link.IsWebAllowed && link.Instructions == "Be brief." && link.IsImageGenerationAllowed), It.IsAny<CancellationToken>()), Times.Once);
         Clean();
     }
 
     [Fact]
-    public async Task Create_UsesTheConfigurationTheEnvironmentHasAtTheTimeAndLoadKeepsWhatTheSessionWasLeftWith()
+    public async Task Create_UsesItsOwnOptionsAndLoadKeepsWhatTheSessionWasLeftWithUnlessItIsGivenSomethingElse()
     {
         Prompter prompter = Subject();
         await prompter.Create(new ClaudeSetup());
-        prompter.Environment = new PromptEnvironment { Capability = PromptCapability.Strong, IsSystemAccessAllowed = true };
-        await prompter.Create(new ClaudeSetup());
+        await prompter.Create(new ClaudeSetup(), new PromptSessionOptions { Model = PromptCapability.Strong, IsSystemAccessAllowed = true });
         PromptSessionLink link = Stored(new ClaudeSetup());
+        PromptSessionLink changed = Stored(new ClaudeSetup());
 
         await prompter.Load(link.Id.ToString("N"));
+        await prompter.Load(changed.Id.ToString("N"), new PromptSessionOptions { Model = PromptCapability.Fast });
 
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Capability == PromptCapability.Balanced && !saved.IsSystemAccessAllowed && saved.WorkingFolder != AppContext.BaseDirectory), It.IsAny<CancellationToken>()), Times.Once);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Capability == PromptCapability.Strong && saved.IsSystemAccessAllowed && saved.WorkingFolder != AppContext.BaseDirectory), It.IsAny<CancellationToken>()), Times.Once);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == link.Id && saved.Capability == PromptCapability.Balanced && !saved.IsSystemAccessAllowed), It.IsAny<CancellationToken>()), Times.Once);
+        store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == changed.Id && saved.Capability == PromptCapability.Fast), It.IsAny<CancellationToken>()), Times.Once);
         Clean();
     }
 
     [Fact]
-    public async Task Create_RefusesACapabilityOrAnEffortOfTheEnvironmentThatIsNotDefinedAndStoresNothing()
+    public async Task Create_RefusesOptionsThatAreNotAllowedAndStoresNothing()
     {
-        Prompter prompter = Subject();
+        PromptSessionOptions options = new() { Delegation = (PromptDelegation)99 };
+        opener.Setup(mock => mock.Check(options, null)).Throws<ArgumentOutOfRangeException>();
 
-        prompter.Environment = new PromptEnvironment { Capability = (PromptCapability)99 };
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Create(new ClaudeSetup()));
-        prompter.Environment = new PromptEnvironment { Effort = (PromptEffort)99 };
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Create(new ClaudeSetup()));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => Subject().Create(new ClaudeSetup(), options));
 
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
-    public async Task Create_WithoutConfigurationOnTheEnvironment_StartsWithTheUsualConfiguration()
+    public async Task Create_WithoutOptions_StartsWithTheUsualConfiguration()
     {
         await Subject().Create(new CodexSetup());
 
@@ -233,20 +233,19 @@ public sealed class PrompterTests
     {
         Prompter prompter = Subject();
         PromptImageSetup invalid = new OpenAiImageSetup { ApiKey = " " };
-        prompter.Environment = new PromptEnvironment { IsImageGenerationAllowed = true, ImageGeneration = invalid };
+        prompter.Reconfigure(new PromptEnvironment { ImageGeneration = invalid });
         PromptSessionLink allowed = Stored(new ClaudeSetup(), imagesAllowed: true);
         PromptSessionLink notAllowed = Stored(new ClaudeSetup());
 
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Create(new ClaudeSetup()));
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Load(allowed.Id.ToString("N")));
-        prompter.Environment = new PromptEnvironment { ImageGeneration = invalid };
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Create(new ClaudeSetup(), new PromptSessionOptions { IsImageGenerationAllowed = true }));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Load(allowed.Id.ToString("N")));
         await prompter.Create(new ClaudeSetup());
         await prompter.Load(notAllowed.Id.ToString("N"));
 
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == allowed.Id), It.IsAny<CancellationToken>()), Times.Never);
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == notAllowed.Id), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == notAllowed.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null), Times.Once);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == allowed.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>()), Times.Never);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == notAllowed.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), null, It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == allowed.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Never);
         foreach (string folder in folders.Where(folder => folder != AppContext.BaseDirectory))
         {
             Directory.Delete(folder);
@@ -263,14 +262,14 @@ public sealed class PrompterTests
 
         Assert.Same(session.Object, loaded);
         Assert.Equal([options], asked);
-        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == link.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "stored-key"), Times.Once);
+        opener.Verify(mock => mock.Open(It.Is<PromptSessionLink>(opened => opened.Id == link.Id), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), "stored-key", It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Once);
     }
 
     [Fact]
     public async Task Load_OfAnUnknownIdentifier_Throws()
     {
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Load(Guid.NewGuid().ToString("N")));
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Load("not a guid"));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Load(Guid.NewGuid().ToString("N")));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Load("not a guid"));
     }
 
     [Fact]
@@ -278,21 +277,34 @@ public sealed class PrompterTests
     {
         PromptSessionLink link = Stored(null);
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => Subject().Load(link.Id.ToString("N")));
-        await Assert.ThrowsAsync<PromptSessionException>(() => Subject().Delete(link.Id.ToString("N")));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Load(link.Id.ToString("N")));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Delete(link.Id.ToString("N")));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public async Task ABlankKey_IsRefused(string key)
+    {
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => Subject().Create(new ClaudeSetup { ApiKey = key }), "invalid_setup");
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => Subject(PromptProvider.Codex).Create(new CodexSetup { ApiKey = key }), "invalid_setup");
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => Subject(PromptProvider.Copilot).Create(new CopilotSetup { ApiKey = key }), "invalid_setup");
+        store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
     public async Task LocalWithoutAModelForACapability_IsRefusedWhereItIsUsed()
     {
         Prompter prompter = Subject(PromptProvider.Local);
-        LocalSetup blank = new() { Overrides = new PromptServerSettings { Models = new PromptCapabilityModels { Fast = "a", Balanced = " ", Strong = "c", Max = "d" } } };
+        LocalSetup blank = new() { Models = new PromptCapabilityModels { Fast = "a", Balanced = " ", Strong = "c", Max = "d" } };
         LocalSetup missing = new();
+        LocalSetup both = new() { Model = "a", Models = PromptCapabilityModels.All("a") };
 
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Create(blank));
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Create(missing));
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Test(blank));
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Test(missing));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Create(blank));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Create(missing));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => prompter.Create(both));
+        Assert.Equal((false, "invalid_setup"), await Tested(prompter, blank));
+        Assert.Equal((false, "invalid_setup"), await Tested(prompter, missing));
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -311,13 +323,12 @@ public sealed class PrompterTests
             ]);
             return engine.Object;
         });
-        prompter.Environment = new PromptEnvironment { Capability = PromptCapability.Balanced, Effort = PromptEffort.Low };
 
         PromptModelResolution byDefault = await prompter.Resolve(new ClaudeSetup());
         PromptModelResolution general = await prompter.Resolve(new ClaudeSetup(), PromptCapability.Strong, PromptEffort.High);
         PromptModelResolution named = await prompter.Resolve(new ClaudeSetup(), PromptModelTarget.Named("sonnet"), PromptEffortTarget.Named("max"));
 
-        Assert.Equal(("sonnet", "Sonnet", "low"), (byDefault.ModelId, byDefault.Name, byDefault.EffortLevel));
+        Assert.Equal(("sonnet", "Sonnet", "high"), (byDefault.ModelId, byDefault.Name, byDefault.EffortLevel));
         Assert.Equal(("opus", "opus", null), (general.ModelId, general.Name, general.EffortLevel));
         Assert.Equal(("sonnet", "high"), (named.ModelId, named.EffortLevel));
         store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -328,24 +339,19 @@ public sealed class PrompterTests
     {
         ClaudeSetup blank = new() { Models = PromptCapabilityModels.All(" ") };
 
-        await Assert.ThrowsAsync<ArgumentException>(() => Subject().Create(blank));
-        await Assert.ThrowsAsync<ArgumentException>(() => Subject().Resolve(blank));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => Subject().Create(blank));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => Subject().Resolve(blank));
         await Assert.ThrowsAsync<ArgumentNullException>(() => Subject().Resolve(null!));
     }
 
     [Fact]
-    public async Task LocalWithTheModelsOfTheEnvironment_NeedsNoneInItsSetup()
+    public async Task ALocalSessionStoredWithoutItsModel_CannotBeLoaded()
     {
-        Prompter prompter = Subject(PromptProvider.Local);
-        prompter.Environment = new PromptEnvironment { LocalSettings = new PromptServerSettings { Models = PromptCapabilityModels.All("gemma4:26b") } };
+        PromptSessionLink link = Stored(new LocalSetup(), PromptProvider.Local);
 
-        await prompter.Create(new LocalSetup());
+        PromptException refused = await PromptAssert.Fails(PromptFailureKind.Configuration, () => Subject(PromptProvider.Local).Load(link.Id.ToString("N")));
 
-        store.Verify(mock => mock.Save(It.IsAny<PromptSessionLink>(), It.IsAny<CancellationToken>()), Times.Once);
-        foreach (string folder in folders)
-        {
-            Directory.Delete(folder);
-        }
+        Assert.Equal("missing_setup", refused.Failure.Code);
     }
 
     [Fact]
@@ -353,7 +359,7 @@ public sealed class PrompterTests
     {
         PromptSessionLink link = Stored(new LocalSetup(), PromptProvider.Local);
 
-        await Assert.ThrowsAsync<ArgumentException>(() => Subject(PromptProvider.Local).Load(link.Id.ToString("N")));
+        await PromptAssert.Fails(PromptFailureKind.Configuration, () => Subject(PromptProvider.Local).Load(link.Id.ToString("N")));
         Assert.True(await Subject(PromptProvider.Local).Delete(link.Id.ToString("N")));
     }
 
@@ -367,15 +373,15 @@ public sealed class PrompterTests
         await Subject(PromptProvider.Codex).Move(link.Id.ToString("N"), target.Path);
 
         store.Verify(mock => mock.Save(It.Is<PromptSessionLink>(saved => saved.Id == link.Id && saved.WorkspacePath == target.Path && saved.WorkingFolder == target.Path), It.IsAny<CancellationToken>()), Times.Once);
-        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>()), Times.Never);
+        opener.Verify(mock => mock.Open(It.IsAny<PromptSessionLink>(), It.IsAny<IPromptToolService>(), It.IsAny<IPromptEngine>(), It.IsAny<string?>(), It.IsAny<IPromptSessionLock?>(), It.IsAny<PromptEnvironment?>()), Times.Never);
         Assert.IsType<CodexSetup>(Assert.Single(asked));
     }
 
     [Fact]
-    public async Task Move_OfASessionNobodyKnowsOrWithoutAFolder_IsRefused()
+    public async Task Move_OfASessionNobodyKnows_IsRefused()
     {
-        await Assert.ThrowsAsync<PromptSessionNotFoundException>(() => Subject().Move(Guid.NewGuid().ToString("N"), AppContext.BaseDirectory));
-        await Assert.ThrowsAsync<ArgumentNullException>(() => Subject().Move(Guid.NewGuid().ToString("N"), null!));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Move(Guid.NewGuid().ToString("N"), AppContext.BaseDirectory));
+        await Assert.ThrowsAsync<PromptException>(() => Subject().Move(Guid.NewGuid().ToString("N"), null));
     }
 
     [Fact]
@@ -402,15 +408,15 @@ public sealed class PrompterTests
     {
         Guid claude = Guid.NewGuid();
         DateTimeOffset created = new(2026, 5, 1, 0, 0, 0, TimeSpan.Zero);
-        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(
+        store.Setup(mock => mock.List(It.IsAny<CancellationToken>())).ReturnsAsync(new PromptStoredSessions(
         [
             new PromptSessionLink { Id = claude, LastLoaded = created, Provider = PromptProvider.Claude, WorkingFolder = "/project", WorkspacePath = "/project", AiSessionId = "abc" },
             new PromptSessionLink { LastLoaded = TestModels.Loaded, Id = Guid.NewGuid(), Provider = PromptProvider.Codex, WorkingFolder = "/w" }
-        ]);
+        ], true));
 
         IReadOnlyList<PromptSessionInfo> sessions = await Subject().List();
 
-        Assert.Equal(new PromptSessionInfo { Id = claude.ToString("N"), Provider = PromptProvider.Claude, LastLoaded = created, WorkspacePath = "/project" }, sessions[0]);
+        Assert.Equal(new PromptSessionInfo { Id = claude.ToString("N"), Provider = PromptProvider.Claude, LastLoaded = created, LastUsed = created, WorkspacePath = "/project" }, sessions[0]);
         Assert.Equal([PromptProvider.Claude, PromptProvider.Codex], sessions.Select(info => info.Provider));
     }
 
@@ -426,7 +432,14 @@ public sealed class PrompterTests
         PromptTestResult result = await prompter.Test(new ClaudeSetup { ApiKey = "key" });
 
         Assert.True(result.IsAvailable);
-        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Test(new UnknownOptions()));
+        Assert.Equal((false, "invalid_setup"), await Tested(prompter, new UnknownOptions()));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => prompter.Test(null!));
+    }
+
+    private async Task<(bool, string?)> Tested(Prompter prompter, PromptSetup setup)
+    {
+        PromptTestResult result = await prompter.Test(setup);
+        return (result.IsAvailable, result.Failure?.Code);
     }
 
     private async IAsyncEnumerable<PromptEngineEvent> Finished()

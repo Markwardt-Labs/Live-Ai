@@ -34,5 +34,15 @@ internal static class StorePaths
 
             return string.Join('/', segments);
         }
+
+        /// <summary>
+        /// Cleans a path as the AI wrote it, which may use backslashes. One that is absolute or climbs above the top is left for the store to judge.
+        /// </summary>
+        /// <returns>The path to give to a store.</returns>
+        public string Cleaned()
+        {
+            string trimmed = path.Replace('\\', '/').Trim();
+            return Path.IsPathRooted(trimmed) ? trimmed : trimmed.Resolved() ?? trimmed;
+        }
     }
 }

@@ -1,9 +1,14 @@
 # AGENTS.md
 
+## Scope
+
+- The AI works on its own, within configured settings and the user's guidance. Do not add fine-grained control of what it does (approving or limiting individual tool calls and the like). Monitoring its work, however fine-grained, is fine where it lets the user see what it is doing, as is monitoring usage before a limit is reached; fine-grained monitoring can be turned off where that saves performance.
+- Sessions behave the same under the API on every provider as far as possible: how it works underneath does not matter, and a difference a caller would care about is one to remove rather than report. Setups may differ, since they hold each provider's own settings and accounts. Where the tools' built-in tools behave very differently, the library replaces them with its own where that makes sense.
+
 ## Documentation
 
 - Whenever a rule is added, removed, or changed in this file, re-review the whole file afterward and tighten it: merge overlapping or closely related bullets, cut redundant phrasing, and otherwise keep it as condensed as possible without dropping any distinct rule, example, or the reasoning behind a non-obvious rule.
-- Documentation stays in sync with code: review and update the relevant `Docs/` file whenever you change behavior it describes. Keep docs as brief as possible without sacrificing essential details - a concise statement of what/why beats exhaustive narration. Docs describe only current behavior - update the relevant section in place rather than layering "used to be X, now Y" notes, since git history is where past behavior belongs.
+- Documentation stays in sync with code: review and update the relevant `Docs/` file whenever you change behavior it describes. Keep docs as brief as possible without sacrificing essential details - a concise statement of what/why beats exhaustive narration. Docs describe only current behavior - update the relevant section in place rather than layering "used to be X, now Y" notes, since git history is where past behavior belongs. The one exception is `Docs/Upgrade.md`, which lists what an application has to change between major versions: add every break of the public API or of behavior there, with its replacement, when it is made.
 - Do not add "See also" sections, or otherwise mention/link other doc files, from within a doc file.
 - Do not restate code comments in doc files, and do not create tables enumerating types ("types at a glance") - that's what XML doc comments and IDE navigation are for; doc files explain design, flow, and rationale instead.
 - New doc files for the design/implementation of a complex component go under `Docs/Components/`, one file per component - separate from the overall workspace documentation in `Docs/` root. A component is a related area of code or a concept, not necessarily a single type; group tightly coupled types together rather than creating one file per type.

@@ -4,23 +4,17 @@ public sealed class PromptImageToolTests
 {
     private readonly IStore store = new MemoryStore();
 
-    private readonly List<(string Path, PromptAttachment Image)> given = [];
+    private async Task<PromptToolResult> Run(string json)
+        => await new ImageTools().CreateView(store).Handler(new PromptToolCall { Arguments = JsonElement.Parse(json) }, CancellationToken.None);
 
-    private PromptTool Tool()
-        => new PromptLibraryTools().CreateImage(store, (path, image, _) =>
+    private byte[] Picture(string type)
+        => type switch
         {
-            given.Add((path, image));
-            return Task.CompletedTask;
-        });
-
-    private async Task<string> Run(string json)
-        => await Tool().Handler(JsonDocument.Parse(json).RootElement, CancellationToken.None);
-
-    private async Task Put(string path, int length)
-    {
-        await using Stream stream = await store.Open(path, StoreOpenMode.Replace);
-        await stream.WriteAsync(Enumerable.Range(0, length).Select(index => (byte)index).ToArray());
-    }
+            "image/png" => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+            "image/jpeg" => [0xFF, 0xD8, 0xFF, 0xE0],
+            "image/gif" => [.. "GIF89a"u8],
+            _ => [.. "RIFF\0\0\0\0WEBPVP8 "u8]
+        };
 
     [Theory]
     [InlineData("docs/shot.PNG", "image/png")]
@@ -28,27 +22,26 @@ public sealed class PromptImageToolTests
     [InlineData("a.jpeg", "image/jpeg")]
     [InlineData("a.gif", "image/gif")]
     [InlineData("a.webp", "image/webp")]
-    public async Task Run_GivesTheImageOfTheStoreByItsPathAndTellsTheAiItIsOnItsWay(string path, string type)
+    public async Task Run_ReturnsTheImageOfTheStoreByItsPath(string path, string type)
     {
-        await Put(path, 4);
+        await store.WriteBytes(path, Picture(type));
 
-        string told = await Run($$"""{"path":"{{path}}"}""");
+        PromptToolResult result = await Run($$"""{"path":"{{path}}"}""");
 
-        Assert.Equal(path, given.Single().Path);
-        Assert.Equal((Path.GetFileName(path), type), (given.Single().Image.Name, given.Single().Image.MediaType));
-        Assert.Equal(new byte[] { 0, 1, 2, 3 }, given.Single().Image.Content.ToArray());
-        Assert.Contains("on its way", told, StringComparison.Ordinal);
-        Assert.Contains("call view_image again", told, StringComparison.Ordinal);
+        PromptAttachment image = Assert.Single(result.Files);
+        Assert.Equal((Path.GetFileName(path), type), (image.Name, image.MediaType));
+        Assert.Equal(Picture(type), image.Content.ToArray());
+        Assert.Contains(path, result.Text, StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task Run_CleansThePathTheWayTheFileToolsDo()
     {
-        await Put("docs/a.png", 1);
+        await store.WriteBytes("docs/a.png", Picture("image/png"));
 
-        await Run("""{"path":"docs\\./x/../a.png"}""");
+        PromptToolResult result = await Run("""{"path":"docs\\./x/../a.png"}""");
 
-        Assert.Equal("docs/a.png", given.Single().Path);
+        Assert.Contains("docs/a.png", result.Text, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -60,18 +53,29 @@ public sealed class PromptImageToolTests
         InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Run(json));
 
         Assert.Contains(reason, exception.Message, StringComparison.Ordinal);
-        Assert.Empty(given);
     }
 
     [Fact]
     public async Task Run_PassesOnAFileThatIsMissingAndRefusesAnImageThatIsTooLarge()
     {
-        await Put("big.png", 5 * 1024 * 1024 + 1);
+        await store.WriteBytes("big.png", new byte[5 * 1024 * 1024 + 1]);
 
         await Assert.ThrowsAnyAsync<IOException>(() => Run("""{"path":"missing.png"}"""));
         IOException large = await Assert.ThrowsAsync<IOException>(() => Run("""{"path":"big.png"}"""));
 
         Assert.Contains("larger than 5 MB", large.Message, StringComparison.Ordinal);
-        Assert.Empty(given);
+    }
+
+    [Fact]
+    public async Task Run_GoesByTheContentAndNotByTheName()
+    {
+        await store.WriteBytes("shot.png", Picture("image/jpeg"));
+        await store.WriteText("page.png", "<html>not found</html>");
+
+        PromptToolResult result = await Run("""{"path":"shot.png"}""");
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Run("""{"path":"page.png"}"""));
+
+        Assert.Equal("image/jpeg", Assert.Single(result.Files).MediaType);
+        Assert.Contains("whatever its name says", exception.Message, StringComparison.Ordinal);
     }
 }

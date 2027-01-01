@@ -35,7 +35,7 @@ public sealed class ConfigurationAcrossToolsTests : IAsyncLifetime
         {
             "claude" => new ClaudeSetup { WorkspacePath = workspace, ApiKey = "key" },
             "codex" => new CodexSetup { WorkspacePath = workspace, ApiKey = "key" },
-            _ => new LocalSetup { WorkspacePath = workspace, Overrides = new PromptServerSettings { Models = PromptCapabilityModels.All("gemma4:26b"), Contexts = PromptCapabilityContexts.All(8192) } }
+            _ => new LocalSetup { WorkspacePath = workspace, Models = PromptCapabilityModels.All("gemma4:26b"), Contexts = PromptCapabilityContexts.All(8192) }
         };
 
     private Prompter Prompter()

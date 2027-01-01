@@ -17,6 +17,8 @@ internal sealed class CopilotStandIn : ProviderHarness
 
     public override IPromptEngine Engine => engine;
 
+    public override string Asked => File.ReadAllText(Temp.Combine("model.txt"));
+
     public override PromptSetup Setup(string workspace)
         => new CopilotSetup { WorkspacePath = workspace, ApiKey = "key" };
 

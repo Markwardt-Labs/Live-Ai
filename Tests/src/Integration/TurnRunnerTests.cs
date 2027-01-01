@@ -73,7 +73,7 @@ public sealed class TurnRunnerTests : IDisposable
     {
         ProcessStartInfo start = new(temp.Combine("missing"));
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptToolStartException>(() => Run(start));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => Run(start));
 
         Assert.Contains("Fake could not be started", exception.Message);
         Assert.Contains(start.FileName, exception.Message);

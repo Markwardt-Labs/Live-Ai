@@ -39,9 +39,9 @@ public sealed class PromptSetupJsonTests
     }
 
     [Fact]
-    public void Local_KeepsTheOverridesOfTheServerTheModelsAndTheContextOfEachCapability()
+    public void Local_KeepsTheServerTheModelsAndTheContextOfEachCapability()
     {
-        PromptSetup options = new LocalSetup { Overrides = new PromptServerSettings { Server = new Uri("http://box:11434/v1"), Models = new PromptCapabilityModels { Fast = "small", Balanced = "gemma4:26b", Strong = "big", Max = "huge" }, Contexts = new PromptCapabilityContexts { Fast = 4096, Max = 65536 } } };
+        PromptSetup options = new LocalSetup { Server = new Uri("http://box:11434/v1"), Models = new PromptCapabilityModels { Fast = "small", Balanced = "gemma4:26b", Strong = "big", Max = "huge" }, Contexts = new PromptCapabilityContexts { Fast = 4096, Max = 65536 } };
 
         PromptSetup? back = JsonSerializer.Deserialize<PromptSetup>(JsonSerializer.Serialize(options));
 
@@ -49,13 +49,13 @@ public sealed class PromptSetupJsonTests
     }
 
     [Fact]
-    public void Local_WithoutOverrides_ComesBackWithNone()
+    public void Local_WithOneModel_ComesBackTheSame()
     {
-        PromptSetup options = new LocalSetup();
+        PromptSetup options = new LocalSetup { Model = "gemma4:26b" };
 
         PromptSetup? back = JsonSerializer.Deserialize<PromptSetup>(JsonSerializer.Serialize(options));
 
-        Assert.Equal(new PromptServerSettings(), Assert.IsType<LocalSetup>(back).Overrides);
+        Assert.Equal(options, back);
     }
 
     [Fact]
@@ -67,5 +67,18 @@ public sealed class PromptSetupJsonTests
         PromptSessionLink? back = JsonSerializer.Deserialize<PromptSessionLink>(json);
 
         Assert.Equal(link, back);
+    }
+
+    [Fact]
+    public void AnAccountAndItsConnectors_AreKept()
+    {
+        foreach (PromptSetup options in (PromptSetup[])[new ClaudeSetup { Account = "/accounts/a" }, new CodexSetup { Account = "/accounts/a" }, new CopilotSetup { Account = "/accounts/a" }])
+        {
+            Assert.Equal(options, JsonSerializer.Deserialize<PromptSetup>(JsonSerializer.Serialize(options)));
+            Assert.Contains("Account = /accounts/a", options.ToString(), StringComparison.Ordinal);
+        }
+
+        Assert.Equal(["Mail"], Assert.IsType<ClaudeSetup>(JsonSerializer.Deserialize<PromptSetup>(JsonSerializer.Serialize<PromptSetup>(new ClaudeSetup { Connectors = ["Mail"] }))).Connectors);
+        Assert.Contains("Connectors = Mail", new CodexSetup { Connectors = ["Mail"] }.ToString(), StringComparison.Ordinal);
     }
 }

@@ -14,7 +14,7 @@ public sealed class PromptLibraryToolsExtensionsTests
     }
 
     private PromptTool Tool(string name)
-        => new() { Name = name, Description = "d", InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult("ok") };
+        => new() { Name = name, Description = "d", InputSchema = JsonDocument.Parse("""{"type":"object"}""").RootElement, Handler = (_, _) => Task.FromResult<PromptToolResult>("ok") };
 
     [Fact]
     public void GetReservedNames_ListsEveryNameTheLibraryToolsHave()

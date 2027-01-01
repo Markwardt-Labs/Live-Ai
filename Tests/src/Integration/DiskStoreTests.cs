@@ -328,6 +328,259 @@ public sealed class DiskStoreTests : IDisposable
         => await Assert.ThrowsAsync<InvalidOperationException>(() => disk.WriteFrom("x.dat", new FailingStream()));
 
     [Fact]
+    public async Task Replace_KeepsTheModeAndFollowsALinkToTheFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await disk.WriteText("real/run.sh", "one");
+        File.SetUnixFileMode(temp.Combine("real/run.sh"), (UnixFileMode)0x1E8);
+        File.CreateSymbolicLink(temp.Combine("link.sh"), temp.Combine("real/run.sh"));
+
+        await disk.WriteText("link.sh", "two");
+
+        Assert.Equal("two", await File.ReadAllTextAsync(temp.Combine("real/run.sh")));
+        Assert.Equal((UnixFileMode)0x1E8, File.GetUnixFileMode(temp.Combine("real/run.sh")));
+        Assert.NotNull(new FileInfo(temp.Combine("link.sh")).LinkTarget);
+        Assert.Equal(["run.sh"], Directory.EnumerateFileSystemEntries(temp.Combine("real")).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task Replace_InAFolderThatTakesNoNewFile_WritesInPlace()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await disk.WriteText("closed/a.txt", "a long first version");
+        File.SetUnixFileMode(temp.Combine("closed"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        try
+        {
+            await disk.WriteText("closed/a.txt", "short");
+            Assert.Equal("short", await disk.ReadText("closed/a.txt"));
+        }
+        finally
+        {
+            File.SetUnixFileMode(temp.Combine("closed"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
+    public async Task Replace_OfAReadOnlyFile_IsRefused()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await disk.WriteText("a.txt", "kept");
+        File.SetUnixFileMode(temp.Combine("a.txt"), UnixFileMode.UserRead);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.WriteText("a.txt", "x"));
+
+        Assert.Equal("kept", await disk.ReadText("a.txt"));
+    }
+
+    [Fact]
+    public async Task Replace_RemovesWhatACrashLeftAndNothingElse()
+    {
+        string old = $".liveai-{Guid.NewGuid():N}.tmp";
+        string recent = $".liveai-{Guid.NewGuid():N}.tmp";
+
+        foreach (string name in new[] { old, recent, ".liveai-notes.tmp" })
+        {
+            File.WriteAllText(temp.Combine(name), "x");
+        }
+
+        File.SetLastWriteTimeUtc(temp.Combine(old), DateTime.UtcNow.AddDays(-2));
+        File.SetLastWriteTimeUtc(temp.Combine(".liveai-notes.tmp"), DateTime.UtcNow.AddDays(-2));
+
+        await disk.WriteText("a.txt", "x");
+
+        Assert.Equal(new[] { recent, ".liveai-notes.tmp", "a.txt" }.Order(StringComparer.Ordinal), Directory.EnumerateFiles(temp.Path).Select(path => Path.GetFileName(path)!).Order(StringComparer.Ordinal));
+        Assert.Equal([".liveai-notes.tmp", "a.txt"], (await disk.List(string.Empty).ToListAsync()).Select(entry => entry.Path).Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(StoreOpenMode.Read)]
+    [InlineData(StoreOpenMode.Open)]
+    [InlineData(StoreOpenMode.Replace)]
+    [InlineData(StoreOpenMode.Append)]
+    public async Task ANamedPipe_IsRefusedInsteadOfWaitedFor(StoreOpenMode mode)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await Pipe("pipe");
+
+        IOException exception = await Assert.ThrowsAsync<IOException>(() => Task.Run(() => disk.Open("pipe", mode)).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.StartsWith("'pipe' is not a regular file", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AFolderWithANamedPipe_IsNotCopiedAndLeavesNothing()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await disk.WriteText("src/a.txt", "x");
+        await Pipe("src/pipe");
+
+        await Assert.ThrowsAsync<IOException>(() => Task.Run(() => disk.Copy("src", "copy")).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal([temp.Combine("src")], Directory.EnumerateFileSystemEntries(temp.Path));
+    }
+
+    [Theory]
+    [InlineData("src")]
+    [InlineData("src/a.txt")]
+    public async Task Copy_ThatIsCancelled_LeavesNothing(string from)
+    {
+        await disk.WriteText("src/a.txt", "x");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => disk.Copy(from, "copy", new CancellationToken(true)));
+
+        Assert.Equal([temp.Combine("src")], Directory.EnumerateFileSystemEntries(temp.Path));
+    }
+
+    [Fact]
+    public async Task Copy_KeepsTheModeAndTheTimeOfAFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await disk.WriteText("a.sh", "x");
+        File.SetUnixFileMode(temp.Combine("a.sh"), (UnixFileMode)0x1FD);
+        DateTime time = new(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(temp.Combine("a.sh"), time);
+
+        await disk.Copy("a.sh", "b.sh");
+
+        Assert.Equal((UnixFileMode)0x1FD, File.GetUnixFileMode(temp.Combine("b.sh")));
+        Assert.Equal(time, File.GetLastWriteTimeUtc(temp.Combine("b.sh")));
+    }
+
+    [Theory]
+    [InlineData("small.txt")]
+    [InlineData("many")]
+    public async Task Copy_WhereTheTargetAppearsMeanwhile_LeavesTheTarget(string from)
+    {
+        await disk.WriteText("small.txt", "mine");
+        await disk.WriteText("many/a.txt", "mine");
+        int copied = 0;
+
+        for (int round = 0; round < 100; round++)
+        {
+            string to = $"to-{round}";
+            using Barrier start = new(2);
+            Task<bool> other = Task.Run(() =>
+            {
+                start.SignalAndWait();
+
+                try
+                {
+                    using FileStream made = new(temp.Combine(to), FileMode.CreateNew);
+                    made.Write("theirs"u8);
+                    return true;
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    return false;
+                }
+            });
+            start.SignalAndWait();
+
+            try
+            {
+                await disk.Copy(from, to);
+                copied++;
+            }
+            catch (IOException)
+            {
+            }
+
+            if (await other)
+            {
+                Assert.Equal("theirs", File.ReadAllText(temp.Combine(to)));
+            }
+        }
+
+        Assert.InRange(copied, 0, 100);
+    }
+
+    [Fact]
+    public async Task Delete_ThatIsCancelled_Stops_AndNeverEntersALink()
+    {
+        await disk.WriteText("tree/deep/a.txt", "x");
+        File.WriteAllText(outside.Combine("kept.txt"), "kept");
+        Directory.CreateSymbolicLink(temp.Combine("tree/out"), outside.Path);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Task.Run(() => disk.Delete("tree", new CancellationToken(true))));
+        Assert.True(File.Exists(temp.Combine("tree/deep/a.txt")));
+        await disk.Delete("tree");
+
+        Assert.False(Directory.Exists(temp.Combine("tree")));
+        Assert.True(File.Exists(outside.Combine("kept.txt")));
+    }
+
+    [Fact]
+    public async Task ALinkSwappedInWhileAPathIsOpened_NeverLeadsOut()
+    {
+        Directory.CreateDirectory(temp.Combine("inside"));
+        File.WriteAllText(temp.Combine("inside/a.txt"), "inside");
+        File.WriteAllText(outside.Combine("a.txt"), "secret");
+        Directory.CreateSymbolicLink(temp.Combine("out"), outside.Path);
+        Directory.CreateDirectory(temp.Combine("place"));
+        File.WriteAllText(temp.Combine("place/a.txt"), "inside");
+        using CancellationTokenSource stop = new();
+        Task swapping = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                Directory.Move(temp.Combine("place"), temp.Combine("aside"));
+                Directory.Move(temp.Combine("out"), temp.Combine("place"));
+                Directory.Move(temp.Combine("place"), temp.Combine("out"));
+                Directory.Move(temp.Combine("aside"), temp.Combine("place"));
+            }
+        });
+        int read = 0;
+
+        for (int round = 0; round < 20000; round++)
+        {
+            try
+            {
+                Assert.Equal("inside", await disk.ReadText("place/a.txt"));
+                read++;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        await stop.CancelAsync();
+        await swapping;
+        Assert.True(read > 0);
+    }
+
+    private async Task Pipe(string name)
+    {
+        using Process make = Process.Start("mkfifo", [temp.Combine(name)]);
+        await make.WaitForExitAsync();
+        Assert.Equal(0, make.ExitCode);
+    }
+
+    [Fact]
     public async Task Read_OfALargeFile_StreamsItWithoutALimit()
     {
         await using (FileStream big = File.Create(temp.Combine("big.dat")))
@@ -454,5 +707,139 @@ public sealed class DiskStoreTests : IDisposable
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => open.Delete(root));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => open.Move(root, temp.Combine("moved")));
         await Assert.ThrowsAsync<ArgumentException>(() => open.Copy("x", root));
+    }
+
+    [Fact]
+    public async Task FindingAndSearchingDoNotEnterLinksToFolders()
+    {
+        Directory.CreateDirectory(temp.Combine("real"));
+        File.WriteAllText(temp.Combine("real/a.txt"), "needle");
+        File.WriteAllText(outside.Combine("b.txt"), "needle");
+        Directory.CreateSymbolicLink(temp.Combine("real/loop"), temp.Path);
+        Directory.CreateSymbolicLink(temp.Combine("out"), outside.Path);
+        IReadOnlyList<PromptTool> tools = new FileTools().Create(disk);
+
+        string found = await tools.Single(tool => tool.Name == "find_files").Run(JsonDocument.Parse("""{"pattern":"*.txt"}""").RootElement, CancellationToken.None);
+        string searched = await tools.Single(tool => tool.Name == "search_files").Run(JsonDocument.Parse("""{"pattern":"needle"}""").RootElement, CancellationToken.None);
+
+        Assert.Equal("real/a.txt", found);
+        Assert.Equal("real/a.txt:1:needle", searched);
+    }
+
+    [Fact]
+    public async Task Move_OfALink_MovesTheLinkAndNotWhatItLeadsTo()
+    {
+        Directory.CreateDirectory(temp.Combine("real"));
+        await File.WriteAllTextAsync(temp.Combine("real/file.txt"), "x");
+        File.CreateSymbolicLink(temp.Combine("file-link"), temp.Combine("real/file.txt"));
+        Directory.CreateSymbolicLink(temp.Combine("folder-link"), temp.Combine("real"));
+        Directory.CreateSymbolicLink(temp.Combine("out-link"), outside.Path);
+
+        await disk.Move("file-link", "moved/file");
+        await disk.Move("folder-link", "moved/folder");
+        await disk.Move("out-link", "moved/out");
+
+        Assert.Equal("x", await disk.ReadText("moved/file"));
+        Assert.Equal("x", await disk.ReadText("moved/folder/file.txt"));
+        Assert.Equal(temp.Combine("real"), new DirectoryInfo(temp.Combine("moved/folder")).LinkTarget);
+        Assert.Equal(outside.Path, new DirectoryInfo(temp.Combine("moved/out")).LinkTarget);
+        Assert.Equal("x", await File.ReadAllTextAsync(temp.Combine("real/file.txt")));
+        Assert.Equal(["moved", "real"], Directory.GetFileSystemEntries(temp.Path).Select(Path.GetFileName).Order());
+    }
+
+    [Fact]
+    public async Task Move_OfALinkToAnotherStore_TakesWhatItLeadsToAndRemovesTheLink()
+    {
+        await File.WriteAllTextAsync(temp.Combine("file.txt"), "x");
+        File.CreateSymbolicLink(temp.Combine("link"), temp.Combine("file.txt"));
+        MountedStore mounted = new(disk, new Dictionary<string, IStore> { ["other"] = new DiskStore(outside.Path) });
+
+        await mounted.Move("link", "other/copy.txt");
+
+        Assert.Equal("x", await File.ReadAllTextAsync(outside.Combine("copy.txt")));
+        Assert.Null(new FileInfo(outside.Combine("copy.txt")).LinkTarget);
+        Assert.Equal(["file.txt"], Directory.GetFileSystemEntries(temp.Path).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task Delete_OfALink_RemovesTheLinkAndNotWhatItLeadsTo()
+    {
+        Directory.CreateDirectory(temp.Combine("real"));
+        File.WriteAllText(temp.Combine("real/a.txt"), "kept");
+        File.WriteAllText(outside.Combine("b.txt"), "kept");
+        File.CreateSymbolicLink(temp.Combine("file"), temp.Combine("real/a.txt"));
+        Directory.CreateSymbolicLink(temp.Combine("folder"), temp.Combine("real"));
+        Directory.CreateSymbolicLink(temp.Combine("out"), outside.Path);
+        File.CreateSymbolicLink(temp.Combine("lost"), temp.Combine("nowhere"));
+
+        foreach (string link in new[] { "file", "folder/", "out", "lost" })
+        {
+            await disk.Delete(link);
+        }
+
+        Assert.Equal([temp.Combine("real")], Directory.EnumerateFileSystemEntries(temp.Path));
+        Assert.Equal("kept", File.ReadAllText(temp.Combine("real/a.txt")));
+        Assert.Equal("kept", File.ReadAllText(outside.Combine("b.txt")));
+    }
+
+    [Fact]
+    public async Task Delete_OfALinkInAGitFolderOrBehindALinkOut_IsRefused()
+    {
+        Directory.CreateDirectory(temp.Combine(".git"));
+        File.CreateSymbolicLink(temp.Combine(".git/hook"), temp.Combine("nowhere"));
+        File.CreateSymbolicLink(outside.Combine("link"), outside.Combine("nowhere"));
+        Directory.CreateSymbolicLink(temp.Combine("out"), outside.Path);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.Delete(".git/hook"));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => disk.Delete("out/link"));
+
+        Assert.NotNull(new FileInfo(temp.Combine(".git/hook")).LinkTarget);
+        Assert.NotNull(new FileInfo(outside.Combine("link")).LinkTarget);
+    }
+
+    [Fact]
+    public async Task AFileOfTheTemporaryFolderWithAnotherNameOutside_IsNeverWrittenThrough()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string other = outside.Combine("b.txt");
+        File.WriteAllText(other, "kept");
+        string folder = Directory.CreateDirectory(temp.Combine("closed")).FullName;
+        using Process linking = Process.Start("ln", [other, Path.Combine(folder, "b.txt")]);
+        await linking.WaitForExitAsync();
+        File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        try
+        {
+            Mock<ISessionTemp> places = new();
+            places.Setup(mock => mock.Existing).Returns(temp.Path);
+            places.Setup(mock => mock.Make()).Returns(temp.Path);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new SessionTempStore(places.Object).WriteText("closed/b.txt", "changed"));
+            Assert.Equal("kept", File.ReadAllText(other));
+        }
+        finally
+        {
+            File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
+    public async Task ListingAndFinding_StopWhenTheyAreCancelled()
+    {
+        for (int index = 0; index < 50; index++)
+        {
+            Directory.CreateDirectory(temp.Combine($"{index}"));
+            File.WriteAllText(temp.Combine($"{index}/a.txt"), string.Empty);
+        }
+
+        using CancellationTokenSource cancel = new();
+        await cancel.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await new FileScanner().Find(disk, "*.txt", string.Empty, null, cancel.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await disk.List(string.Empty, true, cancel.Token).ToListAsync());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await disk.GetSize(string.Empty, cancel.Token));
     }
 }

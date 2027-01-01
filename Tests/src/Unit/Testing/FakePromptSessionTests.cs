@@ -6,38 +6,6 @@ public sealed class FakePromptSessionTests
         => new();
 
     [Fact]
-    public async Task EndTask_ReportsTheEndAndGivesItToTheAiOnlyWhenTheSessionAllowsIt()
-    {
-        await using FakePromptSession session = new();
-        session.Reply("noted");
-        Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
-        PromptTaskEvent ended = new() { Id = "task-1", Description = "build", Outcome = PromptTaskOutcome.Finished };
-
-        session.EndTask(ended);
-        session.Configuration.IsTaskFollowUpAllowed = true;
-        session.EndTask(ended with { Outcome = PromptTaskOutcome.Stopped });
-        Assert.Empty(session.Prompts);
-        session.EndTask(ended);
-
-        await recorder.Until(values => values.OfType<PromptMessageEvent>().Any());
-        Assert.Equal(3, recorder.Values.OfType<PromptTaskEvent>().Count());
-        Assert.Contains("task-1 (build)", Assert.Single(session.Prompts).Text, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task AForkKeepsTheSearchOfTheApplicationsOwn()
-    {
-        await using FakePromptSession session = new();
-        IPromptSearch search = Mock.Of<IPromptSearch>();
-        session.Transient.Search = search;
-
-        IPromptSession fork = await session.Fork();
-
-        Assert.Same(search, fork.Transient.Search);
-    }
-
-    [Fact]
     public async Task RepliesAreGivenInTheOrderTheyWereScripted()
     {
         FakePromptSession session = Session().Reply("one").Reply("two");
@@ -47,70 +15,53 @@ public sealed class FakePromptSessionTests
     }
 
     [Fact]
-    public async Task Descriptors_NameTheFakeProviderAndFollowTheCapabilityAndEffortAtEachPrompt()
+    public async Task WithoutDetails_TheCallsOfToolsAreOnlyInTheHistory()
+    {
+        FakePromptSession session = Session();
+        session.Transient.IsDetailReported = false;
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        session.Transient.Tools.Add(PromptTool.Create<Question, string>("mine", "d", (_, _) => Task.FromResult("x")));
+        session.Reply(new PromptDeltaEvent { Text = "o" }, new PromptToolCallEvent { Id = "1", Server = "liveai", Name = "scripted", Input = JsonElement.Parse("{}") }, new PromptMessageEvent { Text = "one" });
+
+        await session.Request("go");
+        await session.CallTool("mine");
+        session.WriteOutput(new PromptToolOutputEvent { TaskId = "task-1", Text = "x" });
+
+        Assert.DoesNotContain(recorder.Values, happened => happened.IsDetail);
+        Assert.Contains(await session.GetHistory().ToListAsync(), entry => entry.Event is PromptToolCallEvent { Name: "scripted" });
+    }
+
+    [Fact]
+    public async Task AServerThatFailed_CanBeMadeToWorkAgain()
+    {
+        FakePromptSession session = Session().FailServer("db").Reply("one").Reply("two");
+        session.Transient.McpServers["db"] = PromptMcpServer.Stdio("db");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+
+        await session.Request("a");
+        session.FailServer("db", isBroken: false);
+        await session.Request("b");
+
+        Assert.Equal([PromptServerState.Failed, PromptServerState.Connected], recorder.Values.OfType<PromptServerEvent>().Select(server => server.State));
+    }
+
+    [Fact]
+    public async Task Model_FollowsTheCapabilityAndEffortAtEachPrompt()
     {
         FakePromptSession session = Session().Reply("a").Reply("b").Reply("c");
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
-        Assert.Equal(new Dictionary<string, string> { ["Provider"] = "Fake" }, session.Descriptors);
+        recorder.Watch(session);
+        Assert.Null(session.Model);
 
         await session.Request("one");
         session.Configuration.Model = PromptCapability.Max;
         await session.Request("two");
         await session.Request("three");
-        await recorder.Until(values => values.OfType<PromptDescriptorsEvent>().Count() == 2);
 
-        Assert.Equal(new Dictionary<string, string> { ["Provider"] = "Fake", ["Model"] = "Fake Max", ["Effort"] = "High" }, session.Descriptors);
-        Assert.Equal(["Fake Balanced", "Fake Max"], recorder.Values.OfType<PromptDescriptorsEvent>().Select(change => change.Descriptors["Model"]));
-    }
-
-    [Fact]
-    public async Task TheEventsReportTheStatesAndTheEventsOfADirectRequest()
-    {
-        FakePromptSession session = Session().Reply("hello");
-        Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
-
-        Assert.Equal("hello", await session.Request("a"));
-        await recorder.Until(values => values.OfType<PromptStateEvent>().Count() == 2);
-
-        Assert.Equal(PromptSessionState.Waiting, session.State);
-        Assert.Equal([PromptSessionState.Responding, PromptSessionState.Waiting], recorder.Values.OfType<PromptStateEvent>().Select(change => change.State));
-        Assert.Equal(["hello"], recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
-    }
-
-    [Fact]
-    public async Task SendRunsAScriptedPromptWhoseEventsAreReportedAndIsRefusedWhileResponding()
-    {
-        FakePromptSession session = Session().Reply("one").Hang();
-        Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
-
-        await session.Send("input");
-        await Eventually(() => session.State == PromptSessionState.Waiting);
-        using CancellationTokenSource stop = new();
-        Task<string> responding = session.Request("ask", null, cancellation: stop.Token);
-        await Eventually(() => session.State == PromptSessionState.Responding);
-
-        await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Send("more"));
-        await stop.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => responding);
-        Assert.Equal(["input"], session.Prompts.Take(1).Select(prompt => prompt.Text));
-        Assert.Equal(["one"], recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
-    }
-
-    [Fact]
-    public async Task SendWhileTheSessionIsWorkingGoesIntoTheRunningPromptAtOnce()
-    {
-        FakePromptSession session = Session().Hang();
-        await session.Send("work");
-        await Eventually(() => session.State == PromptSessionState.Working && session.Prompts.Count == 1);
-
-        await session.Send("and this too");
-
-        Assert.Equal(["and this too"], session.Prompts.Single().Steered);
-        Assert.Single(session.Prompts);
-        session.Dispose();
+        Assert.Equal(new PromptRunning { Provider = PromptProvider.Claude, ModelId = "Fake Max", ModelName = "Fake Max", Effort = "high" }, session.Model);
+        Assert.Equal(["Fake Balanced", "Fake Max"], recorder.Values.OfType<PromptModelEvent>().Select(change => change.Running.ModelName));
     }
 
     [Fact]
@@ -131,19 +82,6 @@ public sealed class FakePromptSessionTests
     }
 
     [Fact]
-    public async Task ADirectRequestWhileTheSessionIsWorking_Throws()
-    {
-        FakePromptSession session = Session().Hang();
-        await session.Send("work");
-        await Eventually(() => session.State == PromptSessionState.Working && session.Prompts.Count == 1);
-
-        PromptSessionStateException exception = await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Request("ask"));
-
-        Assert.Equal(PromptSessionState.Working, exception.State);
-        session.Dispose();
-    }
-
-    [Fact]
     public async Task AMixedRequestIsAnsweredWithTheLastMessageOfTheWorkItIsMixedInto()
     {
         FakePromptSession session = Session().Reply(new Answer("fine", 2));
@@ -155,30 +93,27 @@ public sealed class FakePromptSessionTests
     }
 
     [Fact]
-    public async Task AForkRequestIsAskedInACopyAndLeavesTheSessionAlone()
+    public async Task AMixedRequestWhoseAnswerDoesNotFollowItsSchemaFails()
     {
-        FakePromptSession session = Session().Reply("side answer");
-        Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        FakePromptSession session = Session().Reply("no json");
 
-        Assert.Equal("side answer", await session.Request("side", new PromptRequestOptions { Mode = PromptRequestMode.Fork }));
-
-        Assert.Empty(session.Prompts);
-        Assert.Empty(recorder.Values);
-        Assert.Equal(PromptSessionState.Waiting, session.State);
+        Assert.Equal("no json", (await PromptAssert.Fails(PromptFailureKind.InvalidOutput, () => session.Request<Answer>("rate", new PromptRequestOptions { Mode = PromptRequestMode.Mixed }))).Output);
     }
 
     [Fact]
-    public async Task TheEventsCompleteWhenTheSessionIsDisposed()
+    public async Task AMixedRequestThatStillWaitsWhenTheSessionIsDisposedOfFails()
     {
-        FakePromptSession session = Session();
-        Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        FakePromptSession session = Session().Hang();
+        session.ReadsSteeredInput = false;
+        await session.Send("work");
+        await Eventually(() => session.State == PromptSessionState.Working && session.Prompts.Count == 1);
+        Task<string> waiting = session.Request("later", new PromptRequestOptions { Mode = PromptRequestMode.Mixed });
 
-        await session.DisposeAsync();
-        await recorder.Ended();
+        session.Dispose();
 
-        Assert.True(recorder.IsCompleted);
+        await Assert.ThrowsAnyAsync<Exception>(() => waiting.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.False(waiting.Exception?.InnerException is TimeoutException);
+        Assert.True(waiting.IsCompleted);
     }
 
     private async Task Eventually(Func<bool> condition)
@@ -268,8 +203,8 @@ public sealed class FakePromptSessionTests
     {
         FakePromptSession session = Session().Fail("rate limited").Fail("overloaded").Reply("finally");
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
+        await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
         string answer = await session.Request("go");
 
         Assert.Equal("finally", answer);
@@ -283,9 +218,9 @@ public sealed class FakePromptSessionTests
         PromptFailure limit = new() { Kind = PromptFailureKind.UsageLimit, Message = "used up" };
         FakePromptSession session = Session().Fail(limit).Fail(limit);
         Recorder<PromptEvent> recorder = new();
-        session.Subscribe(recorder);
+        recorder.Watch(session);
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
         await session.Send("go");
         for (int attempt = 0; attempt < 400 && !recorder.Values.OfType<PromptFailureEvent>().Any(); attempt++)
         {
@@ -329,15 +264,6 @@ public sealed class FakePromptSessionTests
     }
 
     [Fact]
-    public async Task ASchemaThatIsNotAnObjectIsRefusedLikeInProduction()
-    {
-        FakePromptSession session = Session().Reply("ok");
-
-        await Assert.ThrowsAsync<ArgumentException>(() => session.Request("x", new PromptRequestOptions { Schema = JsonDocument.Parse("""{"type":"array"}""").RootElement }));
-        Assert.Equal("ok", await session.Request("fine"));
-    }
-
-    [Fact]
     public async Task AForkHasTheConversationTheConfigurationAndTheScriptButGoesItsOwnWay()
     {
         FakePromptSession session = Session().Reply("first").Reply("shared");
@@ -362,12 +288,12 @@ public sealed class FakePromptSessionTests
     [Fact]
     public async Task HistoryShowsThePromptsAndWhatTheAiDidNewestFirstAndCanBePaged()
     {
-        FakePromptSession session = Session().Reply(new PromptMessageEvent { Text = "reading" }, new PromptToolCallEvent { Id = "1", Name = "read_file", Input = """{"path":"a"}""" }, new PromptToolResultEvent { Id = "1", Output = "file" }, new PromptMessageEvent { Text = "done" });
+        FakePromptSession session = Session().Reply(new PromptMessageEvent { Text = "reading" }, new PromptToolCallEvent { Id = "1", Name = "read_file", Input = JsonElement.Parse("""{"path":"a"}""") }, new PromptToolResultEvent { Id = "1", Output = "file" }, new PromptMessageEvent { Text = "done" });
         await session.Request("go");
 
         IReadOnlyList<PromptHistoryEntry> all = await session.GetHistory().Take(100).ToListAsync();
         IReadOnlyList<PromptHistoryEntry> newest = await session.GetHistory().Take(2).ToListAsync();
-        IReadOnlyList<PromptHistoryEntry> older = await session.GetHistory().OlderThan(newest[^1].Point).Take(100).ToListAsync();
+        IReadOnlyList<PromptHistoryEntry> older = await session.GetHistory(newest[^1].Point).Take(100).ToListAsync();
         IReadOnlyList<PromptHistoryEntry> newer = await session.GetHistory().NewerThan(all[^1].Point).Take(100).ToListAsync();
 
         Assert.Equal(["done", "file", """{"path":"a"}""", "reading", "go"], all.Select(entry => entry.Text));
@@ -377,34 +303,6 @@ public sealed class FakePromptSessionTests
         Assert.Equal(["""{"path":"a"}""", "reading", "go"], older.Select(entry => entry.Text));
         Assert.Equal(all.Take(4).Select(entry => entry.Text), newer.Select(entry => entry.Text));
         Assert.Empty(await Session().GetHistory().Take(5).ToListAsync());
-    }
-
-    [Fact]
-    public async Task AMessageAndItsPromptAreTheWholeHistoryOfAShortExchange()
-    {
-        FakePromptSession session = Session().Reply(new PromptMessageEvent { Text = "partial" });
-        await session.Request("go");
-
-        Assert.Equal(["partial", "go"], (await session.GetHistory().Take(10).ToListAsync()).Select(entry => entry.Text));
-    }
-
-    [Fact]
-    public async Task PromptsWaitForTheirTurnOneAtATime()
-    {
-        int running = 0;
-        int most = 0;
-        FakePromptSession session = Session().ReplyWith(_ =>
-        {
-            most = Math.Max(most, Interlocked.Increment(ref running));
-            Thread.Sleep(30);
-            Interlocked.Decrement(ref running);
-            return [new PromptMessageEvent { Text = "ok" }];
-        });
-
-        await Task.WhenAll(Enumerable.Range(0, 5).Select(number => session.Request($"p{number}")));
-
-        Assert.Equal(1, most);
-        Assert.Equal(5, session.Prompts.Count);
     }
 
     [Fact]
@@ -418,98 +316,18 @@ public sealed class FakePromptSessionTests
         Assert.Matches("^[0-9a-f]{32}$", plain.Id);
     }
 
-    private async Task<FakePromptSession> Talked()
-    {
-        FakePromptSession session = Session().Reply("one").Reply("two").Reply("three");
-        await session.Request("first");
-        await session.Request("second");
-        await session.Request("third");
-        return session;
-    }
-
-    [Fact]
-    public async Task Fork_AtAnEntry_HoldsTheConversationThroughTheTurnOfThatEntryAndLeavesTheOriginalAlone()
-    {
-        FakePromptSession session = await Talked();
-        IReadOnlyList<PromptHistoryEntry> history = await session.GetHistory().Take(100).ToListAsync();
-
-        FakePromptSession fork = (FakePromptSession)await session.Fork(history.Single(entry => entry.Text == "two"));
-        FakePromptSession first = (FakePromptSession)await session.Fork(history.Single(entry => entry.Text == "first"));
-
-        Assert.Equal(["first", "one", "second", "two"], (await fork.GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text).Reverse());
-        Assert.Equal(["first", "one"], (await first.GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text).Reverse());
-        Assert.Equal(["first", "second"], fork.Prompts.Select(prompt => prompt.Text));
-        Assert.Equal(6, (await session.GetHistory().Take(100).ToListAsync()).Count);
-    }
-
-    [Fact]
-    public async Task Move_SetsTheWorkspacePathToTheFolderOrClearsItAndKeepsTheConversation()
-    {
-        using TempFolder folder = new();
-        FakePromptSession session = await Talked();
-
-        await session.Move(folder.Path);
-        Assert.Equal(folder.Path, session.WorkspacePath);
-
-        await session.Move(null);
-        Assert.StartsWith(Path.GetTempPath(), session.WorkspacePath);
-        Assert.NotEqual(folder.Path, session.WorkspacePath);
-        Assert.Equal(6, (await session.GetHistory().Take(100).ToListAsync()).Count);
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => session.Move(Path.Combine(folder.Path, "missing")));
-        await session.DisposeAsync();
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Move(null));
-    }
-
-    [Fact]
-    public async Task Rewind_TakesTheConversationBackToTheEndOfThatTurn()
-    {
-        FakePromptSession session = await Talked();
-        PromptHistoryEntry second = (await session.GetHistory().Take(100).ToListAsync()).Single(entry => entry.Text == "second");
-
-        await session.Rewind(second);
-
-        Assert.Equal(["first", "one", "second", "two"], (await session.GetHistory().Take(100).ToListAsync()).Select(entry => entry.Text).Reverse());
-        Assert.Equal(["first", "second"], session.Prompts.Select(prompt => prompt.Text));
-    }
-
-    [Fact]
-    public async Task ForkAndRewind_AtAnEntryThatIsNotInTheConversation_Fail()
-    {
-        FakePromptSession session = await Talked();
-        PromptHistoryEntry stranger = new() { Event = new PromptInputEvent { Text = "x" }, Point = new PromptHistoryPoint(999) };
-
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Fork(stranger));
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Rewind(stranger));
-        await Assert.ThrowsAsync<ArgumentNullException>(() => session.Rewind(null!));
-    }
-
     [Fact]
     public async Task Compact_IsCountedAndGetContextReportsWhatTheTestSet()
     {
         FakePromptSession session = Session();
 
-        Assert.Equal(new PromptContext { Tokens = 0, Limit = 0 }, await session.GetContext());
+        Assert.Equal(new PromptContext { Tokens = 0 }, await session.GetContext());
         session.Context = new PromptContext { Tokens = 50, Limit = 200 };
         await session.Compact();
         await session.Compact();
 
         Assert.Equal(2, session.Compactions);
         Assert.Equal(0.25, (await session.GetContext()).Used);
-    }
-
-    [Fact]
-    public async Task SendWithANoteDeliversTheNoteWithThatInputOnly()
-    {
-        FakePromptSession session = Session().Reply("a").Reply("b");
-
-        await session.Send("first", new PromptSendOptions { Notes = ["one"] });
-        await Eventually(() => session.State == PromptSessionState.Waiting && session.Prompts.Count == 1);
-        await session.Send("second");
-        await Eventually(() => session.State == PromptSessionState.Waiting && session.Prompts.Count == 2);
-
-        Assert.Equal(["one"], session.Prompts[0].Notes);
-        Assert.Empty(session.Prompts[1].Notes);
-        await Assert.ThrowsAsync<ArgumentException>(() => session.Send("x", new PromptSendOptions { Notes = [" "] }));
     }
 
     [Fact]
@@ -523,55 +341,6 @@ public sealed class FakePromptSessionTests
 
         Assert.Equal(["one"], session.Prompts[0].Notes);
         Assert.Equal(["two"], session.Prompts[1].Notes);
-    }
-
-    [Fact]
-    public async Task ANoteSentWhileThePromptRunsIsRecordedWithTheSteeredInput()
-    {
-        FakePromptSession session = Session().Hang();
-        await session.Send("work");
-        await Eventually(() => session.State == PromptSessionState.Working && session.Prompts.Count == 1);
-
-        await session.Send("and this", new PromptSendOptions { Notes = ["the build passes"] });
-
-        Assert.Equal(["the build passes"], session.Prompts.Single().SteeredNotes);
-        session.Dispose();
-    }
-
-    [Fact]
-    public async Task TheOperations_AfterDisposal_Throw()
-    {
-        FakePromptSession session = Session();
-        await session.DisposeAsync();
-
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Compact());
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.GetContext());
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Rewind(new PromptHistoryEntry { Event = new PromptInputEvent { Text = "x" } }));
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Fork(new PromptHistoryEntry { Event = new PromptInputEvent { Text = "x" } }));
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Send("late"));
-    }
-
-    [Fact]
-    public async Task AForkOfASessionInItsAutomaticWorkspace_GetsAWorkspaceOfItsOwn()
-    {
-        FakePromptSession session = Session().Reply("x");
-
-        FakePromptSession fork = (FakePromptSession)await session.Fork();
-
-        Assert.NotEqual(session.WorkspacePath, fork.WorkspacePath);
-        Assert.Contains(fork.Id, fork.WorkspacePath, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task TheWorkspacePath_IsCopiedToAFork()
-    {
-        using TempFolder folder = new();
-        FakePromptSession session = Session().Reply("x");
-        await session.Move(folder.Path);
-
-        FakePromptSession fork = (FakePromptSession)await session.Fork();
-
-        Assert.Equal(folder.Path, fork.WorkspacePath);
     }
 
     [Fact]
@@ -591,51 +360,171 @@ public sealed class FakePromptSessionTests
         Assert.Empty(await session.Workspace.List(".liveai-temp").ToListAsync());
     }
 
-    [Fact]
-    public async Task Request_AnAnswerThatDoesNotFollowTheSchema_Fails()
+    [Theory]
+    [InlineData(PromptProvider.Claude, 1)]
+    [InlineData(PromptProvider.Codex, 2)]
+    public async Task InputSentToRunningWork_IsRecordedWithItsNotesAndItsFilesWhereTheToolTakesThem(PromptProvider provider, int prompts)
     {
-        FakePromptSession session = Session().Reply("""{"word":1}""");
-        PromptRequestOptions options = new() { Schema = JsonDocument.Parse("""{"type":"object","properties":{"word":{"type":"string"}}}""").RootElement };
+        await using FakePromptSession session = new FakePromptSession(provider: provider).Hang().Reply("ok");
+        PromptAttachment file = new() { Name = "a.png", MediaType = "image/png", Content = new byte[] { 1 } };
+        await session.Send("work");
+        await Eventually(() => session.State == PromptSessionState.Working && session.Prompts.Count == 1);
 
-        PromptSessionOutputException exception = await Assert.ThrowsAsync<PromptSessionOutputException>(() => session.Request("go", options));
+        await session.Send("and this", new PromptSendOptions { Notes = ["the build passes"] });
+        await session.Send("and that", new PromptSendOptions { Attachments = [file] });
 
-        Assert.Contains("$.word", exception.Message);
+        FakePrompt work = session.Prompts.Single();
+        Assert.Equal(["the build passes"], work.SteeredNotes);
+        Assert.Equal(prompts == 1 ? ["and this", "and that"] : ["and this"], work.Steered);
+        Assert.Equal(prompts == 1 ? [file] : [], work.SteeredAttachments);
+        await session.Interrupt();
+        await Eventually(() => session.State == PromptSessionState.Waiting);
+        Assert.Equal(prompts, session.Prompts.Count);
     }
 
     [Fact]
-    public async Task Request_ASchemaThatCannotBeChecked_IsRefused()
+    public async Task WhatWasWrittenBeforeAnInterrupt_IsNoAnswerToAMixedRequest()
     {
-        PromptRequestOptions options = new() { Schema = JsonDocument.Parse("""{"type":"object","allOf":[{"$ref":"#"}]}""").RootElement };
+        await using FakePromptSession session = new FakePromptSession().AnswerWith((_, cancellation) => Partly(cancellation));
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        Task<string> request = session.Request("go", new PromptRequestOptions { Mode = PromptRequestMode.Mixed });
+        await Eventually(() => recorder.Values.OfType<PromptMessageEvent>().Any());
 
-        await Assert.ThrowsAsync<ArgumentException>(() => Session().Request("go", options));
+        await session.Interrupt();
+
+        Assert.Equal("partial", (await PromptAssert.Fails(PromptFailureKind.Interrupted, () => request)).Output);
+    }
+
+    [Theory]
+    [InlineData(false, PromptRequestMode.Direct)]
+    [InlineData(true, PromptRequestMode.Direct)]
+    [InlineData(true, PromptRequestMode.Mixed)]
+    public async Task ARequestThatIsEnded_SaysHowAndHasWhatWasWritten(bool closing, PromptRequestMode mode)
+    {
+        await using FakePromptSession session = new FakePromptSession().AnswerWith((_, cancellation) => Partly(cancellation));
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+        Task<string> request = session.Request("go", new PromptRequestOptions { Mode = mode });
+        await Eventually(() => recorder.Values.OfType<PromptMessageEvent>().Any());
+
+        if (closing)
+        {
+            session.Dispose();
+        }
+        else
+        {
+            await session.Interrupt();
+        }
+
+        Assert.Equal("partial", (await PromptAssert.Fails(closing ? PromptFailureKind.Disposed : PromptFailureKind.Interrupted, () => request)).Output);
     }
 
     [Fact]
-    public async Task Switch_ChangesTheProviderAndKeepsTheConversation()
+    public async Task Switch_TakesTheKeyOfTheSetupAndARewindPastItTheEarlierOne()
     {
-        await using FakePromptSession session = new FakePromptSession("old").Reply("one").Reply("two");
+        FakePrompter prompter = new() { OnCreate = session => session.Reply("one") };
+        await using FakePromptSession session = (FakePromptSession)await prompter.Create(new ClaudeSetup { ApiKey = "old" });
         await session.Request("first");
-        session.Configuration.Model = PromptModelTarget.Named("opus");
 
         await session.Switch(new CodexSetup { ApiKey = "new" });
-        await session.Request("second");
-
         Assert.Equal((PromptProvider.Codex, "new"), (session.Provider, session.ApiKey));
-        Assert.Null(session.Configuration.Model.Name);
-        Assert.Equal(4, await session.GetHistory().CountAsync());
+
+        await session.Rewind((await session.GetHistory().ToListAsync())[0].Point);
+        Assert.Equal((PromptProvider.Claude, "old"), (session.Provider, session.ApiKey));
+    }
+
+    private async IAsyncEnumerable<PromptEvent> Partly([EnumeratorCancellation] CancellationToken cancellation)
+    {
+        yield return new PromptMessageEvent { Text = "partial" };
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
     }
 
     [Fact]
-    public async Task Switch_WhileTheSessionWorks_IsRefused()
+    public async Task CallTool_RunsAToolOfTheApplicationAndReportsIt()
     {
-        await using FakePromptSession session = new FakePromptSession().Hang();
-        Task<string> held = session.Request("first");
+        FakePromptSession session = Session();
+        Recorder<PromptEvent> recorder = new();
+        session.Watch(recorder.Add);
+        session.Transient.Tools.Add(PromptTool.Create<Details, string>("note", "n", (input, call, _) =>
+        {
+            call.Output.Report("writing");
+            return Task.FromResult($"got {input.Note}");
+        }));
 
-        await Assert.ThrowsAsync<PromptSessionStateException>(() => session.Switch(new CodexSetup()));
+        PromptToolResult result = await session.CallTool("note", """{"note":"x"}""");
+
+        Assert.Equal(("got x", false), (result.Text, result.IsError));
+        await recorder.Until(values => values.OfType<PromptToolResultEvent>().Any());
+        Assert.Collection(
+            recorder.Values,
+            happened => Assert.Equal(("call-1", "liveai", "note"), (Assert.IsType<PromptToolCallEvent>(happened).Id, ((PromptToolCallEvent)happened).Server, ((PromptToolCallEvent)happened).Name)),
+            happened => Assert.Equal(new PromptToolOutputEvent { CallId = "call-1", Text = "writing" }, happened),
+            happened => Assert.Equal(new PromptToolResultEvent { Id = "call-1", Output = "got x" }, happened));
+    }
+
+    [Fact]
+    public async Task CallTool_GivesMistakesAndFailuresAsTheAiSeesThem()
+    {
+        FakePromptSession session = Session();
+        bool ran = false;
+        session.Transient.Tools.Add(PromptTool.Create<Details, string>("note", "n", (_, _) =>
+        {
+            ran = true;
+            throw new InvalidOperationException("broke");
+        }));
+
+        PromptToolResult wrong = await session.CallTool("note", """{"note":5}""");
+        Assert.False(ran);
+        PromptToolResult broken = await session.CallTool("note", """{"note":"x"}""");
+
+        Assert.True(wrong.IsError);
+        Assert.Contains("do not fit its input schema", wrong.Text, StringComparison.Ordinal);
+        Assert.Equal((true, "broke"), (broken.IsError, broken.Text));
+        await Assert.ThrowsAsync<ArgumentException>(() => session.CallTool("other"));
+        await Assert.ThrowsAsync<ArgumentException>(() => session.CallTool("note", "[]"));
+    }
+
+    [Fact]
+    public async Task CallTool_IsCancelledByAnInterruptAndByTheEndOfTheSession()
+    {
+        FakePromptSession session = Session().Hang();
+        session.Transient.Tools.Add(PromptTool.Create("wait", "w", async cancellation =>
+        {
+            await Task.Delay(Timeout.Infinite, cancellation);
+            return "never";
+        }));
+        await session.Send("work");
+        await Eventually(() => session.State == PromptSessionState.Working && session.Prompts.Count == 1);
+
+        Task<PromptToolResult> first = session.CallTool("wait");
         await session.Interrupt();
-        await held;
-        await session.Switch(new CodexSetup());
+        Assert.Equal("The call was cancelled.", (await first.WaitAsync(TimeSpan.FromSeconds(10))).Text);
+        Task<PromptToolResult> second = session.CallTool("wait");
+        session.Dispose();
 
-        Assert.Equal(PromptProvider.Codex, session.Provider);
+        Assert.True((await second.WaitAsync(TimeSpan.FromSeconds(10))).IsError);
+        await PromptAssert.Fails(PromptFailureKind.Disposed, () => session.CallTool("wait"));
+    }
+
+    [Fact]
+    public async Task WriteOutput_IsReported()
+    {
+        FakePromptSession session = Session();
+        Recorder<PromptEvent> recorder = new();
+        session.Watch(recorder.Add);
+
+        session.WriteOutput(new PromptToolOutputEvent { TaskId = "task-1", Text = "line" });
+
+        await recorder.Until(values => values.OfType<PromptToolOutputEvent>().Any());
+        Assert.Equal(new PromptToolOutputEvent { TaskId = "task-1", Text = "line" }, Assert.Single(recorder.Values));
+    }
+
+    [Fact]
+    public async Task Reply_WithGeneratedCode_WritesTheObjectAsTheSessionReadsIt()
+    {
+        FakePromptSession session = Session().Reply(new Answer("x", 1), GeneratedJson.Default.Answer);
+
+        Assert.Equal(new Answer("x", 1), await session.Request("a", GeneratedJson.Default.Answer));
     }
 }

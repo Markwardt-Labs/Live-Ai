@@ -34,19 +34,19 @@ internal static class PromptModelSettings
         /// <param name="capability">How capable the model should be.</param>
         /// <param name="preferred">The name of the model the caller asked for, or <see langword="null" /> to pick by capability.</param>
         /// <returns>The model.</returns>
-        /// <exception cref="PromptSessionException">The tool offers no usable model, or not the one asked for.</exception>
+        /// <exception cref="PromptException">The tool offers no usable model, or not the one asked for.</exception>
         public PromptModel ChooseFor(PromptCapability capability, string? preferred = null)
         {
             List<PromptModel> usable = [.. models.Where(model => model.CallsTools != false)];
 
             if (usable.Count == 0)
             {
-                throw new PromptSessionException("The tool offers no model that can use tools.");
+                throw new PromptException("The tool offers no model that can use tools.");
             }
 
             if (!string.IsNullOrWhiteSpace(preferred))
             {
-                return usable.FirstOrDefault(model => string.Equals(model.Id, preferred, StringComparison.OrdinalIgnoreCase) || string.Equals(model.Name, preferred, StringComparison.OrdinalIgnoreCase) || model.Id.EndsWith("/" + preferred, StringComparison.OrdinalIgnoreCase)) ?? throw new PromptSessionException($"The tool does not offer a model '{preferred}'.");
+                return usable.FirstOrDefault(model => string.Equals(model.Id, preferred, StringComparison.OrdinalIgnoreCase) || string.Equals(model.Name, preferred, StringComparison.OrdinalIgnoreCase) || model.Id.EndsWith("/" + preferred, StringComparison.OrdinalIgnoreCase)) ?? throw new PromptException(PromptFailureKind.Configuration, $"The tool does not offer a model '{preferred}'.", "missing_model");
             }
 
             int wanted = (int)capability;

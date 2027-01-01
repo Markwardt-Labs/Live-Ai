@@ -11,12 +11,12 @@ public sealed record PromptContext
     public required long Tokens { get; init; }
 
     /// <summary>
-    /// Gets how many tokens the context window of the model holds.
+    /// Gets how many tokens the context window of the model holds, or <see langword="null" /> when it is not known.
     /// </summary>
-    public required long Limit { get; init; }
+    public long? Limit { get; init; }
 
     /// <summary>
-    /// Gets the part of the window that is used, from 0 (none) to 1 (all of it), so 0.5 is half, or 0 when the size of the window is not known.
+    /// Gets the part of the window that is used, from 0 (none) to 1 (all of it), so 0.5 is half, or <see langword="null" /> when the size of the window is not known.
     /// </summary>
-    public double Used => Limit > 0 ? Math.Min(1d, (double)Tokens / Limit) : 0;
+    public double? Used => Limit is > 0 and long limit ? Math.Min(1d, (double)Tokens / limit) : null;
 }

@@ -219,17 +219,7 @@ internal sealed class PromptHandover : IPromptHandover
     }
 
     private string Argument(PromptToolCallEvent call, string name)
-    {
-        try
-        {
-            using JsonDocument input = JsonDocument.Parse(call.Input);
-            return input.RootElement.ValueKind == JsonValueKind.Object && input.RootElement.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : string.Empty;
-        }
-        catch (JsonException)
-        {
-            return string.Empty;
-        }
-    }
+        => call.Input.ValueKind == JsonValueKind.Object && call.Input.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : string.Empty;
 
     private sealed record Item(string Text, int Rank, bool IsCall);
 }

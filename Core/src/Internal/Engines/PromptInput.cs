@@ -11,6 +11,11 @@ internal sealed record PromptInput
     public string? Id { get; init; }
 
     /// <summary>
+    /// Gets the identifier of the prompt whose work steered input is meant for, or <see langword="null" /> for whatever runs. That work can end, and the next one begin, before the process sees the input.
+    /// </summary>
+    public string? Work { get; init; }
+
+    /// <summary>
     /// Gets the text of the prompt.
     /// </summary>
     public required string Text { get; init; }

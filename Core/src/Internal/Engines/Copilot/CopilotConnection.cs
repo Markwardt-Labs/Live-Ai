@@ -6,6 +6,11 @@ namespace Markwardt.LiveAi;
 internal interface ICopilotConnection
 {
     /// <summary>
+    /// Gets a value indicating whether the process has closed its output, so that nothing more comes.
+    /// </summary>
+    bool IsClosed { get; }
+
+    /// <summary>
     /// Sends a request and waits for its answer.
     /// </summary>
     /// <param name="method">The method.</param>
@@ -13,7 +18,7 @@ internal interface ICopilotConnection
     /// <param name="answered">Sees the result before any message that follows it is read, or <see langword="null" />.</param>
     /// <param name="cancellation">Cancels the wait.</param>
     /// <returns>The result.</returns>
-    /// <exception cref="PromptSessionException">The request was refused, or the process stopped.</exception>
+    /// <exception cref="PromptException">The request was refused, or the process stopped.</exception>
     Task<JsonElement> Request(string method, JsonObject parameters, Action<JsonElement>? answered = null, CancellationToken cancellation = default);
 
     /// <summary>
@@ -24,14 +29,28 @@ internal interface ICopilotConnection
     Task<JsonElement?> Next(CancellationToken cancellation = default);
 
     /// <summary>
-    /// Drops the notifications that wait to be read.
+    /// Takes the notifications that wait to be read.
     /// </summary>
-    void Drain();
+    /// <returns>The notifications.</returns>
+    IReadOnlyList<JsonElement> Drain();
 }
 
 /// <inheritdoc />
 internal sealed class CopilotConnection : ICopilotConnection
 {
+    /// <summary>
+    /// Starts reading what the process writes.
+    /// </summary>
+    /// <param name="input">What the process reads.</param>
+    /// <param name="output">What the process writes.</param>
+    /// <param name="trace">Sees the messages, or <see langword="null" />.</param>
+    public CopilotConnection(Stream input, Stream output, IPromptTrace? trace = null)
+    {
+        this.input = input;
+        this.trace = trace;
+        _ = Task.Run(() => Pump(output));
+    }
+
     private readonly Stream input;
 
     private readonly IPromptTrace? trace;
@@ -46,18 +65,8 @@ internal sealed class CopilotConnection : ICopilotConnection
 
     private volatile bool closed;
 
-    /// <summary>
-    /// Starts reading what the process writes.
-    /// </summary>
-    /// <param name="input">What the process reads.</param>
-    /// <param name="output">What the process writes.</param>
-    /// <param name="trace">Sees the messages, or <see langword="null" />.</param>
-    public CopilotConnection(Stream input, Stream output, IPromptTrace? trace = null)
-    {
-        this.input = input;
-        this.trace = trace;
-        _ = Task.Run(() => Pump(output));
-    }
+    /// <inheritdoc />
+    public bool IsClosed => closed;
 
     /// <inheritdoc />
     public async Task<JsonElement> Request(string method, JsonObject parameters, Action<JsonElement>? answered = null, CancellationToken cancellation = default)
@@ -70,7 +79,7 @@ internal sealed class CopilotConnection : ICopilotConnection
         {
             if (closed)
             {
-                throw new PromptSessionException("Copilot stopped.");
+                throw new PromptException("Copilot stopped.");
             }
 
             await Write(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters }.ToJsonString(), cancellation);
@@ -97,11 +106,16 @@ internal sealed class CopilotConnection : ICopilotConnection
     }
 
     /// <inheritdoc />
-    public void Drain()
+    public IReadOnlyList<JsonElement> Drain()
     {
-        while (notifications.Reader.TryRead(out _))
+        List<JsonElement> waiting = [];
+
+        while (notifications.Reader.TryRead(out JsonElement message))
         {
+            waiting.Add(message);
         }
+
+        return waiting;
     }
 
     private async Task Write(string message, CancellationToken cancellation = default)
@@ -147,7 +161,7 @@ internal sealed class CopilotConnection : ICopilotConnection
 
             foreach (Pending waiting in pending.Values)
             {
-                waiting.Answer.TrySetException(new PromptSessionException("Copilot stopped."));
+                waiting.Answer.TrySetException(new PromptException("Copilot stopped."));
             }
         }
     }
@@ -186,7 +200,7 @@ internal sealed class CopilotConnection : ICopilotConnection
         {
             if (message.TryGetProperty("error", out JsonElement error))
             {
-                waiting.Answer.TrySetException(new PromptSessionException(error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out JsonElement text) && text.GetString() is { Length: > 0 } reason ? reason : "Copilot refused a request."));
+                waiting.Answer.TrySetException(new PromptException(error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out JsonElement text) && text.GetString() is { Length: > 0 } reason ? reason : "Copilot refused a request."));
             }
             else
             {

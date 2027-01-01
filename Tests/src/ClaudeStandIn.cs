@@ -15,11 +15,14 @@ internal sealed class ClaudeStandIn : ProviderHarness
             printf '%s\n' "$@" > "$PWD/args.txt"
             dir="$CLAUDE_CONFIG_DIR/projects/p"
             mkdir -p "$dir"
-            resume=; fork=; at=
+            resume=; fork=; at=; model=; partial=; good=; bad=
             while [ $# -gt 0 ]; do
               case "$1" in
               --resume) resume=$2; shift;;
+              --model) model=$2; shift;;
               --fork-session) fork=1;;
+              --include-partial-messages) partial=1;;
+              --mcp-config) good=$(grep -c '"good"' "$2"); bad=$(grep -c '"bad"' "$2"); shift;;
               --resume-session-at) at=$2; shift;;
               esac
               shift
@@ -33,11 +36,16 @@ internal sealed class ClaudeStandIn : ProviderHarness
               fi
             fi
             record() { printf '{"type":"%s","uuid":"%s","sessionId":"%s","timestamp":"%s","message":{"role":"%s","content":%s}}\n' "$1" "$2" "$sid" "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$1" "$3" >> "$dir/$sid.jsonl"; }
+            # What the conversation takes since it was last compacted.
+            size() { awk '/<command-name>\/compact/ { size = 0; next } { size += length($0) } END { print int(size / 4) }' "$dir/$sid.jsonl"; }
             input() {
+              printf '%s' "$model" > "$PWD/model.txt"
               uuid=$(printf '%s' "$1" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
               text=$(printf '%s' "$1" | grep -o 'mk-[a-z]*-[a-z]*' | tail -n 1)
               if [ -z "$uuid" ]; then next; uuid=u$n; fi
               said=$(printf '%s' "$1" | sed -n 's/.*"content":\("\([^"\\]\|\\.\)*"\).*/\1/p')
+              if [ "$said" = '"/compact"' ]; then said='"<command-name>/compact</command-name>"'; fi
+              if [ -z "$begun" ]; then begun=1; echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$sid\"}"; fi
               record user "$uuid" "${said:-\"$text\"}"
               grep '^{"type":"user"' "$dir/$sid.jsonl" | grep -o 'mk-[a-z]*-[a-z]*' > "$PWD/seen.txt"
               echo "{\"type\":\"user\",\"isReplay\":true,\"uuid\":\"$uuid\",\"message\":{}}"
@@ -48,14 +56,29 @@ internal sealed class ClaudeStandIn : ProviderHarness
               echo "{\"type\":\"assistant\",\"session_id\":\"$sid\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"re:$text\"}]}}"
               echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$sid\"}"
             }
+            # The names of the servers of the tests say how they do.
+            servers() {
+              list=
+              if [ "${good:-0}" != 0 ]; then list="{\"name\":\"good\",\"status\":\"connected\"}"; fi
+              if [ "${bad:-0}" != 0 ]; then list="$list${list:+,}{\"name\":\"bad\",\"status\":\"failed\"$1}"; fi
+            }
             while IFS= read -r line; do
               printf '%s\n' "$line" >> "$PWD/inputs.txt"
               case "$line" in
               *'"type":"control_request"'*)
                 rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-                echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$rid\",\"response\":{}}}"
+                found=
+                case "$line" in
+                *'"subtype":"set_model"'*) model=$(printf '%s' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p');;
+                *'"subtype":"mcp_status"'*) sleep 0.2; servers ',"error":"refused"'; found="\"mcpServers\":[$list]";;
+                *'"subtype":"get_context_usage"'*) found="\"totalTokens\":$(size),\"maxTokens\":200000";;
+                esac
+                echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$rid\",\"response\":{$found}}}"
                 continue;;
-              *'"type":"user"'*) input "$line";;
+              *'"type":"user"'*)
+                servers
+                echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$sid\",\"mcp_servers\":[$list]}"
+                input "$line";;
               *) continue;;
               esac
               retry() { echo "{\"type\":\"system\",\"subtype\":\"api_retry\",\"attempt\":1,\"max_retries\":10,\"retry_delay_ms\":10,\"error_status\":$1,\"error\":\"$2\"}"; }
@@ -75,17 +98,20 @@ internal sealed class ClaudeStandIn : ProviderHarness
               esac
               case "$text" in
               mk-note-*)
-                stream() { echo "{\"type\":\"stream_event\",\"event\":{$1}}"; }
+                stream() { if [ -n "$partial" ]; then echo "{\"type\":\"stream_event\",\"event\":{$1}}"; fi; }
+                whole() { if [ -z "$partial" ]; then echo "{\"type\":\"assistant\",\"session_id\":\"$sid\",\"message\":{\"id\":\"m$text\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1},\"content\":[$1]}}"; fi; }
                 block() {
                   stream "\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\"}"
                   stream "\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"$1\"}"
                   stream "\"type\":\"content_block_stop\""
+                  whole "{\"type\":\"thinking\",\"thinking\":\"$1\"}"
                   next; echo "{\"type\":\"assistant\",\"uuid\":\"a$n\",\"sessionId\":\"$sid\",\"message\":{\"id\":\"m$text\",\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"$1\"}]}}" >> "$dir/$sid.jsonl"
                 }
                 stream "\"type\":\"message_start\",\"message\":{}"
                 block why
                 block "note:$text"
                 stream "\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\"}"
+                whole "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__liveai__gate\",\"input\":{}}"
                 next; echo "{\"type\":\"assistant\",\"uuid\":\"a$n\",\"sessionId\":\"$sid\",\"message\":{\"id\":\"m$text\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__liveai__gate\",\"input\":{}}]}}" >> "$dir/$sid.jsonl"
                 stream "\"type\":\"message_stop\""
                 answer;;
@@ -96,16 +122,35 @@ internal sealed class ClaudeStandIn : ProviderHarness
                   *'"subtype":"interrupt"'*) echo "{\"type\":\"result\",\"is_error\":true,\"subtype\":\"error_during_execution\",\"session_id\":\"$sid\"}"; break;;
                   esac
                 done;;
+              mk-part-*)
+                if [ -n "$partial" ]; then
+                  echo "{\"type\":\"stream_event\",\"session_id\":\"$sid\",\"event\":{\"type\":\"message_start\",\"message\":{}}}"
+                  echo "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\"}}}"
+                  for piece in part: "$text"; do echo "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$piece\"}}}"; done
+                fi
+                : > "$PWD/part"; : > "$PWD/busy"
+                while IFS= read -r line; do
+                  case "$line" in
+                  *'"subtype":"interrupt"'*)
+                    if [ -z "$partial" ]; then echo "{\"type\":\"assistant\",\"session_id\":\"$sid\",\"message\":{\"id\":\"m$text\",\"content\":[{\"type\":\"text\",\"text\":\"part:$text\"}]}}"; fi
+                    echo "{\"type\":\"result\",\"is_error\":true,\"subtype\":\"error_during_execution\",\"session_id\":\"$sid\"}"; break;;
+                  esac
+                done;;
               mk-flaky-*) retry 429 rate_limit; answer;;
               mk-fail-*) echo "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"$sid\",\"result\":\"the model failed\"}";;
               mk-json-*) structured "\"$text\"";;
               mk-mend-*|mk-wrong-*) structured 1;;
+              mk-work-*)
+                : > "$PWD/busy"
+                while [ ! -f "$PWD/release" ]; do sleep 0.02; done
+                answer;;
               mk-hold-*)
                 : > "$PWD/busy"
                 while IFS= read -r line; do
                   case "$line" in
                   *'"subtype":"interrupt"'*) echo "{\"type\":\"result\",\"is_error\":true,\"subtype\":\"error_during_execution\",\"session_id\":\"$sid\"}"; break;;
                   *'"type":"user"'*)
+                    printf '%s\n' "$line" >> "$PWD/inputs.txt"
                     input "$line"
                     while [ ! -f "$PWD/release" ]; do sleep 0.02; done
                     answer; break;;
@@ -115,9 +160,11 @@ internal sealed class ClaudeStandIn : ProviderHarness
               esac
             done
             if [ -f "$PWD/stay" ]; then while :; do sleep 0.1; done; fi
-            """), Temp.Combine("claude-state"));
+            """), Temp.Combine("claude-state")) { LogFolder = Temp.Combine("claude-logs") };
 
     public override IPromptEngine Engine => engine;
+
+    public override string Asked => File.ReadAllText(Temp.Combine("model.txt"));
 
     public override PromptSetup Setup(string workspace)
         => new ClaudeSetup { WorkspacePath = workspace, ApiKey = "key" };

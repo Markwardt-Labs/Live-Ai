@@ -96,7 +96,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     [Fact]
     public async Task TheHistoryOfAConversationThatIsGoneIsEmpty()
     {
-        OpenCodeEngine engine = Engine(command: temp.Script("opencode-gone", "echo 'Session not found: ses_gone' >&2\nexit 1"));
+        OpenCodeEngine engine = Engine(command: temp.Script("opencode-gone", "echo 'HTTP 404 Not Found' >&2\nexit 1"));
 
         Assert.Empty(await engine.ReadHistory("ses_gone").ToListAsync());
     }
@@ -151,6 +151,27 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TheInstructionsHaveTheSamePathWhenASessionIsLoaded_SinceTheAiIsToldOfAnother()
+    {
+        server.OnPrompt = _ => server.Reply("ok");
+        IPromptToolService service = Service(Engine());
+        string id;
+        string? path;
+
+        await using (IPromptSession session = await service.Create())
+        {
+            await session.Request("go");
+            id = session.Id;
+            path = (await fake.Config()).GetProperty("instructions")[0].GetString();
+        }
+
+        await using IPromptSession loaded = await service.Load(id);
+        await loaded.Request("go");
+
+        Assert.Equal(path, (await fake.Config()).GetProperty("instructions")[0].GetString());
+    }
+
+    [Fact]
     public async Task ASessionThatWasStoredIsLookedUpAndNotCreatedAgain()
     {
         server.OnPrompt = _ => server.Reply("ok");
@@ -179,7 +200,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         server.SessionId = "ses_other";
 
         await using IPromptSession loaded = await service.Load(id);
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => loaded.Request("two"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => loaded.Request("two"));
 
         Assert.Contains("Session not found", exception.Message);
     }
@@ -201,9 +222,9 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
 
         Assert.Equal<PromptEvent>(
         [
-            new PromptToolCallEvent { Id = "c1", Server = "liveai", Name = "read_file", Input = """{"path":"a.txt"}""" },
+            new PromptToolCallEvent { Id = "c1", Server = "liveai", Name = "read_file", Input = JsonElement.Parse("""{"path":"a.txt"}""") },
             new PromptToolResultEvent { Id = "c1", Output = "file text", IsError = false },
-            new PromptToolCallEvent { Id = "c2", Server = null, Name = "shell_run", Input = "{}" },
+            new PromptToolCallEvent { Id = "c2", Server = null, Name = "shell_run", Input = JsonElement.Parse("{}") },
             new PromptToolResultEvent { Id = "c2", Output = "it broke", IsError = true },
             new PromptUsageEvent { Usage = new PromptUsage { InputTokens = 10, OutputTokens = 5 } }
         ], events);
@@ -263,7 +284,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         server.OnPrompt = _ => [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.execution.failed", new { error = new { type = "provider.invalid-request", message = "the model is unreachable" } })];
         await using IPromptSession session = await Create();
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Equal("the model is unreachable", exception.Message);
     }
@@ -290,7 +311,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         server.OnPrompt = _ => [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.retry.scheduled", new { attempt = 2, error = new { type, message = "no", status } }), FakeOpenCodeServer.Step.Interrupted()];
         await using IPromptSession session = await Create();
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Equal(("no", kind), (exception.Message, exception.Failure.Kind));
         Assert.Single(server.Requests, request => request is { Method: "POST", Path: "/api/session/ses_fake/interrupt" });
@@ -333,10 +354,10 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     public async Task TwoSessionsWithTheSameSetupExceptTheContextSizeEachRunWithTheirOwnSize()
     {
         server.OnPrompt = _ => server.Reply("ok");
-        Prompter prompter = TestServices.MakePrompter(options => new OpenCodeEngine(fake.Script(server), [ollama.Api], null, ((LocalSetup)options).Overrides.Models, ((LocalSetup)options).Overrides.Contexts) { ConnectWait = TimeSpan.FromSeconds(3), PollInterval = TimeSpan.FromMilliseconds(20) }, temp.Combine("data"));
-        LocalSetup small = new() { Overrides = new PromptServerSettings { Models = PromptCapabilityModels.All("gemma4:26b"), Contexts = PromptCapabilityContexts.All(8192) }, WorkspacePath = temp.Path };
+        Prompter prompter = TestServices.MakePrompter(options => new OpenCodeEngine(fake.Script(server), [ollama.Api], null, ((LocalSetup)options).Models, ((LocalSetup)options).Contexts) { ConnectWait = TimeSpan.FromSeconds(3), PollInterval = TimeSpan.FromMilliseconds(20) }, temp.Combine("data"));
+        LocalSetup small = new() { Models = PromptCapabilityModels.All("gemma4:26b"), Contexts = PromptCapabilityContexts.All(8192), WorkspacePath = temp.Path };
         await using IPromptSession first = await prompter.Create(small);
-        await using IPromptSession second = await prompter.Create(small with { Overrides = small.Overrides with { Contexts = PromptCapabilityContexts.All(16384) } });
+        await using IPromptSession second = await prompter.Create(small with { Contexts = PromptCapabilityContexts.All(16384) });
 
         string providerId = new LocalServer(ollama.Api).ProviderId;
         await first.Request("one");
@@ -369,7 +390,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     private async Task<int> StoredContext(IPromptSession session)
-        => JsonDocument.Parse(await File.ReadAllTextAsync(temp.Combine($"data/Sessions/{session.Id}.json"))).RootElement.GetProperty("options").GetProperty("overrides").GetProperty("contexts").GetProperty("fast").GetInt32();
+        => JsonDocument.Parse(await File.ReadAllTextAsync(temp.Combine($"data/Sessions/{session.Id}.json"))).RootElement.GetProperty("options").GetProperty("contexts").GetProperty("fast").GetInt32();
 
     private async Task<IPromptSession> LocalSession(int context)
         => await TestServices.Make(new OpenCodeEngine(fake.Script(server), [ollama.Api], null, PromptCapabilityModels.All("gemma4:26b"), PromptCapabilityContexts.All(context)) { ConnectWait = TimeSpan.FromSeconds(3), PollInterval = TimeSpan.FromMilliseconds(20) }, temp.Combine("data")).Create(new PromptToolServiceOptions { WorkspacePath = temp.Path });
@@ -404,7 +425,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         await session.Request("what is this", new PromptRequestOptions { Attachments = [image], Notes = ["the user is in a hurry"] });
 
         JsonElement body = Assert.Single(server.Bodies("POST", "/api/session/ses_fake/prompt"));
-        Assert.StartsWith("Note from the host application: the user is in a hurry", body.GetProperty("text").GetString());
+        Assert.StartsWith("<system-reminder>\nNote from the host application: the user is in a hurry\n</system-reminder>\n\n", body.GetProperty("text").GetString());
         JsonElement file = Assert.Single(body.GetProperty("files").EnumerateArray());
         Assert.Equal(($"data:image/png;base64,{Convert.ToBase64String([1, 2, 3])}", "pixel.png"), (file.GetProperty("uri").GetString(), file.GetProperty("name").GetString()));
     }
@@ -415,15 +436,14 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         server.OnPrompt = _ => [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Interrupted()];
         await using IPromptSession session = await Create();
         Recorder<PromptEvent> recorder = new();
-        using IDisposable watch = session.Subscribe(recorder);
+        using IDisposable watch = recorder.Watch(session);
 
         Task<string> asking = session.Request("slow");
         await WaitFor(() => Prompted(1));
         bool interrupted = await session.Interrupt();
-        string text = await asking.WaitAsync(TimeSpan.FromSeconds(20));
+        await PromptAssert.Fails(PromptFailureKind.Interrupted, () => asking.WaitAsync(TimeSpan.FromSeconds(20)));
 
         Assert.True(interrupted);
-        Assert.Equal(string.Empty, text);
         Assert.Single(server.Requests, request => request is { Method: "POST", Path: "/api/session/ses_fake/interrupt" });
         await recorder.Until(values => values.Any(output => output is PromptInterruptedEvent));
     }
@@ -434,7 +454,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         server.OnPrompt = _ => [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Steered("session.text.ended", new { ordinal = 0, text = "both done" }), Tokens(), FakeOpenCodeServer.Step.Event("session.execution.succeeded", new { })];
         await using IPromptSession session = await Create();
         Recorder<PromptEvent> recorder = new();
-        using IDisposable watch = session.Subscribe(recorder);
+        using IDisposable watch = recorder.Watch(session);
 
         await session.Send("first");
         await WaitFor(() => Prompted(1));
@@ -449,6 +469,23 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         Assert.Contains("be quick", prompts[1].GetProperty("text").GetString());
         await recorder.Until(values => values.OfType<PromptMessageEvent>().Any());
         Assert.Equal("both done", recorder.Values.OfType<PromptMessageEvent>().Single().Text);
+    }
+
+    [Fact]
+    public async Task SteeredInputTheServerRefuses_RunsAsTheNextWork()
+    {
+        server.RefusesSteered = true;
+        server.OnPrompt = body => body.GetProperty("text").GetString()!.EndsWith("first", StringComparison.Ordinal) ? [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Steered("session.text.ended", new { ordinal = 0, text = "one" }), Tokens(), FakeOpenCodeServer.Step.Event("session.execution.succeeded", new { })] : server.Reply("two");
+        await using IPromptSession session = await Create();
+        Recorder<PromptEvent> recorder = new();
+        using IDisposable watch = recorder.Watch(session);
+        await session.Send("first");
+        await WaitFor(() => Prompted(1));
+
+        await session.Send("second");
+        await recorder.Until(values => values.OfType<PromptMessageEvent>().Count() == 2);
+
+        Assert.Equal(["one", "two"], recorder.Values.OfType<PromptMessageEvent>().Select(message => message.Text));
     }
 
     private bool Withdrawn(string id)
@@ -490,6 +527,23 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SteeredInputThatNoExecutionTakesUp_IsTakenFromTheInboxAndRunsAsTheNextWork()
+    {
+        server.DeliversSteered = false;
+        server.OnPrompt = body => body.GetProperty("text").GetString()!.EndsWith("first", StringComparison.Ordinal) ? [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), Tokens(), FakeOpenCodeServer.Step.Steered("session.execution.succeeded", new { })] : server.Reply("done");
+        await using IPromptSession session = await Create();
+        await session.Send("first");
+        await WaitFor(() => Prompted(1));
+
+        await session.Send("second");
+        await WaitFor(() => Withdrawn("msg_2"));
+        await WaitFor(() => Prompted(3) && session.State == PromptSessionState.Waiting);
+
+        Assert.True(Withdrawn("msg_2"));
+        Assert.EndsWith("second", server.Bodies("POST", "/api/session/ses_fake/prompt")[^1].GetProperty("text").GetString());
+    }
+
+    [Fact]
     public async Task OpeningAStoredSession_DropsWhatAnEarlierServerLeftInItsInbox()
     {
         server.OnPrompt = _ => server.Reply("ok");
@@ -521,13 +575,25 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task GetContext_AfterACompaction_IsTheSummary()
+    {
+        server.OnPrompt = body => body.TryGetProperty("text", out _) ? server.Reply("ok") : Turn(FakeOpenCodeServer.Step.Event("session.compaction.started", new { reason = "manual" }), FakeOpenCodeServer.Step.Event("session.compaction.ended", new { reason = "manual", tokens = new { input = 900, output = 30, reasoning = 7, cache = new { read = 0, write = 0 } } }));
+        await using IPromptSession session = await Create();
+        await session.Request("one");
+
+        await session.Compact();
+
+        Assert.Equal(30, (await session.GetContext()).Tokens);
+    }
+
+    [Fact]
     public async Task Compact_ThatTheToolReportsAsFailedFailsWithItsMessage()
     {
         server.OnPrompt = body => body.TryGetProperty("text", out _) ? server.Reply("ok") : [FakeOpenCodeServer.Step.Event("session.execution.started", new { }), FakeOpenCodeServer.Step.Event("session.compaction.failed", new { reason = "manual", error = new { type = "compaction.failed", message = "Compaction summary did not match the required template" } }), FakeOpenCodeServer.Step.Event("session.execution.succeeded", new { })];
         await using IPromptSession session = await Create();
         await session.Request("one");
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Compact());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Compact());
 
         Assert.Equal("Compaction summary did not match the required template", exception.Message);
     }
@@ -581,9 +647,9 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         await session.Request("go");
         List<PromptHistoryEntry> history = await session.GetHistory().ToListAsync();
 
-        await using IPromptSession early = await session.Fork(history.Single(entry => entry.Event is PromptMessageEvent { Text: "one" }));
+        await using IPromptSession early = await session.Fork(new PromptForkOptions { At = history.Single(entry => entry.Event is PromptMessageEvent { Text: "one" }).Point });
         string[] arguments = [.. await fake.Arguments("api")];
-        await using IPromptSession late = await session.Fork(history.Single(entry => entry.Event is PromptMessageEvent { Text: "two" }));
+        await using IPromptSession late = await session.Fork(new PromptForkOptions { At = history.Single(entry => entry.Event is PromptMessageEvent { Text: "two" }).Point });
 
         Assert.Equal("""{"before":"msg_u2"}""", arguments[^1]);
         Assert.Equal("{}", (await fake.Arguments("api"))[^1]);
@@ -605,7 +671,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         await session.Request("go");
         PromptHistoryEntry first = (await session.GetHistory().ToListAsync()).Single(entry => entry.Event is PromptInputEvent { Text: "first" });
 
-        await session.Rewind(first);
+        await session.Rewind(first.Point);
         server.SessionId = "ses_forked";
         await session.Request("again");
 
@@ -620,7 +686,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         await using IPromptSession session = await Create(export: """{"info":{},"messages":[{"id":"msg_u1","type":"user","text":"first","time":{"created":5000}}]}""");
         await session.Request("go");
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => session.Fork(new PromptHistoryPoint(10)));
+        await Assert.ThrowsAsync<PromptException>(() => session.Fork(new PromptForkOptions { At = new PromptHistoryPoint(10) }));
     }
 
     [Fact]
@@ -630,7 +696,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         await using IPromptSession session = await Create(fork: """{"_tag":"SessionNotFoundError","message":"Session not found: ses_fake"}""");
         await session.Request("go");
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Fork());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Fork());
 
         Assert.Equal("Session not found: ses_fake", exception.Message);
     }
@@ -651,7 +717,30 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task GetHistory_ReadsTheExportOfTheSessionNewestFirst()
+    public async Task GetHistory_ReadsOnePageAtATimeAndOlderPagesFromWhereTheyStart()
+    {
+        string Page(int newest) => $"{{\"data\":[{string.Join(',', Enumerable.Range(0, Math.Min(50, newest)).Select(back => $"{{\"id\":\"msg_{newest - back}\",\"type\":\"user\",\"text\":\"input {newest - back}\",\"time\":{{\"created\":{(newest - back) * 1000}}}}}"))}]}}";
+        string Cursor(int newer) => System.Buffers.Text.Base64Url.EncodeToString(Encoding.UTF8.GetBytes($"{{\"id\":\"msg_{newer}\",\"order\":\"desc\",\"direction\":\"next\"}}"));
+        await File.WriteAllTextAsync(temp.Combine("page-.json"), Page(120));
+        await File.WriteAllTextAsync(temp.Combine($"page-{Cursor(71)}.json"), Page(70));
+        await File.WriteAllTextAsync(temp.Combine($"page-{Cursor(120)}.json"), Page(119));
+        await File.WriteAllTextAsync(temp.Combine($"page-{Cursor(119)}.json"), Page(118));
+        OpenCodeEngine engine = Engine(command: temp.Script("opencode", "cursor=$(printf '%s' \"$4\" | sed -n 's/.*cursor=//p')\necho \"$cursor\" >> \"$PWD/asked.txt\"\ncat \"$PWD/page-$cursor.json\""));
+
+        List<PromptHistoryEntry> newest = await engine.ReadHistory("ses").Take(3).ToListAsync();
+        Assert.Equal([string.Empty], await File.ReadAllLinesAsync(temp.Combine("asked.txt")));
+        List<PromptHistoryEntry> older = await engine.ReadHistory("ses", newest[1].Point).Take(2).ToListAsync();
+        List<PromptHistoryEntry> more = await engine.ReadHistory("ses", newest[2].Point).Take(1).ToListAsync();
+        List<PromptHistoryEntry> forgotten = await Engine(command: temp.Combine("opencode")).ReadHistory("ses", newest[2].Point).Take(60).ToListAsync();
+
+        Assert.Equal(["input 120", "input 119", "input 118"], newest.Select(entry => entry.Text));
+        Assert.Equal(["input 118", "input 117"], older.Select(entry => entry.Text));
+        Assert.Equal(["input 117"], more.Select(entry => entry.Text));
+        Assert.Equal(("input 117", "input 58"), (forgotten[0].Text, forgotten[^1].Text));
+    }
+
+    [Fact]
+    public async Task GetHistory_ReadsTheConversationNewestFirst()
     {
         string export = """
             {"info":{},"messages":[
@@ -673,9 +762,9 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         [
             new PromptMessageEvent { Text = "Done." },
             new PromptToolResultEvent { Id = "c2", Output = "missing", IsError = true },
-            new PromptToolCallEvent { Id = "c2", Server = "liveai", Name = "read_file", Input = """{"path":"x"}""" },
+            new PromptToolCallEvent { Id = "c2", Server = "liveai", Name = "read_file", Input = JsonElement.Parse("""{"path":"x"}""") },
             new PromptToolResultEvent { Id = "c1", Output = "a.cs", IsError = false },
-            new PromptToolCallEvent { Id = "c1", Server = "liveai", Name = "find_files", Input = """{"pattern":"*.cs"}""" },
+            new PromptToolCallEvent { Id = "c1", Server = "liveai", Name = "find_files", Input = JsonElement.Parse("""{"pattern":"*.cs"}""") },
             new PromptMessageEvent { Text = "Looking." },
             new PromptInputEvent { Text = "list the files" }
         ], entries.Select(entry => entry.Event));
@@ -780,7 +869,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         server.ConnectRecovers = false;
         await using IPromptSession session = await Create();
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Contains("could not connect to the tools", exception.Message);
         Assert.Empty(server.Bodies("POST", "/api/session/ses_fake/prompt"));
@@ -804,7 +893,7 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
         OpenCodeEngine engine = new(fake.Script(server), []) { ConnectWait = TimeSpan.FromMilliseconds(300), PollInterval = TimeSpan.FromMilliseconds(20) };
         await using IPromptSession session = await Service(engine).Create(new PromptToolServiceOptions { WorkspacePath = temp.Path });
 
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => session.Request("go"));
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => session.Request("go"));
 
         Assert.Contains("did not connect to its tools in time", exception.Message);
     }

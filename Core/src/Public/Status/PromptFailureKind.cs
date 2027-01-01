@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// What kind of thing went wrong, told from what the tool reports and never from the wording of a message.
+/// What kind of thing went wrong, told by the library or from what the tool reports, and never from the wording of a message.
 /// </summary>
 public enum PromptFailureKind
 {
@@ -53,5 +53,45 @@ public enum PromptFailureKind
     /// <summary>
     /// The tool is not installed, cannot be started or is older than the library supports.
     /// </summary>
-    ToolMissing
+    ToolMissing,
+
+    /// <summary>
+    /// What was asked for does not exist: the session, its conversation, an entry of its history, or a folder.
+    /// </summary>
+    NotFound,
+
+    /// <summary>
+    /// What was asked for is not possible in the state the session is in: it is working, responding, or open when it has to be closed.
+    /// </summary>
+    WrongState,
+
+    /// <summary>
+    /// The AI gave no answer, or one that does not follow the schema or is not of the type that was asked for.
+    /// </summary>
+    InvalidOutput,
+
+    /// <summary>
+    /// The request was interrupted before the AI had answered it.
+    /// </summary>
+    Interrupted,
+
+    /// <summary>
+    /// The provider or the system cannot do what was asked for.
+    /// </summary>
+    Unsupported,
+
+    /// <summary>
+    /// The workspace folder does not exist.
+    /// </summary>
+    WorkspaceMissing,
+
+    /// <summary>
+    /// A setup or the environment holds something that cannot be used.
+    /// </summary>
+    Configuration,
+
+    /// <summary>
+    /// The session or the prompter was closed, before or while it was asked.
+    /// </summary>
+    Disposed
 }

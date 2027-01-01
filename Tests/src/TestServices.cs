@@ -52,12 +52,16 @@ internal static class TestServices
     /// </summary>
     /// <param name="engines">Makes the engine for options.</param>
     /// <param name="dataFolder">The folder that holds the stored sessions.</param>
+    /// <param name="toolHost">Starts the tool servers, or <see langword="null" /> for the usual one.</param>
+    /// <param name="time">The clock the sessions run on, or <see langword="null" /> for the system's.</param>
+    /// <param name="logger">Gets what the sessions log, or <see langword="null" /> for nobody.</param>
     /// <returns>The prompter.</returns>
-    public static Prompter MakePrompter(Func<PromptSetup, IPromptEngine> engines, string dataFolder, IPromptToolHost? toolHost = null)
+    public static Prompter MakePrompter(Func<PromptSetup, IPromptEngine> engines, string dataFolder, IPromptToolHost? toolHost = null, TimeProvider? time = null, ILogger? logger = null)
     {
+        TimeProvider clock = time ?? TimeProvider.System;
         IPromptSessionStore store = new PromptSessionStore(dataFolder);
         ITurnRunner runner = new TurnRunner();
-        IPromptSessionOpener opener = new PromptSessionOpener(store, runner, toolHost ?? new PromptToolHost(), new PromptLibraryTools(null, TimeProvider.System), null, TimeProvider.System);
-        return new Prompter(store, opener, runner, TimeProvider.System, engines);
+        IPromptSessionOpener opener = new PromptSessionOpener(store, runner, toolHost ?? new PromptToolHost(), new PromptLibraryTools(null, clock), logger, clock);
+        return new Prompter(store, opener, runner, clock, engines);
     }
 }

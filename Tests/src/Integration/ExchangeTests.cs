@@ -45,7 +45,7 @@ public sealed class ExchangeTests : IDisposable
     [Fact]
     public async Task Exchange_WhenTheProcessFails_ThrowsItsErrorOutput()
     {
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => runner.Exchange("Tool", Start("echo broken >&2\nexit 2"), [], true).ToListAsync().AsTask());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => runner.Exchange("Tool", Start("echo broken >&2\nexit 2"), [], true).ToListAsync().AsTask());
 
         Assert.Equal("broken", exception.Message);
     }
@@ -53,14 +53,14 @@ public sealed class ExchangeTests : IDisposable
     [Fact]
     public async Task Exchange_WhenTheProcessFailsSilently_NamesTheTool()
     {
-        PromptSessionException exception = await Assert.ThrowsAsync<PromptSessionException>(() => runner.Exchange("Tool", Start("exit 2"), [], true).ToListAsync().AsTask());
+        PromptException exception = await Assert.ThrowsAsync<PromptException>(() => runner.Exchange("Tool", Start("exit 2"), [], true).ToListAsync().AsTask());
 
         Assert.Equal("Tool stopped.", exception.Message);
     }
 
     [Fact]
     public async Task Exchange_WhenTheProcessCannotBeStarted_Throws()
-        => await Assert.ThrowsAsync<PromptToolStartException>(() => runner.Exchange("Tool", new ProcessStartInfo(temp.Combine("missing")), [], true).ToListAsync().AsTask());
+        => await Assert.ThrowsAsync<PromptException>(() => runner.Exchange("Tool", new ProcessStartInfo(temp.Combine("missing")), [], true).ToListAsync().AsTask());
 
     [Fact]
     public async Task Exchange_WhenTheProcessIgnoresItsInput_StillReadsItsOutput()

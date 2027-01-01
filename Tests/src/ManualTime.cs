@@ -108,18 +108,21 @@ public sealed class ManualTime : TimeProvider
 
         public bool Change(TimeSpan dueTime, TimeSpan newPeriod)
         {
-            period = newPeriod;
-
-            if (dueTime == Timeout.InfiniteTimeSpan)
+            lock (owner.gate)
             {
-                Due = null;
-                owner.Unschedule(this);
+                period = newPeriod;
+
+                if (dueTime == Timeout.InfiniteTimeSpan)
+                {
+                    Due = null;
+                    owner.Unschedule(this);
+                    return true;
+                }
+
+                Due = owner.Now() + dueTime;
+                owner.Schedule(this);
                 return true;
             }
-
-            Due = owner.Now() + dueTime;
-            owner.Schedule(this);
-            return true;
         }
 
         public void Fired()
@@ -140,8 +143,11 @@ public sealed class ManualTime : TimeProvider
 
         public void Dispose()
         {
-            Due = null;
-            owner.Unschedule(this);
+            lock (owner.gate)
+            {
+                Due = null;
+                owner.Unschedule(this);
+            }
         }
 
         public ValueTask DisposeAsync()

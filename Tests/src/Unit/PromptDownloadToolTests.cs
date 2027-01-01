@@ -10,8 +10,8 @@ public sealed class PromptDownloadToolTests
 
     private async Task<string> Run(string json)
     {
-        PromptTool tool = new PromptLibraryTools(new Answering(request => answer(request))).CreateDownload(store, () => limit);
-        return await tool.Handler(JsonDocument.Parse(json).RootElement, CancellationToken.None);
+        PromptTool tool = new WebTools(new Answering(request => answer(request))).CreateDownload(store, () => limit);
+        return await tool.Run(JsonDocument.Parse(json).RootElement, CancellationToken.None);
     }
 
     private HttpResponseMessage File(string type, byte[] body)
@@ -119,5 +119,21 @@ public sealed class PromptDownloadToolTests
         string result = await Run("""{"url":"https://example.com/a%3Ab%2F..%2Fc.txt"}""");
 
         Assert.StartsWith("Saved .liveai-temp/downloads/ab..c.txt (", result);
+    }
+
+    [Fact]
+    public async Task Run_WhenAnotherFileTookThePathMeanwhile_FailsAndLeavesThatFile()
+    {
+        Task writing = Task.CompletedTask;
+        answer = _ =>
+        {
+            writing = store.WriteText("mine.txt", "keep");
+            return File("text/plain", [1]);
+        };
+
+        await Assert.ThrowsAnyAsync<Exception>(() => Run("""{"url":"https://example.com/a","path":"mine.txt"}"""));
+
+        await writing;
+        Assert.Equal("keep", await store.ReadText("mine.txt"));
     }
 }

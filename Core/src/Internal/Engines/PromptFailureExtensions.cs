@@ -12,7 +12,7 @@ internal static class PromptFailureExtensions
         /// </summary>
         public bool? IsRetryable => kind switch
         {
-            PromptFailureKind.Unknown => null,
+            PromptFailureKind.Unknown or PromptFailureKind.WrongState or PromptFailureKind.InvalidOutput or PromptFailureKind.Interrupted => null,
             PromptFailureKind.RateLimit or PromptFailureKind.Overloaded or PromptFailureKind.Connection => true,
             _ => false
         };

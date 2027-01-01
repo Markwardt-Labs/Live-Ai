@@ -75,7 +75,7 @@ public sealed class EngineFilesTests : IDisposable
         Assert.Equal<PromptEvent>(
         [
             new PromptToolResultEvent { Id = "ws_1", Output = "dotnet release", IsError = false },
-            new PromptToolCallEvent { Id = "ws_1", Server = "liveai", Name = "search_web", Input = """{"query":"dotnet release"}""" }
+            new PromptToolCallEvent { Id = "ws_1", Server = "liveai", Name = "search_web", Input = JsonElement.Parse("""{"query":"dotnet release"}""") }
         ], entries.Select(entry => entry.Event));
     }
 
@@ -223,10 +223,10 @@ public sealed class EngineFilesTests : IDisposable
     {
         CodexEngine engine = new(new FakeCodex(temp).Script(), temp.Path);
         Write("sessions/2026/01/01/rollout-2026-01-01T00-00-00-bare.jsonl", """{"type":"session_meta","payload":{"id":"bare"}}""", """{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}""");
-        PromptHistoryEntry entry = new() { Event = new PromptInputEvent { Text = "hi" } };
+        PromptHistoryEntry entry = new() { Event = new PromptInputEvent { Text = "hi" }, Point = default };
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => engine.Branch(Record("missing").ToStart(null, null, null), entry.Point));
-        await Assert.ThrowsAsync<PromptSessionException>(() => engine.Branch(Record("bare").ToStart(null, null, null), entry.Point));
+        await Assert.ThrowsAsync<PromptException>(() => engine.Branch(Record("missing").ToStart(null, null, null), entry.Point));
+        await Assert.ThrowsAsync<PromptException>(() => engine.Branch(Record("bare").ToStart(null, null, null), entry.Point));
     }
 
     [Fact]
@@ -235,8 +235,8 @@ public sealed class EngineFilesTests : IDisposable
         CodexEngine refusing = new(temp.Script("refuse", "while IFS= read -r line; do case \"$line\" in *thread/fork*) echo '{\"id\":2,\"error\":{\"message\":\"no such thread\"}}';; esac; done"), temp.Path);
         CodexEngine stopping = new(temp.Script("stop", "exit 0"), temp.Path);
 
-        PromptSessionException refused = await Assert.ThrowsAsync<PromptSessionException>(() => refusing.Branch(Record("abc").ToStart(null, null, null), null));
-        PromptSessionException stopped = await Assert.ThrowsAsync<PromptSessionException>(() => stopping.Branch(Record("abc").ToStart(null, null, null), null));
+        PromptException refused = await Assert.ThrowsAsync<PromptException>(() => refusing.Branch(Record("abc").ToStart(null, null, null), null));
+        PromptException stopped = await Assert.ThrowsAsync<PromptException>(() => stopping.Branch(Record("abc").ToStart(null, null, null), null));
 
         Assert.Equal("no such thread", refused.Message);
         Assert.Contains("stopped", stopped.Message);
@@ -282,7 +282,7 @@ public sealed class EngineFilesTests : IDisposable
             TranscriptLine("user", "u2", "\"after\""),
             TranscriptLine("assistant", "a2", """[{"type":"text","text":"new"}]"""));
 
-        PromptSessionException refused = await Assert.ThrowsAsync<PromptSessionException>(() => engine.Branch(Record("abc").ToStart(null, null, null), history.Single(entry => entry.Text == "before").Point));
+        PromptException refused = await Assert.ThrowsAsync<PromptException>(() => engine.Branch(Record("abc").ToStart(null, null, null), history.Single(entry => entry.Text == "before").Point));
         PromptBranch allowed = await engine.Branch(Record("abc").ToStart(null, null, null), history.Single(entry => entry.Text == "after").Point);
 
         Assert.Contains("compacted", refused.Message);
@@ -294,8 +294,8 @@ public sealed class EngineFilesTests : IDisposable
     {
         (ClaudeEngine engine, List<PromptHistoryEntry> history) = await Claude(TranscriptLine("user", "u1", "\"asked\""));
 
-        await Assert.ThrowsAsync<PromptSessionException>(() => engine.Branch(Record("abc").ToStart(null, null, null), history.Single().Point));
-        await Assert.ThrowsAsync<PromptSessionException>(() => engine.Branch(Record("missing").ToStart(null, null, null), history.Single().Point));
+        await Assert.ThrowsAsync<PromptException>(() => engine.Branch(Record("abc").ToStart(null, null, null), history.Single().Point));
+        await Assert.ThrowsAsync<PromptException>(() => engine.Branch(Record("missing").ToStart(null, null, null), history.Single().Point));
     }
 
     [Fact]
@@ -316,6 +316,108 @@ public sealed class EngineFilesTests : IDisposable
         Assert.False(engine.HasSession("abc"));
         await engine.DeleteSession("abc");
         await new ClaudeEngine("claude", temp.Combine("missing")).DeleteSession("abc");
+    }
+
+    [Fact]
+    public async Task Claude_DeleteSession_RemovesEverythingTheToolKeptForItAndNothingOfOthers()
+    {
+        string workspace = Directory.CreateDirectory(temp.Combine("alive")).FullName;
+        string alive = Regex.Replace(workspace, "[^a-zA-Z0-9]", "-");
+        string gone = Regex.Replace(temp.Combine("gone"), "[^a-zA-Z0-9]", "-");
+        string[] own = ["file-history/abc/1", "session-env/abc/x.sh", "tasks/abc/1.json", "debug/abc.txt", "todos/abc-agent-abc.json"];
+        string[] others = ["file-history/xyz/1", "session-env/xyz/x.sh", "tasks/xyz/1.json", "debug/xyz.txt", "todos/xyz-agent-xyz.json", $"projects/{alive}/memory/MEMORY.md"];
+        Assert.All([.. own, .. others], path => Write(path, "x"));
+        Write($"projects/{alive}/abc.jsonl", "{\"type\":\"summary\"}", JsonSerializer.Serialize(new { cwd = workspace }));
+        Write($"projects/{gone}/def.jsonl", JsonSerializer.Serialize(new { cwd = temp.Combine("gone") }));
+        Write($"projects/{gone}/memory/MEMORY.md", "x");
+        string log = Write($"logs/{alive}/mcp-logs-liveai/1.jsonl", "{\"sessionId\":\"abc\"}");
+        string otherLog = Write($"logs/{alive}/mcp-logs-liveai/2.jsonl", "{\"sessionId\":\"xyz\"}");
+        Write($"logs/{gone}/mcp-logs-liveai/1.jsonl", "{\"sessionId\":\"def\"}");
+        ClaudeEngine engine = new("claude", temp.Path) { LogFolder = temp.Combine("logs") };
+
+        await engine.DeleteSession("abc");
+        await engine.DeleteSession("def");
+
+        Assert.All(own, path => Assert.False(File.Exists(temp.Combine(path)), path));
+        Assert.All(others, path => Assert.True(File.Exists(temp.Combine(path)), path));
+        Assert.False(File.Exists(log));
+        Assert.True(File.Exists(otherLog));
+        Assert.False(Directory.Exists(temp.Combine($"projects/{gone}")));
+        Assert.False(Directory.Exists(temp.Combine($"logs/{gone}")));
+    }
+
+    [Fact]
+    public async Task Claude_DeleteSession_RemovesTheLogsOfAConversationThatWasNeverStored()
+    {
+        string log = Write("logs/-p/mcp-logs-liveai/1.jsonl", "{\"sessionId\":\"abc\"}");
+        string other = Write("logs/-q/mcp-logs-liveai/1.jsonl", "{\"sessionId\":\"xyz\"}");
+
+        await new ClaudeEngine("claude", temp.Path) { LogFolder = temp.Combine("logs") }.DeleteSession("abc");
+
+        Assert.False(File.Exists(log));
+        Assert.True(File.Exists(other));
+    }
+
+    [Fact]
+    public async Task Claude_DeleteSession_RemovesAnEmptyMemoryWithTheLastConversation()
+    {
+        Write("projects/-p/abc.jsonl", "{}");
+        Directory.CreateDirectory(temp.Combine("projects/-p/memory"));
+
+        await new ClaudeEngine("claude", temp.Path).DeleteSession("abc");
+
+        Assert.False(Directory.Exists(temp.Combine("projects/-p")));
+    }
+
+    [Fact]
+    public async Task Claude_TheHistoryLeavesOutWhatNobodySaid()
+    {
+        string note = "<system-reminder>\\nNote from the host application: a note\\n</system-reminder>";
+        Write("projects/-p/abc.jsonl",
+            $$$"""{"type":"user","promptSource":"sdk","uuid":"u1","message":{"content":[{"type":"text","text":"{{{note}}}"},{"type":"text","text":"first"}]}}""",
+            """{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"one"}]}}""",
+            """{"type":"user","message":{"content":"<command-name>/compact</command-name>"}}""",
+            """{"type":"user","message":{"content":"<local-command-stdout>Compacted</local-command-stdout>"}}""",
+            """{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"content":"This session is being continued"}}""",
+            $$$"""{"type":"user","promptSource":"sdk","uuid":"u2","message":{"content":"{{{note}}}\n\nsecond"}}""",
+            """{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}""",
+            """{"type":"user","rowSource":"harness","interruptedByCancel":true,"message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}""",
+            $$$"""{"type":"attachment","attachment":{"type":"queued_command","prompt":[{"type":"text","text":"{{{note}}}"},{"type":"text","text":"third"}]}}""",
+            """{"type":"user","promptSource":"sdk","uuid":"u3","message":{"content":"<command-name> is a tag"}}""",
+            """{"type":"assistant","uuid":"a2","message":{"content":[{"type":"text","text":"two"}]}}""");
+        ClaudeEngine engine = new("claude", temp.Path);
+
+        List<PromptHistoryEntry> newest = await engine.ReadHistory("abc").ToListAsync();
+
+        Assert.Equal(["two", "<command-name> is a tag", "third", "second", "one", "first"], newest.Select(entry => entry.Text));
+        Assert.Equal((1, 1), (newest[2].Point.Index, newest[^1].Point.Index));
+
+        for (int index = 0; index < newest.Count; index++)
+        {
+            Assert.Equal(newest.Skip(index + 1), await engine.ReadHistory("abc", newest[index].Point).ToListAsync());
+        }
+
+        Assert.Equal("a1", (await engine.Branch(Record("abc").ToStart(null, null, null), newest[^1].Point)).ForkedAt);
+    }
+
+    [Fact]
+    public async Task Claude_AMoveFollowsLinksAndShortensLongPathsAsTheToolDoes()
+    {
+        string real = Directory.CreateDirectory(temp.Combine("real")).FullName;
+        Directory.CreateSymbolicLink(temp.Combine("link"), real);
+        string deep = Directory.CreateDirectory(temp.Combine(string.Join('/', Enumerable.Repeat(new string('d', 40), 5)))).FullName;
+        Write("projects/-old/abc.jsonl", "{}");
+        ClaudeEngine engine = new("claude", temp.Path);
+
+        await engine.MoveSession("abc", temp.Combine("link"));
+        await engine.MoveSession("abc", deep);
+
+        string[] folders = [.. Directory.GetDirectories(temp.Combine("projects")).Select(folder => Path.GetFileName(folder))];
+        Assert.Contains(Regex.Replace(real, "[^a-zA-Z0-9]", "-"), folders);
+        Assert.DoesNotContain(folders, folder => folder.EndsWith("-link", StringComparison.Ordinal));
+        string shortened = Assert.Single(folders, folder => folder.Length > 200);
+        Assert.Equal(Regex.Replace(deep, "[^a-zA-Z0-9]", "-")[..200], shortened[..200]);
+        Assert.Matches("^-[0-9a-z]{1,6}$", shortened[200..]);
     }
 
     [Fact]
@@ -349,7 +451,7 @@ public sealed class EngineFilesTests : IDisposable
 
     [Fact]
     public async Task Claude_MoveSession_OfAConversationThatIsGone_Fails()
-        => await Assert.ThrowsAsync<PromptSessionException>(() => new ClaudeEngine("claude", temp.Path).MoveSession("abc", temp.Path));
+        => await Assert.ThrowsAsync<PromptException>(() => new ClaudeEngine("claude", temp.Path).MoveSession("abc", temp.Path));
 
     [Fact]
     public async Task Claude_DeleteSession_AfterAMove_RemovesEveryCopy()
@@ -381,5 +483,23 @@ public sealed class EngineFilesTests : IDisposable
         Assert.False(Directory.Exists(temp.Combine("sessions/2027")));
         Assert.True(Directory.Exists(temp.Combine("sessions")));
         await engine.DeleteSession("missing");
+    }
+
+    [Fact]
+    public async Task Codex_DeleteSession_LetsTheToolForgetTheConversationAndRemovesWhatItLeaves()
+    {
+        string id = Guid.NewGuid().ToString();
+        Write($"sessions/2026/01/01/rollout-2026-01-01T00-00-00-{id}.jsonl", "{}");
+        string[] left = [$"shell_snapshots/{id}.123.sh", $"liveai/shell_snapshots/{id}.456.sh", $"liveai/thread-writer-locks/{id}.lock"];
+        string other = Write("liveai/shell_snapshots/other.1.sh", "x");
+        Assert.All(left, path => Write(path, "x"));
+        FakeCodex fake = new(temp);
+
+        await new CodexEngine(fake.Script(), temp.Path).DeleteSession(id);
+
+        Assert.Equal([id], (await fake.Parameters("thread/delete")).Select(request => request.GetProperty("threadId").GetString()));
+        Assert.All(left, path => Assert.False(File.Exists(temp.Combine(path)), path));
+        Assert.True(File.Exists(other));
+        Assert.Empty(Directory.EnumerateFiles(temp.Combine("sessions"), "*", SearchOption.AllDirectories));
     }
 }

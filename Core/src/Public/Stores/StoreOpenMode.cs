@@ -16,7 +16,7 @@ public enum StoreOpenMode
     Open,
 
     /// <summary>
-    /// Opens a file for writing and throws away its content, making the file (and its folders) if it is not there.
+    /// Opens a file for writing a whole new content, making the file (and its folders) if it is not there. The old content is there until the stream is disposed, and stays when a write to the stream failed or was cancelled.
     /// </summary>
     Replace,
 

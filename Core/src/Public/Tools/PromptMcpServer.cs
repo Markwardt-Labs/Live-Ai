@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// An external MCP server whose tools the AI can use: a program the tool starts (<see cref="Stdio" />) or one that is reached over HTTP (<see cref="Http" />). Put no secret in it: name an environment variable with <see cref="BearerTokenVariable" /> instead, which the host process must have set.
+/// An external MCP server whose tools the AI can use: a program the tool starts (<see cref="Stdio" />) or one that is reached over HTTP (<see cref="Http" />). What it holds is given to the tool on its input, in its environment or in a file that only this user can read, never on a command line, and is not stored with the session.
 /// </summary>
 public sealed record PromptMcpServer
 {
@@ -48,11 +48,35 @@ public sealed record PromptMcpServer
     /// </summary>
     public string? BearerTokenVariable { get; init; }
 
+    /// <summary>
+    /// Gets the headers sent to an HTTP server with every request, such as the key it wants. A name is made of the characters HTTP allows and a value of printable ASCII without the likes of <c>$NAME</c>, <c>${NAME}</c>, <c>{env:NAME}</c> and <c>{file:path}</c>, which the tools would fill in, and <c>Authorization</c> is not given together with <see cref="BearerTokenVariable" />.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Headers { get; init; } = new Dictionary<string, string>();
+
     /// <inheritdoc />
     public bool Equals(PromptMcpServer? other)
-        => other is not null && Command == other.Command && Url == other.Url && BearerTokenVariable == other.BearerTokenVariable && Arguments.SequenceEqual(other.Arguments) && EnvironmentVariables.Count == other.EnvironmentVariables.Count && EnvironmentVariables.All(entry => other.EnvironmentVariables.TryGetValue(entry.Key, out string? value) && value == entry.Value);
+        => other is not null && Command == other.Command && Url == other.Url && BearerTokenVariable == other.BearerTokenVariable && Arguments.SequenceEqual(other.Arguments) && Same(EnvironmentVariables, other.EnvironmentVariables) && Same(Headers, other.Headers);
 
     /// <inheritdoc />
     public override int GetHashCode()
         => HashCode.Combine(Command, Url, BearerTokenVariable, Arguments.Count);
+
+    private bool Same(IReadOnlyDictionary<string, string> first, IReadOnlyDictionary<string, string> second)
+        => first.Count == second.Count && first.All(entry => second.TryGetValue(entry.Key, out string? value) && value == entry.Value);
+
+    /// <summary>
+    /// Describes the members for <see cref="object.ToString" /> without the values of the headers and variables, which can be secret.
+    /// </summary>
+    /// <param name="builder">Receives the text.</param>
+    /// <returns><see langword="true" />, since members were written.</returns>
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append("Command = ").Append(Command);
+        builder.Append(", Arguments = ").Append(Arguments.Count);
+        builder.Append(", EnvironmentVariables = ").Append(string.Join(", ", EnvironmentVariables.Keys));
+        builder.Append(", Url = ").Append(Url);
+        builder.Append(", BearerTokenVariable = ").Append(BearerTokenVariable);
+        builder.Append(", Headers = ").Append(string.Join(", ", Headers.Keys));
+        return true;
+    }
 }

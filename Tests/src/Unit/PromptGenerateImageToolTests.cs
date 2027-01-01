@@ -7,10 +7,10 @@ public sealed class PromptGenerateImageToolTests
     private readonly FakeImageGenerator generator = new();
 
     private PromptTool Tool()
-        => new PromptLibraryTools().CreateGenerateImage(store, generator);
+        => new ImageTools().CreateGenerate(store, generator);
 
     private async Task<string> Run(string json, PromptTool? tool = null)
-        => await (tool ?? Tool()).Handler(JsonDocument.Parse(json).RootElement, CancellationToken.None);
+        => await (tool ?? Tool()).Run(JsonDocument.Parse(json).RootElement, CancellationToken.None);
 
     private async Task<bool> Has(string path)
     {
@@ -192,7 +192,7 @@ public sealed class PromptGenerateImageToolTests
     {
         IStore art = new MemoryStore();
         MountedStore mounted = new(null, new Dictionary<string, IStore> { ["art"] = art });
-        PromptTool tool = new PromptLibraryTools().CreateGenerateImage(mounted, generator);
+        PromptTool tool = new ImageTools().CreateGenerate(mounted, generator);
 
         string text = await Run("""{"prompt":"x","path":"art/icons/fox.png"}""", tool);
 

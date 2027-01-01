@@ -13,17 +13,40 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
     private IPromptToolVersion? version;
 
+    private IClaudeConnectors? connectors;
+
+    private volatile ClaudeConnectorAccess? connected;
+
     private readonly IConfinement confinement = new Confinement();
     private readonly IClaudeMemory memory = new ClaudeMemory();
 
     private readonly string[] access = ["--permission-mode", "dontAsk", "--tools", string.Empty];
 
-    private readonly string projects = Path.Combine(configFolder ?? Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude"), "projects");
+    private readonly IHostNotes hosted = new HostNotes();
+
+    private readonly string state = configFolder ?? Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+
+    // What Claude Code writes by itself in the name of the user.
+    private readonly string[] interruptions = ["[Request interrupted by user]", "[Request interrupted by user for tool use]"];
+
+    private string Projects => Path.Combine(state, "projects");
 
     /// <summary>
     /// Gets how long a listing of the models waits for the tool before it gives none.
     /// </summary>
     internal TimeSpan ModelsTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Gets whether the limits of the command line are those of Windows.
+    /// </summary>
+    internal bool IsWindows { get; init; } = OperatingSystem.IsWindows();
+
+    /// <summary>
+    /// Gets the folder Claude Code keeps the logs of the servers of its sessions in.
+    /// </summary>
+    internal string LogFolder { get; init; } = OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "claude-cli-nodejs", "Cache")
+        : OperatingSystem.IsMacOS() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Caches", "claude-cli-nodejs")
+        : Path.Combine(Environment.GetEnvironmentVariable("XDG_CACHE_HOME") is { Length: > 0 } cache ? cache : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache"), "claude-cli-nodejs");
 
     /// <summary>
     /// Gets the variables of the application that Claude Code is not given.
@@ -34,6 +57,11 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     /// Gets the address the API is at, or <see langword="null" /> for the usual one.
     /// </summary>
     internal Uri? BaseUrl { get; init; }
+
+    /// <summary>
+    /// Gets the connectors of the account the AI may use, by identifier or name.
+    /// </summary>
+    internal IReadOnlyList<string> Connectors { get; init; } = [];
 
     /// <inheritdoc />
     public string Identifier => "Claude Code";
@@ -68,6 +96,13 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     public PromptToolSupport? Support { get; } = new() { Lowest = new(2, 1, 355), Tested = new(2, 1, 358) };
 
     /// <inheritdoc />
+    public PromptCapabilityModels? PreferredModels { get; init; }
+
+    /// <inheritdoc />
+    public IReadOnlyList<PromptModel> FallbackModels { get; } = [.. new[] { "haiku", "sonnet", "opus", "fable" }
+        .Select(alias => new PromptModel { Id = alias, Name = alias.Capitalized(), AcceptsImages = true, CallsTools = true, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high", "max"], "medium")] })];
+
+    /// <inheritdoc />
     public Task<Version?> ReadVersion(bool fresh = false, CancellationToken cancellation = default)
         => (version ??= new PromptToolVersion(Identifier, () =>
         {
@@ -84,6 +119,30 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     /// <inheritdoc />
     public string FormatSchema(JsonElement schema)
         => schema.GetRawText();
+
+    /// <inheritdoc />
+    /// <remarks>It finds the connectors, which a start with some needs.</remarks>
+    public Task Prepare(PromptEngineStart start, CancellationToken cancellation = default)
+        => FindConnectors(cancellation);
+
+    private async Task FindConnectors(CancellationToken cancellation = default)
+    {
+        if (Connectors.Count > 0)
+        {
+            connected = await (connectors ??= new ClaudeConnectors(arguments =>
+            {
+                ProcessStartInfo asking = NewStart(Path.GetTempPath());
+
+                foreach (string argument in arguments)
+                {
+                    asking.ArgumentList.Add(argument);
+                }
+
+                Configure(asking, null);
+                return asking;
+            })).Find(Connectors, cancellation);
+        }
+    }
 
     /// <inheritdoc />
     public ProcessStartInfo CreateStart(PromptEngineStart start)
@@ -112,7 +171,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
                 ["role"] = "user",
                 ["content"] = input.Attachments.Count == 0 && input.Notes.Count == 0
                     ? input.Text
-                    : new JsonArray([.. input.Notes.Select(note => new JsonObject { ["type"] = "text", ["text"] = Reminder(note) }), .. input.Attachments.Select(Block), new JsonObject { ["type"] = "text", ["text"] = input.Text }])
+                    : new JsonArray([.. input.Notes.Select(note => new JsonObject { ["type"] = "text", ["text"] = hosted.Format(note) }), .. input.Attachments.Select(Block), new JsonObject { ["type"] = "text", ["text"] = input.Text }])
             }
         };
 
@@ -127,7 +186,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
     /// <inheritdoc />
     public string Plain(PromptInput input)
-        => input.Notes.Count == 0 ? input.Text : $"{string.Join("\n\n", input.Notes.Select(Reminder))}\n\n{input.Text}";
+        => hosted.Format(input);
 
     /// <inheritdoc />
     public IPromptProcess Attach(Process process, PromptEngineStart start)
@@ -148,7 +207,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
             return new PromptBranch { ForkedFrom = origin, ForkedAt = source.AiSessionId is null ? source.ForkedAt : null };
         }
 
-        string path = Find(origin) ?? throw new PromptSessionException($"The Claude Code session {origin} to branch from was not found.");
+        string path = Find(origin) ?? throw new PromptException(PromptFailureKind.NotFound, $"The Claude Code session {origin} to branch from was not found.", "conversation_missing");
         return new PromptBranch { ForkedFrom = origin, ForkedAt = await TurnEnd(path, at.Value.Position, cancellation) };
     }
 
@@ -176,7 +235,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     {
         // A session that was moved leaves older copies behind, so the one of the folder it works in comes first.
         string current = Path.Combine(ProjectFolder(workingFolder), $"{origin}.jsonl");
-        string path = File.Exists(current) ? current : Find(origin) ?? throw new PromptSessionException($"The Claude Code session {origin} to branch from was not found.");
+        string path = File.Exists(current) ? current : Find(origin) ?? throw new PromptException(PromptFailureKind.NotFound, $"The Claude Code session {origin} to branch from was not found.", "conversation_missing");
         string id = Guid.NewGuid().ToString();
         List<string> kept = [];
         bool answered = false;
@@ -225,24 +284,43 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     }
 
     /// <inheritdoc />
-    public Task DeleteSession(string aiSessionId, CancellationToken cancellation = default)
+    public async Task DeleteSession(string aiSessionId, CancellationToken cancellation = default)
     {
-        foreach (string path in FindAll(aiSessionId))
+        List<string> paths = [.. FindAll(aiSessionId)];
+
+        // The logs come before the conversation, so a tool that was ended early can leave them alone.
+        foreach (string logs in paths.Count == 0 && Directory.Exists(LogFolder) ? Directory.GetDirectories(LogFolder) : [])
         {
+            Forget(logs, aiSessionId);
+        }
+
+        foreach (string path in paths)
+        {
+            string folder = Path.GetDirectoryName(path)!;
+            string? workspace = await Workspace(path, folder, cancellation);
             File.Delete(path);
+            Remove(Path.Combine(folder, aiSessionId));
+            Forget(Path.Combine(LogFolder, Path.GetFileName(folder)), aiSessionId);
 
-            if (Path.Combine(Path.GetDirectoryName(path)!, aiSessionId) is { } extras && Directory.Exists(extras))
+            // The memory of a folder is of no use any more once the folder is gone, and none was kept when it is empty.
+            if (!Directory.EnumerateFiles(folder, "*.jsonl").Any() && (workspace is not null && !Directory.Exists(workspace) || !Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Any()))
             {
-                Directory.Delete(extras, true);
-            }
-
-            if (Path.GetDirectoryName(path) is { } folder && !Directory.EnumerateFileSystemEntries(folder).Any())
-            {
-                Directory.Delete(folder);
+                Directory.Delete(folder, true);
             }
         }
 
-        return Task.CompletedTask;
+        foreach (string kept in (string[])["file-history", "session-env", "tasks"])
+        {
+            Remove(Path.Combine(state, kept, aiSessionId));
+        }
+
+        foreach ((string kept, string names) in ((string, string)[])[("debug", $"{aiSessionId}.txt"), ("todos", $"{aiSessionId}*")])
+        {
+            foreach (string file in Directory.Exists(Path.Combine(state, kept)) ? Directory.GetFiles(Path.Combine(state, kept), names) : [])
+            {
+                File.Delete(file);
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -251,7 +329,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         string target = ProjectFolder(folder);
         string destination = Path.Combine(target, $"{aiSessionId}.jsonl");
 
-        string path = Find(aiSessionId) ?? throw new PromptSessionException($"The Claude Code session {aiSessionId} to move was not found.");
+        string path = Find(aiSessionId) ?? throw new PromptException(PromptFailureKind.NotFound, $"The Claude Code session {aiSessionId} to move was not found.", "conversation_missing");
 
         // A conversation that is already there is only out of date when the session was in this folder before and went on elsewhere.
         if (path == destination || (File.Exists(destination) && File.GetLastWriteTimeUtc(destination) >= File.GetLastWriteTimeUtc(path)))
@@ -273,7 +351,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     }
 
     /// <inheritdoc />
-    public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, [EnumeratorCancellation] CancellationToken cancellation = default)
+    public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, PromptHistoryPoint? before = null, [EnumeratorCancellation] CancellationToken cancellation = default)
     {
         string? path = Find(aiSessionId);
 
@@ -288,7 +366,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         (string Kind, string? Message) newer = default;
         (PromptHistoryEntry Entry, string Message)? note = null;
 
-        await foreach ((long offset, string line) in new ReverseLineReader().Read(stream, cancellation))
+        await foreach ((long offset, string line) in new ReverseLineReader().Read(stream, before?.Position, cancellation))
         {
             IReadOnlyList<(string Kind, string? Message, PromptHistoryEntry? Entry, string? Thought)> blocks = Stored(line);
 
@@ -300,7 +378,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
                 {
                     note = null;
 
-                    if (kind == "thinking" && message == waiting.Message)
+                    if (kind == "thinking" && message == waiting.Message && waiting.Entry.Point.IsBefore(before))
                     {
                         yield return waiting.Entry;
                     }
@@ -315,11 +393,34 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
                 newer = (kind, message);
 
-                if (entry is not null)
+                if (entry is not null && point.IsBefore(before))
                 {
                     yield return entry with { Point = point };
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Reads which conversation a line belongs to, which may not be stored yet.
+    /// </summary>
+    /// <param name="line">The line the tool wrote.</param>
+    /// <returns>The identifier, or <see langword="null" /> when the line has none.</returns>
+    public string? Conversation(string line)
+    {
+        if (!line.Contains("\"session_id\"", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(line);
+            return Value(document.RootElement, "session_id");
+        }
+        catch (JsonException)
+        {
+            return null;
         }
     }
 
@@ -365,6 +466,13 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
                 case "system" when Value(root, "subtype") == "status" && Value(root, "compact_result") == "failed":
                     string reason = Value(root, "compact_error") ?? "Claude Code could not compact the conversation.";
                     return [new PromptEngineEvent { Kind = PromptEngineEventKind.Uncompacted, Text = reason, Failure = new PromptFailure { Kind = PromptFailureKind.Unknown, Message = reason } }];
+                case "system" when Value(root, "subtype") == "thinking_tokens":
+                    return [new PromptEngineEvent { Kind = PromptEngineEventKind.Working }];
+                // The reason of one that failed is only told when asked for.
+                case "system" when Value(root, "subtype") == "init" && root.TryGetProperty("mcp_servers", out JsonElement servers) && servers.ValueKind == JsonValueKind.Array:
+                    return [.. servers.EnumerateArray().Where(server => Value(server, "status") == "connected").SelectMany(Server)];
+                case "control_response" when root.TryGetProperty("response", out JsonElement answered) && answered.TryGetProperty("response", out JsonElement told) && told.ValueKind == JsonValueKind.Object && told.TryGetProperty("mcpServers", out JsonElement states) && states.ValueKind == JsonValueKind.Array:
+                    return [.. states.EnumerateArray().SelectMany(Server)];
                 case "system" when Value(root, "subtype") == "api_retry":
                     return [Event(Retry(root))];
                 case "system" when Value(root, "subtype") == "model_refusal_fallback" && Value(root, "scope") != "local" && Value(root, "fallback_model") is { } fallback:
@@ -411,7 +519,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     /// </summary>
     /// <param name="cancellation">Cancels the read.</param>
     /// <returns>The session, the week and the week of each single model the plan limits.</returns>
-    /// <exception cref="PromptSessionException">The tool reported no limits (an API key has none), did not answer in time or could not be started.</exception>
+    /// <exception cref="PromptException">The tool reported no limits (an API key has none), did not answer in time or could not be started.</exception>
     public Task<IReadOnlyList<PromptWindow>> GetWindows(CancellationToken cancellation = default)
         => new ClaudeUsage(command, configFolder, Variables, BaseUrl).Read(cancellation);
 
@@ -448,7 +556,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
         }
-        catch (PromptSessionException)
+        catch (PromptException)
         {
         }
 
@@ -456,15 +564,9 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     }
 
     /// <inheritdoc />
-    public PromptCapabilityModels? PreferredModels { get; init; }
-
-    /// <inheritdoc />
-    public IReadOnlyList<PromptModel> FallbackModels { get; } = [.. new[] { "haiku", "sonnet", "opus", "fable" }
-        .Select(alias => new PromptModel { Id = alias, Name = PromptDescriptors.Capitalized(alias), AcceptsImages = true, CallsTools = true, Settings = [PromptModelSetting.Choose("effort", "Effort", ["low", "medium", "high", "max"], "medium")] })];
-
-    /// <inheritdoc />
-    public Task<ProcessStartInfo> CreateTestStart(string? apiKey, CancellationToken cancellation = default)
+    public async Task<ProcessStartInfo> CreateTestStart(string? apiKey, CancellationToken cancellation = default)
     {
+        await FindConnectors(cancellation);
         ProcessStartInfo start = NewStart(Path.GetTempPath());
 
         foreach (string argument in (string[])["-p", "--output-format", "stream-json", "--verbose", "--model", "haiku", "--effort", "low", "--strict-mcp-config", "--no-session-persistence", "--system-prompt", "Be terse.", .. access])
@@ -473,7 +575,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         }
 
         Configure(start, apiKey);
-        return Task.FromResult(start);
+        return start;
     }
 
     private void Configure(ProcessStartInfo start, string? apiKey)
@@ -556,7 +658,43 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     }
 
     private string ProjectFolder(string folder)
-        => Path.Combine(projects, Regex.Replace(Path.GetFullPath(folder), "[^a-zA-Z0-9]", "-"));
+    {
+        string path = Path.GetFullPath(folder);
+
+        try
+        {
+            path = Path.TrimEndingDirectorySeparator(new DiskStore(path, false).Resolve("."));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // A folder that is gone has no links to follow.
+        }
+
+        return Path.Combine(Projects, Shortened(path));
+    }
+
+    // As Claude Code names it, which puts a hash of the whole path behind the start of a long one.
+    private string Shortened(string path)
+    {
+        string name = Regex.Replace(path, "[^a-zA-Z0-9]", "-");
+
+        if (name.Length <= 200)
+        {
+            return name;
+        }
+
+        long hash = Math.Abs((long)path.Aggregate(0, (sum, letter) => unchecked((sum * 31) + letter)));
+        StringBuilder digits = new();
+
+        do
+        {
+            digits.Insert(0, "0123456789abcdefghijklmnopqrstuvwxyz"[(int)(hash % 36)]);
+            hash /= 36;
+        }
+        while (hash > 0);
+
+        return $"{name[..200]}-{digits}";
+    }
 
     private (bool Whole, DateTimeOffset? Time) Stamp(string line)
     {
@@ -576,7 +714,73 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         => FindAll(aiSessionId).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
 
     private IEnumerable<string> FindAll(string aiSessionId)
-        => Directory.Exists(projects) ? Directory.EnumerateFiles(projects, $"{aiSessionId}.jsonl", SearchOption.AllDirectories).ToList() : [];
+        => Directory.Exists(Projects) ? Directory.EnumerateFiles(Projects, $"{aiSessionId}.jsonl", SearchOption.AllDirectories).ToList() : [];
+
+    // The folder a conversation was in while it was stored here, which its lines name.
+    private async Task<string?> Workspace(string path, string folder, CancellationToken cancellation = default)
+    {
+        await foreach (string line in File.ReadLinesAsync(path, cancellation))
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(line);
+
+                if (Value(document.RootElement, "cwd") is { } found && Shortened(found) == Path.GetFileName(folder))
+                {
+                    return found;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return null;
+    }
+
+    private void Remove(string folder)
+    {
+        if (Directory.Exists(folder))
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    // Every start of the tool leaves a log for each of its servers, which names its session in the first line.
+    private void Forget(string logs, string aiSessionId)
+    {
+        if (!Directory.Exists(logs))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string folder in Directory.GetDirectories(logs, "mcp-logs-*"))
+            {
+                string[] files = [.. Directory.GetFiles(folder, "*.jsonl").Where(file => File.ReadLines(file).FirstOrDefault()?.Contains($"\"sessionId\":\"{aiSessionId}\"", StringComparison.Ordinal) == true)];
+
+                foreach (string file in files)
+                {
+                    File.Delete(file);
+                }
+
+                if (files.Length > 0 && !Directory.EnumerateFileSystemEntries(folder).Any())
+                {
+                    Directory.Delete(folder);
+                }
+            }
+
+            if (!Directory.EnumerateFileSystemEntries(logs).Any())
+            {
+                Directory.Delete(logs);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Another session can be writing there, and Claude Code removes old logs by itself.
+        }
+    }
 
     private void CopyFolder(string source, string target)
     {
@@ -593,8 +797,8 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         }
     }
 
-    private string Reminder(string note)
-        => $"<system-reminder>\nNote from the host application: {note}\n</system-reminder>";
+    private IReadOnlyList<PromptEngineEvent> Server(JsonElement server)
+        => PromptEngineEvent.Server(Value(server, "name"), Value(server, "status"), Value(server, "error"));
 
     private bool Starts(JsonElement root)
         => root.TryGetProperty("event", out JsonElement streamed) && streamed.ValueKind == JsonValueKind.Object && streamed.TryGetProperty("type", out JsonElement type) && type.GetString() == "message_start";
@@ -625,7 +829,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
         if (index < lines.FindLastIndex(line => line.Boundary))
         {
-            throw new PromptSessionException("That point is from before the conversation was compacted, which the tool cannot branch at.");
+            throw new PromptException(PromptFailureKind.Unsupported, "That point is from before the conversation was compacted, which the tool cannot branch at.");
         }
 
         int first = index < 0 ? 0 : lines.FindLastIndex(index, line => line.Prompt);
@@ -641,7 +845,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
             }
         }
 
-        throw new PromptSessionException("The conversation has nothing to branch at in the exchange of that entry.");
+        throw new PromptException(PromptFailureKind.NotFound, "The conversation has nothing to branch at in the exchange of that entry.", "point_missing");
     }
 
     private (string Uuid, bool Prompt, bool Answer, bool Boundary)? Message(string line)
@@ -666,7 +870,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
                 return root.TryGetProperty("subtype", out JsonElement subtype) && subtype.GetString() == "compact_boundary" ? (id, false, false, true) : null;
             }
 
-            bool prompt = type.GetString() == "user" && root.TryGetProperty("message", out JsonElement message) && message.TryGetProperty("content", out JsonElement content) && (content.ValueKind == JsonValueKind.String || content.ValueKind == JsonValueKind.Array && content.EnumerateArray().Any(block => Kind(block) == "text"));
+            bool prompt = type.GetString() == "user" && !IsOwn(root) && root.TryGetProperty("message", out JsonElement message) && message.TryGetProperty("content", out JsonElement content) && (content.ValueKind == JsonValueKind.String ? Given(content.GetString()) is not null : content.ValueKind == JsonValueKind.Array && content.EnumerateArray().Any(block => Kind(block) == "text" && Given(Value(block, "text")) is not null));
             return prompt ? (id, true, false, false) : null;
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
@@ -729,7 +933,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
             Id = block.TryGetProperty("id", out JsonElement id) ? id.GetString() ?? string.Empty : string.Empty,
             Server = parts.Length == 3 ? parts[1] : null,
             Name = parts.Length == 3 ? parts[2] : name,
-            Input = block.TryGetProperty("input", out JsonElement input) ? input.GetRawText() : "{}"
+            Input = (block.TryGetProperty("input", out JsonElement input) ? input : default).AsInput()
         };
     }
 
@@ -745,9 +949,13 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         => content.ValueKind switch
         {
             JsonValueKind.String => content.GetString() ?? string.Empty,
-            JsonValueKind.Array => string.Join("\n", content.EnumerateArray().Where(part => Kind(part) == "text").Select(part => part.GetProperty("text").GetString())),
+            JsonValueKind.Array => string.Join("\n", content.EnumerateArray().Where(part => Kind(part) == "text").Select(part => part.GetProperty("text").GetString()).Where(text => !IsImagePath(content, text))),
             _ => string.Empty
         };
+
+    // Claude Code adds where it keeps its copy of each image of a tool's result.
+    private bool IsImagePath(JsonElement content, string? text)
+        => text is not null && text.StartsWith("[Image: source: ", StringComparison.Ordinal) && text.EndsWith(']') && content.EnumerateArray().Any(part => Kind(part) == "image");
 
     private IReadOnlyList<PromptWindow>? Windows(JsonElement info)
     {
@@ -808,12 +1016,12 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
             JsonElement root = document.RootElement;
             string? type = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("type", out JsonElement kind) ? kind.GetString() : null;
 
-            if (type == "attachment" && Queued(root) is { } queued)
+            if (type == "attachment")
             {
-                return [("input", null, queued, null)];
+                return [.. Queued(root).Select(queued => ("input", (string?)null, queued, (string?)null))];
             }
 
-            if (type is not ("user" or "assistant") || IsApiError(root) || root.TryGetProperty("isSidechain", out JsonElement side) && side.ValueKind == JsonValueKind.True || root.TryGetProperty("isMeta", out JsonElement meta) && meta.ValueKind == JsonValueKind.True || !root.TryGetProperty("message", out JsonElement message) || !message.TryGetProperty("content", out JsonElement content))
+            if (type is not ("user" or "assistant") || IsApiError(root) || (type == "user" && IsOwn(root)) || root.TryGetProperty("isSidechain", out JsonElement side) && side.ValueKind == JsonValueKind.True || root.TryGetProperty("isMeta", out JsonElement meta) && meta.ValueKind == JsonValueKind.True || !root.TryGetProperty("message", out JsonElement message) || !message.TryGetProperty("content", out JsonElement content))
             {
                 return [];
             }
@@ -824,7 +1032,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
             if (content.ValueKind == JsonValueKind.String)
             {
-                return content.GetString() is { Length: > 0 } plain ? [("text", id, new PromptHistoryEntry { Event = Said(user, plain), Time = time }, null)] : [];
+                return (user ? Given(content.GetString()) : content.GetString()) is { Length: > 0 } plain ? [("text", id, new PromptHistoryEntry { Event = Said(user, plain), Time = time, Point = default }, null)] : [];
             }
 
             return [.. content.EnumerateArray().Select(block => (Kind(block) ?? string.Empty, id, Entry(block, user, time), Kind(block) == "thinking" && Value(block, "thinking") is { Length: > 0 } thought ? thought : null))];
@@ -835,17 +1043,35 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         }
     }
 
-    private PromptHistoryEntry? Queued(JsonElement root)
+    // What was given while the AI worked, which is a list of blocks when it came with notes or files.
+    private IReadOnlyList<PromptHistoryEntry?> Queued(JsonElement root)
     {
-        if (root.TryGetProperty("isSidechain", out JsonElement side) && side.ValueKind == JsonValueKind.True || !root.TryGetProperty("attachment", out JsonElement attachment) || attachment.ValueKind != JsonValueKind.Object || !attachment.TryGetProperty("type", out JsonElement kind) || kind.GetString() != "queued_command" || !attachment.TryGetProperty("prompt", out JsonElement prompt) || prompt.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(prompt.GetString()))
+        if (root.TryGetProperty("isSidechain", out JsonElement side) && side.ValueKind == JsonValueKind.True || !root.TryGetProperty("attachment", out JsonElement attachment) || Value(attachment, "type") != "queued_command" || !attachment.TryGetProperty("prompt", out JsonElement prompt))
         {
-            return null;
+            return [];
         }
 
-        JsonElement stamp = attachment.TryGetProperty("timestamp", out JsonElement inner) ? inner : root.TryGetProperty("timestamp", out JsonElement outer) ? outer : default;
-        DateTimeOffset? time = stamp.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(stamp.GetString(), out DateTimeOffset parsed) ? parsed : null;
-        return new PromptHistoryEntry { Event = new PromptInputEvent { Text = prompt.GetString()! }, Time = time };
+        DateTimeOffset? time = DateTimeOffset.TryParse(Value(attachment, "timestamp") ?? Value(root, "timestamp"), out DateTimeOffset parsed) ? parsed : null;
+
+        return prompt.ValueKind switch
+        {
+            JsonValueKind.String => Given(prompt.GetString()) is { } text ? [new PromptHistoryEntry { Event = new PromptInputEvent { Text = text }, Time = time, Point = default }] : [],
+            JsonValueKind.Array => [.. prompt.EnumerateArray().Select(block => Entry(block, true, time))],
+            _ => []
+        };
     }
+
+    // Lines in the name of the user that nobody gave: the summary of a compaction, an interruption, and a command of the tool with what it printed.
+    private bool IsOwn(JsonElement root)
+        => IsTrue(root, "isCompactSummary") || IsTrue(root, "isVisibleInTranscriptOnly") || IsTrue(root, "interruptedByCancel")
+            || !root.TryGetProperty("promptSource", out _) && root.TryGetProperty("message", out JsonElement message) && Value(message, "content") is { } text && (text.StartsWith("<command-name>", StringComparison.Ordinal) || text.StartsWith("<local-command-", StringComparison.Ordinal));
+
+    private bool IsTrue(JsonElement element, string name)
+        => element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.True;
+
+    // What the user gave of a stored text, without the notes of the application.
+    private string? Given(string? text)
+        => text is null || interruptions.Contains(text) || hosted.Strip(text) is not { } said || string.IsNullOrWhiteSpace(said) ? null : said;
 
     private PromptEvent Said(bool user, string text)
         => user ? new PromptInputEvent { Text = text } : new PromptMessageEvent { Text = text };
@@ -853,8 +1079,8 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     private PromptHistoryEntry? Entry(JsonElement block, bool user, DateTimeOffset? time)
         => Kind(block) switch
         {
-            "text" when block.TryGetProperty("text", out JsonElement text) && !string.IsNullOrWhiteSpace(text.GetString()) => new PromptHistoryEntry { Event = Said(user, text.GetString()!), Time = time },
-            "tool_use" => new PromptHistoryEntry { Event = Call(block), Time = time },
+            "text" when (user ? Given(Value(block, "text")) : Value(block, "text")) is { } text && !string.IsNullOrWhiteSpace(text) => new PromptHistoryEntry { Event = Said(user, text), Time = time, Point = default },
+            "tool_use" => new PromptHistoryEntry { Event = Call(block), Time = time, Point = default },
             "tool_result" => new PromptHistoryEntry
             {
                 Event = new PromptToolResultEvent
@@ -863,9 +1089,10 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
                     Output = block.TryGetProperty("content", out JsonElement content) ? Text(content) : string.Empty,
                     IsError = block.TryGetProperty("is_error", out JsonElement failed) && failed.ValueKind == JsonValueKind.True
                 },
-                Time = time
+                Time = time,
+                Point = default
             },
-            "image" or "document" => new PromptHistoryEntry { Event = Said(user, $"[{Kind(block)}]"), Time = time },
+            "image" or "document" => new PromptHistoryEntry { Event = Said(user, $"[{Kind(block)}]"), Time = time, Point = default },
             _ => null
         };
 
@@ -875,9 +1102,20 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         bool guarded = given.IsSandboxed || given.IsUntrusted;
         string[] sources = guarded ? ["--setting-sources", "user", "--add-dir", memory.Prepare(given.WorkingFolder)] : [];
 
-        foreach (string argument in (string[])["-p", .. persistent ? (string[])["--input-format", "stream-json", "--replay-user-messages"] : [], "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--thinking-display", "summarized", .. given.Model is { } model ? (string[])["--model", model] : [], .. given.Settings.TryGetValue("effort", out string? effort) ? (string[])["--effort", effort] : [], "--strict-mcp-config", .. sources, "--append-system-prompt", given.Instructions, .. given.Schema is { } schema ? (string[])["--json-schema", schema.GetRawText()] : [], .. Servers(given), .. Access(given.Search), .. Resume(given)])
+        if (given.Schema is { } asked && !IsWindows && Encoding.UTF8.GetByteCount(asked.GetRawText()) >= 128 * 1024)
+        {
+            throw TooLong();
+        }
+
+        foreach (string argument in (string[])["-p", .. persistent ? (string[])["--input-format", "stream-json", "--replay-user-messages"] : [], "--output-format", "stream-json", "--verbose", .. given.IsDetailReported ? (string[])["--include-partial-messages"] : [], "--thinking-display", "summarized", .. given.Model is { } model ? (string[])["--model", model] : [], .. given.Settings.TryGetValue("effort", out string? effort) ? (string[])["--effort", effort] : [], .. Sources(given), .. sources, .. string.IsNullOrWhiteSpace(given.Instructions) ? [] : (string[])["--append-system-prompt-file", given.Folder.Write("instructions.md", given.Instructions)], .. given.Schema is { } schema ? (string[])["--json-schema", schema.GetRawText()] : [], .. Servers(given), .. Access(given.Search), .. Resume(given)])
         {
             start.ArgumentList.Add(argument);
+        }
+
+        // Windows takes 32767 characters for the whole command line, in which every quote is escaped.
+        if (given.Schema is not null && IsWindows && command.Length + start.ArgumentList.Sum(argument => argument.Length + argument.Count(letter => letter is '"' or '\\') + 3) > 32_000)
+        {
+            throw TooLong();
         }
 
         Configure(start, given.ApiKey);
@@ -906,15 +1144,22 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         return start;
     }
 
+    private PromptException TooLong()
+        => new(new PromptFailure { Kind = PromptFailureKind.InvalidRequest, Message = "The schema of the answer is too long for Claude Code, which only takes one on its command line.", Code = "schema_too_long", IsRetryable = false });
+
     private string[] Resume(PromptEngineStart start)
         => start.AiSessionId is { } id ? ["--resume", id, "--system-prompt-snapshot", "off"] : start.ForkedFrom is { } origin ? ["--resume", origin, .. start.ForkedAt is { } at ? (string[])["--resume-session-at", at] : [], "--fork-session", "--system-prompt-snapshot", "off"] : [];
 
     private string[] Access(bool search)
         => ["--permission-mode", "dontAsk", "--tools", search ? "WebSearch" : string.Empty];
 
+    // The strict way leaves the connectors out with everything else, so with some only what is listed is let in instead.
+    private string[] Sources(PromptEngineStart start)
+        => Connectors.Count == 0 ? ["--strict-mcp-config"] : ["--settings", (connected ?? throw new InvalidOperationException("Claude Code was not prepared, so its connectors are not known.")).Settings(start.Servers)];
+
     private string[] Servers(PromptEngineStart start)
     {
-        List<string> allowed = [.. start.Servers.SelectMany(server => server.Tools is { } names ? names.Select(name => $"mcp__{server.Name}__{name}") : [$"mcp__{server.Name}"])];
+        List<string> allowed = [.. start.Servers.SelectMany(server => server.Tools is { } names ? names.Select(name => $"mcp__{server.Name}__{name}") : [$"mcp__{server.Name}"]), .. Connectors.Count > 0 && connected is { } access ? access.Tools : []];
 
         if (start.Search)
         {
@@ -925,7 +1170,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
 
         if (start.Servers.Count > 0)
         {
-            arguments.AddRange(["--mcp-config", McpConfig(start.Servers)]);
+            arguments.AddRange(["--mcp-config", start.Folder.Write("servers.json", McpConfig(start.Servers))]);
         }
 
         if (allowed.Count > 0)
@@ -959,9 +1204,16 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
     {
         JsonObject remote = new() { ["type"] = "http", ["url"] = url };
 
+        JsonObject headers = new(server.Headers.Select(header => KeyValuePair.Create<string, JsonNode?>(header.Key, JsonValue.Create(header.Value))));
+
         if (server.BearerTokenVariable is { } variable)
         {
-            remote["headers"] = new JsonObject { ["Authorization"] = $"Bearer ${{{variable}}}" };
+            headers["Authorization"] = $"Bearer ${{{variable}}}";
+        }
+
+        if (headers.Count > 0)
+        {
+            remote["headers"] = headers;
         }
 
         // Claude Code ends a call to an HTTP server after 5 silent minutes, whatever MCP_TOOL_TIMEOUT says.
@@ -990,7 +1242,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
         {
             401 => PromptFailureKind.Authentication,
             429 => PromptFailureKind.RateLimit,
-            529 => PromptFailureKind.Overloaded,
+            503 or 529 => PromptFailureKind.Overloaded,
             _ when terminal == "prompt_too_long" => PromptFailureKind.ContextFull,
             _ when Value(result, "stop_reason") == "refusal" => PromptFailureKind.Refused,
             400 or 404 or 413 or 422 => PromptFailureKind.InvalidRequest,
@@ -1025,7 +1277,7 @@ internal sealed class ClaudeEngine(string command = "claude", string? configFold
             null => PromptFailureKind.Connection,
             401 => PromptFailureKind.Authentication,
             429 => PromptFailureKind.RateLimit,
-            529 => PromptFailureKind.Overloaded,
+            503 or 529 => PromptFailureKind.Overloaded,
             _ => PromptFailureKind.Unknown
         };
 

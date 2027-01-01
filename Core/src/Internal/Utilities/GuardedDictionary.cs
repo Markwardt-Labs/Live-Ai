@@ -131,7 +131,6 @@ internal sealed class GuardedDictionary<TValue>(object gate, Action<string, TVal
         return removed;
     }
 
-    /// <inheritdoc />
     /// <summary>
     /// Replaces all the entries at once without checking them or reporting a change, for a caller that does both itself.
     /// </summary>
@@ -150,6 +149,7 @@ internal sealed class GuardedDictionary<TValue>(object gate, Action<string, TVal
         }
     }
 
+    /// <inheritdoc />
     public void Clear()
     {
         bool any;

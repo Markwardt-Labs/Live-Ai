@@ -71,6 +71,27 @@ internal sealed record PromptSessionRecord
     public string? Instructions { get; init; }
 
     /// <summary>
+    /// Gets the instructions of the application, or <see langword="null" /> for none. They are not stored.
+    /// </summary>
+    public string? ApplicationInstructions { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the session reports what happens in between, which is not stored.
+    /// </summary>
+    public bool IsDetailReported { get; init; } = true;
+
+    /// <summary>
+    /// Gets the instructions of the application and of the user as the AI is told them, or <see langword="null" /> when there are none.
+    /// </summary>
+    public string? AllInstructions => (string.IsNullOrWhiteSpace(ApplicationInstructions), string.IsNullOrWhiteSpace(Instructions)) switch
+    {
+        (true, true) => null,
+        (false, true) => $"Instructions from the application:\n{ApplicationInstructions}",
+        (true, false) => $"Instructions from the user:\n{Instructions}",
+        _ => $"Instructions from the application:\n{ApplicationInstructions}\n\nInstructions from the user:\n{Instructions}"
+    };
+
+    /// <summary>
     /// Gets how the session storage and the temporary folder of the session behave, which is stored.
     /// </summary>
     public PromptStorageSettings Storage { get; init; } = new();
@@ -89,6 +110,12 @@ internal sealed record PromptSessionRecord
     /// Gets the setup the session was created with, which is stored.
     /// </summary>
     public PromptSetup? Setup { get; init; }
+
+    /// <inheritdoc cref="PromptSessionLink.FromEnvironment" />
+    public PromptEnvironmentParts FromEnvironment { get; init; }
+
+    /// <inheritdoc cref="PromptSessionLink.IsTemporary" />
+    public bool IsTemporary { get; init; }
 
     /// <summary>
     /// Gets a value indicating whether the AI has a shell tool, which is stored.
@@ -113,6 +140,9 @@ internal sealed record PromptSessionRecord
 
     /// <inheritdoc cref="PromptSessionLink.EndedBecause" />
     public string? EndedBecause { get; init; }
+
+    /// <inheritdoc cref="PromptSessionLink.Unfinished" />
+    public PromptUnfinishedWork? Unfinished { get; init; }
 
     /// <summary>
     /// Gets the external MCP servers, by name.
@@ -149,6 +179,9 @@ internal sealed record PromptSessionRecord
     /// </summary>
     public bool IsSystemAccessAllowed { get; init; }
 
+    /// <inheritdoc cref="PromptSessionLink.IsWorkspaceWriteAllowed" />
+    public bool IsWorkspaceWriteAllowed { get; init; } = true;
+
     /// <inheritdoc cref="PromptSessionLink.Earlier" />
     public IReadOnlyList<PromptSegment> Earlier { get; init; } = [];
 
@@ -172,13 +205,22 @@ internal sealed record PromptSessionRecord
     /// </summary>
     public required DateTimeOffset LastLoaded { get; init; }
 
+    /// <inheritdoc cref="PromptSessionLink.LastPrompted" />
+    public DateTimeOffset? LastPrompted { get; init; }
+
+    /// <inheritdoc cref="PromptSessionLink.Labels" />
+    public IReadOnlyDictionary<string, string> Labels { get; init; } = new PromptLabels([]);
+
+    /// <inheritdoc cref="PromptSessionLink.IdleRelease" />
+    public TimeSpan? IdleRelease { get; init; }
+
     /// <summary>
     /// Tells whether a process started for this record can also serve another: whether everything that is given to the tool when it starts is the same.
     /// </summary>
     /// <param name="other">The record to compare with.</param>
     /// <returns>Whether the process can be kept.</returns>
     public bool SameProcess(PromptSessionRecord other)
-        => Instructions == other.Instructions && NativeSearch == other.NativeSearch && (!IsShellAllowed && !IsSystemAccessAllowed) == (!other.IsShellAllowed && !other.IsSystemAccessAllowed) && McpServers.Count == other.McpServers.Count && McpServers.All(server => other.McpServers.TryGetValue(server.Key, out PromptMcpServer? same) && same.Equals(server.Value)) && (!Engine.StartsWithModel || SameModel(other));
+        => AllInstructions == other.AllInstructions && IsDetailReported == other.IsDetailReported && NativeSearch == other.NativeSearch && (!IsShellAllowed && !IsSystemAccessAllowed) == (!other.IsShellAllowed && !other.IsSystemAccessAllowed) && McpServers.Count == other.McpServers.Count && McpServers.All(server => other.McpServers.TryGetValue(server.Key, out PromptMcpServer? same) && same.Equals(server.Value)) && (!Engine.StartsWithModel || SameModel(other));
 
     /// <summary>
     /// Tells whether the other record runs the same model with the same settings.
@@ -201,7 +243,53 @@ internal sealed record PromptSessionRecord
     /// </summary>
     /// <returns>The link.</returns>
     public PromptSessionLink ToLink()
-        => new() { Id = Id, LastLoaded = LastLoaded, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, Delegation = Delegation, Helpers = Helpers, IsImageGenerationAllowed = IsImageGenerationAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion, Earlier = Earlier, Retired = Retired, Handover = Handover, Since = Since, Received = Received, IsMoved = IsMoved, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, Tasks = Tasks, EndedBecause = EndedBecause };
+        => new() { Id = Id, LastLoaded = LastLoaded, LastPrompted = LastPrompted, Labels = Labels, IdleRelease = IdleRelease, Provider = Engine.Provider, WorkingFolder = WorkingFolder, WorkspacePath = WorkspacePath, IsSystemAccessAllowed = IsSystemAccessAllowed, IsWorkspaceWriteAllowed = IsWorkspaceWriteAllowed, AiSessionId = AiSessionId, ForkedFrom = ForkedFrom, ForkedAt = ForkedAt, Setup = Setup, FromEnvironment = FromEnvironment, IsTemporary = IsTemporary, Capability = Capability, Effort = Effort, IsShellAllowed = IsShellAllowed, IsWebAllowed = IsWebAllowed, Instructions = Instructions, Storage = Storage, Delegation = Delegation, Helpers = Helpers, IsImageGenerationAllowed = IsImageGenerationAllowed, Model = ModelChoice, ModelVersion = ModelVersion, EffortLevel = EffortLevel, RanModel = RanModel, RanVersion = RanVersion, Earlier = Earlier, Retired = Retired, Handover = Handover, Since = Since, Received = Received, IsMoved = IsMoved, IsTaskFollowUpAllowed = IsTaskFollowUpAllowed, Tasks = Tasks, EndedBecause = EndedBecause, Unfinished = Unfinished };
+
+    /// <summary>
+    /// Describes the session as one whose current conversation is that of a segment. On another provider the model is still to be chosen.
+    /// </summary>
+    /// <param name="engine">The tool of the segment.</param>
+    /// <param name="segment">The segment.</param>
+    /// <returns>The record.</returns>
+    public PromptSessionRecord On(IPromptEngine engine, PromptSegment segment)
+    {
+        PromptSessionRecord on = this with { Engine = engine, Setup = segment.Setup, FromEnvironment = segment.FromEnvironment, AiSessionId = segment.AiSessionId, ForkedFrom = segment.ForkedFrom, ForkedAt = segment.ForkedAt, Handover = segment.Handover, Since = segment.Since, Received = segment.Received };
+        return engine.Provider == Engine.Provider ? on : on with { Model = null, ModelSettings = new Dictionary<string, string>(), ModelChoice = null, ModelVersion = null, EffortLevel = null, RanModel = null, RanVersion = null, NativeSearch = false };
+    }
+
+    /// <summary>
+    /// Describes the session as it is after a move to another provider or account: back in a conversation it had there, or in a new one.
+    /// </summary>
+    /// <param name="route">What the session runs on then.</param>
+    /// <returns>The record.</returns>
+    public PromptSessionRecord MovedTo(PromptHelperRoute route)
+    {
+        IPromptEngine next = route.Service.Engine;
+        List<PromptSegment> segments = [.. ToLink().Segments];
+
+        // A conversation the tool never made holds nothing.
+        if (segments[^1].Conversation is null)
+        {
+            segments.RemoveAt(segments.Count - 1);
+        }
+
+        int known = segments.FindLastIndex(segment => segment.Provider == next.Provider && segment.Setup.HasAccountOf(route.Setup) && segment.Received && segment.Conversation is not null);
+        PromptSegment entered;
+
+        if (known >= 0 && known == segments.Count - 1)
+        {
+            entered = segments[known] with { Setup = route.Setup, FromEnvironment = route.FromEnvironment };
+            segments.RemoveAt(known);
+        }
+        else
+        {
+            PromptSegment? resumed = known >= 0 ? segments[known] : null;
+            string? id = segments.Count == 0 ? null : Guid.NewGuid().ToString("N")[..12];
+            entered = new() { Provider = next.Provider, Setup = route.Setup, FromEnvironment = route.FromEnvironment, AiSessionId = resumed?.AiSessionId, ForkedFrom = resumed?.ForkedFrom, ForkedAt = resumed?.ForkedAt, Handover = id, Since = known + 1, Received = id is null };
+        }
+
+        return On(next, entered) with { Earlier = segments, IsMoved = true };
+    }
 
     /// <inheritdoc />
     public bool Equals(PromptSessionRecord? other)

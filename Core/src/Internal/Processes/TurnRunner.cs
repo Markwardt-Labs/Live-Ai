@@ -13,7 +13,7 @@ internal interface ITurnRunner
     /// <param name="prompt">The prompt, written to the standard input.</param>
     /// <param name="cancellation">Ends the process and stops reading.</param>
     /// <returns>The events in order; a <see cref="PromptEngineEventKind.Failed" /> event is added when the process failed without reporting why.</returns>
-    /// <exception cref="PromptSessionException">The process could not be started.</exception>
+    /// <exception cref="PromptException">The process could not be started.</exception>
     IAsyncEnumerable<PromptEngineEvent> Run(IPromptEngine engine, ProcessStartInfo start, string prompt, CancellationToken cancellation = default);
 
     /// <summary>
@@ -25,7 +25,7 @@ internal interface ITurnRunner
     /// <param name="closeInput">Whether to close the standard input after the lines, for a tool that reads until the end of its input.</param>
     /// <param name="cancellation">Ends the process and stops reading.</param>
     /// <returns>The lines of the standard output.</returns>
-    /// <exception cref="PromptSessionException">The process could not be started, or it ended on its own with a failure.</exception>
+    /// <exception cref="PromptException">The process could not be started, or it ended on its own with a failure.</exception>
     IAsyncEnumerable<string> Exchange(string name, ProcessStartInfo start, IReadOnlyList<string> input, bool closeInput, CancellationToken cancellation = default);
 
     /// <summary>
@@ -33,15 +33,27 @@ internal interface ITurnRunner
     /// </summary>
     /// <param name="engine">The engine that frames the prompts and reads what the process writes.</param>
     /// <param name="start">The process to start; its streams are redirected here.</param>
-    /// <param name="given">What the process is started for.</param>
+    /// <param name="given">What the process is started for, whose folder is removed with the process.</param>
     /// <returns>The running process.</returns>
-    /// <exception cref="PromptToolStartException">The process could not be started.</exception>
+    /// <exception cref="PromptException">The process could not be started.</exception>
     IPromptProcess Open(IPromptEngine engine, ProcessStartInfo start, PromptEngineStart given);
+
+    /// <summary>
+    /// Starts a process that is spoken to directly.
+    /// </summary>
+    /// <param name="name">The name of the tool, used in messages.</param>
+    /// <param name="start">The process to start; its streams are redirected here.</param>
+    /// <returns>The running process, which the caller ends.</returns>
+    /// <exception cref="PromptException">The process could not be started.</exception>
+    Process Start(string name, ProcessStartInfo start);
 }
 
 /// <inheritdoc />
-internal sealed class TurnRunner : ITurnRunner
+/// <param name="programs">Finds the programs, or <see langword="null" /> for the usual way.</param>
+internal sealed class TurnRunner(IToolProgram? programs = null) : ITurnRunner
 {
+    private readonly IToolProgram programs = programs ?? new ToolProgram();
+
     private readonly UTF8Encoding utf8 = new(false);
 
     /// <inheritdoc />
@@ -51,7 +63,7 @@ internal sealed class TurnRunner : ITurnRunner
 
         try
         {
-            Task<string> errors = process.StandardError.ReadToEndAsync(CancellationToken.None);
+            Task<string> errors = process.StandardError.ReadTail();
             bool failed = false;
 
             await Write(process, prompt, cancellation);
@@ -70,13 +82,12 @@ internal sealed class TurnRunner : ITurnRunner
 
             if (process.ExitCode != 0 && !failed)
             {
-                string detail = (await errors).Trim();
-                yield return new PromptEngineEvent { Kind = PromptEngineEventKind.Failed, Text = detail.Length > 0 ? detail : $"{engine.Identifier} stopped." };
+                yield return PromptEngineEvent.Failed(await errors.ReadFailure(engine.Identifier));
             }
         }
         finally
         {
-            Kill(process);
+            process.End();
         }
     }
 
@@ -87,7 +98,7 @@ internal sealed class TurnRunner : ITurnRunner
 
         try
         {
-            Task<string> errors = process.StandardError.ReadToEndAsync(CancellationToken.None);
+            Task<string> errors = process.StandardError.ReadTail();
 
             try
             {
@@ -116,19 +127,33 @@ internal sealed class TurnRunner : ITurnRunner
 
             if (process.ExitCode != 0)
             {
-                string detail = (await errors).Trim();
-                throw new PromptSessionException(detail.Length > 0 ? detail : $"{name} stopped.");
+                throw new PromptException(await errors.ReadFailure(name));
             }
         }
         finally
         {
-            Kill(process);
+            process.End();
         }
     }
 
     /// <inheritdoc />
     public IPromptProcess Open(IPromptEngine engine, ProcessStartInfo start, PromptEngineStart given)
-        => engine.Attach(Launch(engine.Identifier, Redirect(start)), given);
+    {
+        try
+        {
+            IPromptProcess process = engine.Attach(Launch(engine.Identifier, Redirect(start)), given);
+            return given.Folder.Path is null ? process : new FolderProcess(process, given.Folder);
+        }
+        catch
+        {
+            given.Folder.Dispose();
+            throw;
+        }
+    }
+
+    /// <inheritdoc />
+    public Process Start(string name, ProcessStartInfo start)
+        => Launch(name, Redirect(start));
 
     private ProcessStartInfo Redirect(ProcessStartInfo start)
     {
@@ -143,7 +168,14 @@ internal sealed class TurnRunner : ITurnRunner
 
     private Process Launch(string name, ProcessStartInfo start)
     {
-        string program = start.FileName;
+        ToolCommand command = programs.Find(name, start.FileName);
+        start.FileName = command.Path;
+
+        for (int index = 0; index < command.Arguments.Count; index++)
+        {
+            start.ArgumentList.Insert(index, command.Arguments[index]);
+        }
+
         Process process = new() { StartInfo = start.Apart(true) };
 
         try
@@ -155,7 +187,7 @@ internal sealed class TurnRunner : ITurnRunner
         catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
         {
             process.Dispose();
-            throw new PromptToolStartException($"{name} could not be started ('{program}'): {exception.Message}");
+            throw new PromptException(PromptFailureKind.ToolMissing, $"{name} could not be started ('{command.Path}'): {exception.Message}");
         }
     }
 
@@ -167,20 +199,6 @@ internal sealed class TurnRunner : ITurnRunner
             process.StandardInput.Close();
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException)
-        {
-        }
-    }
-
-    private void Kill(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(true);
-            }
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception)
         {
         }
     }

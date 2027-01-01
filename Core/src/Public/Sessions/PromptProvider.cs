@@ -21,7 +21,7 @@ public enum PromptProvider
     Local,
 
     /// <summary>
-    /// GitHub Copilot (<c>copilot</c>). Experimental.
+    /// GitHub Copilot (<see cref="CopilotSetup" />).
     /// </summary>
     Copilot
 }

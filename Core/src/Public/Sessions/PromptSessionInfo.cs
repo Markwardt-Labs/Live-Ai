@@ -21,6 +21,16 @@ public sealed record PromptSessionInfo
     public required DateTimeOffset LastLoaded { get; init; }
 
     /// <summary>
+    /// Gets when the session was last loaded or ran a prompt, whichever is later, by which <see cref="IPrompter.Prune" /> goes. While the session is open it can be an hour behind.
+    /// </summary>
+    public required DateTimeOffset LastUsed { get; init; }
+
+    /// <summary>
+    /// Gets the application's labels of the session (<see cref="IPromptSessionConfiguration.Labels" />).
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Labels { get; init; } = new PromptLabels([]);
+
+    /// <summary>
     /// Gets the full path of the workspace folder the session works in: the one it was given, or the one the library made for it in its data folder.
     /// </summary>
     public required string WorkspacePath { get; init; }

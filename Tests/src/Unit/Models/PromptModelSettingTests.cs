@@ -35,22 +35,6 @@ public sealed class PromptModelSettingTests
         => Assert.Equal(accepted, PromptModelSetting.Choose("effort", "Effort", ["low", "high"]).Accepts(value));
 
     [Theory]
-    [InlineData("true", true)]
-    [InlineData("false", true)]
-    [InlineData("True", false)]
-    [InlineData("1", false)]
-    public void AToggleAcceptsTrueAndFalseAsTextOnly(string value, bool accepted)
-        => Assert.Equal(accepted, PromptModelSetting.Switch("fast", "Fast").Accepts(value));
-
-    [Fact]
-    public void ASwitchIsOffUnlessItIsMadeOn()
-    {
-        Assert.Equal("false", PromptModelSetting.Switch("fast", "Fast").Default);
-        Assert.Equal("true", PromptModelSetting.Switch("fast", "Fast", true).Default);
-        Assert.Equal(PromptModelSettingKind.Toggle, PromptModelSetting.Switch("fast", "Fast").Kind);
-    }
-
-    [Theory]
     [InlineData("1024", true)]
     [InlineData("8192", true)]
     [InlineData("1023", false)]

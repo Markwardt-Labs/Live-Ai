@@ -23,6 +23,16 @@ public sealed class MountedStoreTests
         => Assert.Equal(["data/", "docs/", "project/"], await Names(string.Empty));
 
     [Fact]
+    public async Task List_OfAFullPath_ShowsWhatTheWorkspaceHasUnderTheNameOfAMount()
+    {
+        Mock<IStore> workspace = new();
+        workspace.Setup(mock => mock.List(It.IsAny<string>(), false, It.IsAny<CancellationToken>())).Returns(() => new[] { new StoreEntry("docs", true) }.ToAsyncEnumerable());
+        MountedStore store = new(workspace.Object, new Dictionary<string, IStore> { ["docs"] = data });
+
+        Assert.Equal([new StoreEntry("docs", true)], await store.List("/work/sub").ToListAsync());
+    }
+
+    [Fact]
     public async Task List_InsideAMount_GoesToThatStore()
     {
         Assert.Equal(["api/", "guide.md"], await Names("docs"));

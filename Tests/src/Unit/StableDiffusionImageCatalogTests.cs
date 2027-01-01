@@ -97,14 +97,14 @@ public sealed class StableDiffusionImageCatalogTests
     }
 
     [Theory]
-    [InlineData("""{"detail":"Not Found"}""", HttpStatusCode.NotFound, "Not Found")]
-    [InlineData("""{"error":"boom"}""", HttpStatusCode.InternalServerError, "boom")]
-    [InlineData("not json", HttpStatusCode.BadGateway, "502")]
-    public async Task List_ReportsARefusal(string body, HttpStatusCode status, string expected)
+    [InlineData("""{"detail":"Not Found"}""", HttpStatusCode.NotFound, "Not Found", PromptFailureKind.InvalidRequest)]
+    [InlineData("""{"error":"boom"}""", HttpStatusCode.InternalServerError, "boom", PromptFailureKind.Unknown)]
+    [InlineData("not json", HttpStatusCode.BadGateway, "502", PromptFailureKind.Connection)]
+    public async Task List_ReportsARefusal(string body, HttpStatusCode status, string expected, PromptFailureKind kind)
     {
         answer = _ => Json(body, status);
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Catalog().List());
+        PromptException exception = await PromptAssert.Fails(kind, () => Catalog().List());
 
         Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
     }
@@ -117,7 +117,7 @@ public sealed class StableDiffusionImageCatalogTests
     {
         answer = _ => Json(body);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Catalog().List());
+        await PromptAssert.Fails(PromptFailureKind.Unknown, () => Catalog().List());
     }
 
     [Fact]
@@ -125,7 +125,7 @@ public sealed class StableDiffusionImageCatalogTests
     {
         answer = _ => throw new HttpRequestException("connection refused");
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => Catalog().List());
+        PromptException exception = await PromptAssert.Fails(PromptFailureKind.Connection, () => Catalog().List());
 
         Assert.Contains("connection refused", exception.Message, StringComparison.Ordinal);
         Assert.Contains("API turned on", exception.Message, StringComparison.Ordinal);

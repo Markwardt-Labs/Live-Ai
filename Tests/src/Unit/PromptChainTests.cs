@@ -39,8 +39,32 @@ public sealed class PromptChainTests
     public async Task ASegmentWithoutAConversationHoldsNothing()
         => Assert.Empty(await Read(new() { Provider = PromptProvider.Claude }, true));
 
+    [Fact]
+    public async Task ASharedConversationIsReadFromAPointToo()
+    {
+        PromptHistoryEntry[] stored =
+        [
+            Input("one", 0),
+            Reply("answer one", 1),
+            Input("<session-handover id=\"aa\">\nbefore\n</session-handover>\n\ntwo", 2),
+            Reply("answer two", 3),
+            Input("three", 4)
+        ];
+        engine.Setup(mock => mock.ReadHistory("s", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns((string _, PromptHistoryPoint? before, CancellationToken _) => stored.Where(entry => entry.Point.IsBefore(before)).Reverse().ToAsyncEnumerable());
+        PromptSegment segment = new() { Provider = PromptProvider.Claude, AiSessionId = "s", Handover = "aa" };
+
+        List<PromptHistoryEntry> all = await Read(segment, true);
+
+        Assert.Equal(["three", "answer two", "two"], all.Select(entry => entry.Text));
+
+        for (int index = 0; index < all.Count; index++)
+        {
+            Assert.Equal(all.Skip(index + 1), await chain.Read(engine.Object, segment, 3, true, all[index].Point).ToListAsync());
+        }
+    }
+
     private void Stored(params PromptHistoryEntry[] oldestFirst)
-        => engine.Setup(mock => mock.ReadHistory("s", It.IsAny<CancellationToken>())).Returns(oldestFirst.Reverse().ToAsyncEnumerable());
+        => engine.Setup(mock => mock.ReadHistory("s", It.IsAny<PromptHistoryPoint?>(), It.IsAny<CancellationToken>())).Returns(oldestFirst.Reverse().ToAsyncEnumerable());
 
     private async Task<List<PromptHistoryEntry>> Read(PromptSegment segment, bool moved)
         => await chain.Read(engine.Object, segment, 3, moved).ToListAsync();

@@ -76,6 +76,31 @@ internal sealed record PromptEngineStart
     public IReadOnlyList<string> Files { get; init; } = [];
 
     /// <summary>
+    /// Gets where the engine writes what the process is given as files. It is removed with the process.
+    /// </summary>
+    public IPrivateFolder Folder { get; init; } = new PrivateFolder();
+
+    /// <summary>
+    /// Gets a value indicating whether the conversation is not to be stored.
+    /// </summary>
+    public bool IsEphemeral { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the process is to report the text and the reasoning as they are written. An engine leaves them out where its tool can.
+    /// </summary>
+    public bool IsDetailReported { get; init; } = true;
+
+    /// <summary>
+    /// Gets the version of the tool the process is started from, or <see langword="null" /> when it is not known. An engine leaves out what that version does not take.
+    /// </summary>
+    public Version? ToolVersion { get; init; }
+
+    /// <summary>
+    /// Gets what sees the messages of a process that holds a conversation, or <see langword="null" /> for nothing.
+    /// </summary>
+    public IPromptTrace? Trace { get; init; }
+
+    /// <summary>
     /// Describes the members for <see cref="object.ToString" />, with the API key hidden, so it does not end up in a log or a failure message.
     /// </summary>
     /// <param name="builder">Receives the text.</param>
@@ -97,19 +122,4 @@ internal sealed record PromptEngineStart
         builder.Append(", Files = ").Append(Files.Count);
         return true;
     }
-
-    /// <summary>
-    /// Gets a value indicating whether the conversation is not to be stored.
-    /// </summary>
-    public bool IsEphemeral { get; init; }
-
-    /// <summary>
-    /// Gets the version of the tool the process is started from, or <see langword="null" /> when it is not known. An engine leaves out what that version does not take.
-    /// </summary>
-    public Version? ToolVersion { get; init; }
-
-    /// <summary>
-    /// Gets what sees the messages of a process that holds a conversation, or <see langword="null" /> for nothing.
-    /// </summary>
-    public IPromptTrace? Trace { get; init; }
 }

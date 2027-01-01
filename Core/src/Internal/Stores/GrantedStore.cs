@@ -6,7 +6,7 @@ namespace Markwardt.LiveAi;
 /// <param name="inner">The files of the workspace.</param>
 /// <param name="paths">The workspace folder without a sandbox, which tells where a path really leads.</param>
 /// <param name="grants">The granted folders.</param>
-internal sealed class GrantedStore(IStore inner, DiskStore paths, ReadGrants grants) : IStore, IStoreTransfer, IDiskBacked
+internal sealed class GrantedStore(IStore inner, DiskStore paths, ReadGrants grants) : IStore, IStoreTransfer, IDiskBacked, IPathIdentity, IElsewhere
 {
     /// <inheritdoc />
     public IAsyncEnumerable<StoreEntry> List(string directory, bool recursive = false, CancellationToken cancellation = default)
@@ -58,7 +58,7 @@ internal sealed class GrantedStore(IStore inner, DiskStore paths, ReadGrants gra
     public Task Copy(string from, string to, CancellationToken cancellation = default)
     {
         Refuse(to);
-        return Granted(from) is { } shared ? CopyOut(shared, from, to, cancellation) : inner.Copy(from, to, cancellation);
+        return Locate(from) is null && Granted(from) is { } shared ? CopyOut(shared, from, to, cancellation) : inner.Copy(from, to, cancellation);
     }
 
     /// <inheritdoc />
@@ -85,6 +85,14 @@ internal sealed class GrantedStore(IStore inner, DiskStore paths, ReadGrants gra
         Refuse(path);
         return (inner as IDiskBacked)?.Writable(path);
     }
+
+    /// <inheritdoc />
+    public (object? Holder, string Path) Identify(string path)
+        => inner.IdentifyPath(path);
+
+    /// <inheritdoc />
+    public ElsewherePart? Locate(string path)
+        => (inner as IElsewhere)?.Locate(path);
 
     private (DiskStore Store, string Path, string Full)? Granted(string path)
     {
@@ -179,8 +187,27 @@ internal sealed class GrantedStore(IStore inner, DiskStore paths, ReadGrants gra
     {
         await using (Stream read = await source.Open(path, StoreOpenMode.Read, cancellation))
         {
-            await using Stream written = await inner.Open(to, StoreOpenMode.Create, cancellation);
-            await read.CopyToAsync(written, cancellation);
+            Stream written = await inner.Open(to, StoreOpenMode.Create, cancellation);
+
+            try
+            {
+                await using (written)
+                {
+                    await read.CopyToAsync(written, cancellation);
+                }
+            }
+            catch
+            {
+                try
+                {
+                    await inner.Delete(to, CancellationToken.None);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                }
+
+                throw;
+            }
         }
 
         // A copy of a script stays one that can be run.

@@ -39,6 +39,17 @@ public sealed class PromptMcpServerTests
     }
 
     [Fact]
+    public void Headers_ArePartOfTheEqualityAndTheirValuesAreNotPrinted()
+    {
+        PromptMcpServer first = PromptMcpServer.Http("https://a") with { Headers = new Dictionary<string, string> { ["X-Key"] = "secret" } };
+
+        Assert.Equal(first, first with { Headers = new Dictionary<string, string> { ["X-Key"] = "secret" } });
+        Assert.NotEqual(first, first with { Headers = new Dictionary<string, string> { ["X-Key"] = "other" } });
+        Assert.Contains("X-Key", first.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("secret", first.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ARecordWithServers_StoresAndReadsThemAsJson()
     {
         JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
@@ -90,6 +101,8 @@ public sealed class PromptMcpServerTests
         Assert.True(record.SameProcess(record with { Model = new PromptModel { Id = "opus" } }));
         Assert.True(record.SameProcess(record with { ModelSettings = new Dictionary<string, string> { ["effort"] = "max" } }));
         Assert.False(record.SameProcess(record with { Instructions = "y" }));
+        Assert.False(record.SameProcess(record with { ApplicationInstructions = "y" }));
+        Assert.False(record.SameProcess(record with { IsDetailReported = false }));
         Assert.False(record.SameProcess(record with { McpServers = new Dictionary<string, PromptMcpServer> { ["a"] = PromptMcpServer.Http("https://a") } }));
     }
 }

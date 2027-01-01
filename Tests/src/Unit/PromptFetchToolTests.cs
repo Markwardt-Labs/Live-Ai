@@ -6,8 +6,8 @@ public sealed class PromptFetchToolTests
 
     private async Task<string> Run(string json)
     {
-        PromptTool tool = new PromptLibraryTools(new Answering(request => answer(request))).CreateFetch();
-        return await tool.Handler(JsonDocument.Parse(json).RootElement, CancellationToken.None);
+        PromptTool tool = new WebTools(new Answering(request => answer(request))).CreateFetch();
+        return await tool.Run(JsonDocument.Parse(json).RootElement, CancellationToken.None);
     }
 
     private HttpResponseMessage Page(string type, string body)
@@ -22,9 +22,9 @@ public sealed class PromptFetchToolTests
     [InlineData("http://2130706433/")]
     public async Task Run_OfAPublicOnlyTool_RefusesThisComputerAndItsNetwork(string url)
     {
-        PromptTool tool = new PromptLibraryTools().CreatePublicFetch();
+        PromptTool tool = new WebTools().CreatePublicFetch();
 
-        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => tool.Handler(JsonSerializer.SerializeToElement(new { url }), CancellationToken.None));
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => tool.Run(JsonSerializer.SerializeToElement(new { url }), CancellationToken.None));
 
         Assert.Contains("may not reach", error.Message);
     }
@@ -42,9 +42,9 @@ public sealed class PromptFetchToolTests
             _ = await stream.ReadAsync(new byte[4096]);
             await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         });
-        PromptTool tool = new PromptLibraryTools(network: new PublicNetwork(address => address.ToString() == "127.0.0.1")).CreatePublicFetch();
+        PromptTool tool = new WebTools(network: new PublicNetwork(address => address.ToString() == "127.0.0.1")).CreatePublicFetch();
 
-        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => tool.Handler(JsonSerializer.SerializeToElement(new { url = $"http://127.0.0.1:{port}/" }), CancellationToken.None));
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => tool.Run(JsonSerializer.SerializeToElement(new { url = $"http://127.0.0.1:{port}/" }), CancellationToken.None));
 
         await serving;
         Assert.Contains("'127.0.0.2'", error.Message);

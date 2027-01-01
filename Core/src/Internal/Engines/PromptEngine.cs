@@ -6,7 +6,7 @@ namespace Markwardt.LiveAi;
 internal interface IPromptEngine
 {
     /// <summary>
-    /// Gets the name of the tool, such as <c>Gemini CLI</c>, which is used in messages and descriptors. A <see cref="PromptToolService" /> only loads and deletes the sessions of the <see cref="Provider" /> of its engine.
+    /// Gets the name of the tool, such as <c>Gemini CLI</c>, which is used in messages. A <see cref="PromptToolService" /> only loads and deletes the sessions of the <see cref="Provider" /> of its engine.
     /// </summary>
     string Identifier { get; }
 
@@ -46,6 +46,31 @@ internal interface IPromptEngine
     PromptToolSupport? Support => null;
 
     /// <summary>
+    /// Gets a value indicating whether the tool has a web search of its own that it can be allowed to use (<see cref="PromptEngineStart.Search" />). When it has not, a session that enables search is given the library's own <c>search_web</c> tool instead. The default is <see langword="false" />.
+    /// </summary>
+    bool NativeSearch => false;
+
+    /// <summary>
+    /// Gets a value indicating whether the model and its settings are fixed when the process starts, so that a process cannot serve a session after they change. The default is <see langword="false" />: the model and settings travel with every prompt.
+    /// </summary>
+    bool StartsWithModel => false;
+
+    /// <summary>
+    /// Gets the models to choose among when <see cref="GetModels" /> lists none (the tool could not be asked, or does not list its models), or an empty list when there are none to fall back on. The default is an empty list.
+    /// </summary>
+    IReadOnlyList<PromptModel> FallbackModels => [];
+
+    /// <summary>
+    /// Gets the name of the model the caller asked for at each capability, or <see langword="null" /> to pick by capability. The default is <see langword="null" />.
+    /// </summary>
+    PromptCapabilityModels? PreferredModels => null;
+
+    /// <summary>
+    /// Gets a value indicating whether the tool is tested through a process that holds a conversation (<see cref="CreateTest" />) instead of one that runs a single prompt (<see cref="CreateTestStart" />). The default is <see langword="false" />.
+    /// </summary>
+    bool TestsThroughProcess => false;
+
+    /// <summary>
     /// Gets the version of the tool, which is read once unless asked for again.
     /// </summary>
     /// <param name="fresh">Whether to ask the tool again.</param>
@@ -71,11 +96,12 @@ internal interface IPromptEngine
         => schema.GetRawText();
 
     /// <summary>
-    /// Does whatever a process that is about to be started needs to find ready, such as making a model of a server that a setting of the session asks for. It never fails: when the preparation cannot be done the process starts without it.
+    /// Does whatever a process that is about to be started needs to find ready, such as making a model of a server that a setting of the session asks for. When the preparation cannot be done the process starts without it, except for a connector the setup names.
     /// </summary>
     /// <param name="start">What the process is started for.</param>
     /// <param name="cancellation">Cancels the preparation.</param>
     /// <returns>A task that completes when the preparation is done.</returns>
+    /// <exception cref="PromptException">The account does not have a connector the setup names.</exception>
     Task Prepare(PromptEngineStart start, CancellationToken cancellation = default)
         => Task.CompletedTask;
 
@@ -144,10 +170,10 @@ internal interface IPromptEngine
     /// <param name="at">The message to branch after (the branch holds the conversation up to the end of the exchange the message belongs to), or <see langword="null" /> for the whole conversation. It is one that <see cref="ReadHistory" /> returned.</param>
     /// <param name="cancellation">Cancels the copy.</param>
     /// <returns>Where the branch is.</returns>
-    /// <exception cref="PromptSessionException">The tool's session could not be found or branched.</exception>
-    /// <exception cref="NotSupportedException">The tool cannot branch.</exception>
+    /// <exception cref="PromptException">The tool's session could not be found or branched.</exception>
+    /// <exception cref="PromptException">The tool cannot branch.</exception>
     Task<PromptBranch> Branch(PromptEngineStart source, PromptHistoryPoint? at, CancellationToken cancellation = default)
-        => (source.AiSessionId ?? source.ForkedFrom) is null ? Task.FromResult(new PromptBranch()) : throw new NotSupportedException($"{Identifier} cannot branch a session.");
+        => (source.AiSessionId ?? source.ForkedFrom) is null ? Task.FromResult(new PromptBranch()) : throw new PromptException(PromptFailureKind.Unsupported, $"{Identifier} cannot branch a session.");
 
     /// <summary>
     /// Branches the tool's session as it was before a moment, which is how a conversation is branched while a prompt is running: what that prompt added so far is not part of the branch. What the session does afterwards is never part of it either, also with a tool that otherwise makes a branch only at its first prompt.
@@ -156,8 +182,8 @@ internal interface IPromptEngine
     /// <param name="before">The moment: the start of the running prompt, or now.</param>
     /// <param name="cancellation">Cancels the copy.</param>
     /// <returns>Where the branch is, with no conversation when the AI had said and done nothing before the moment.</returns>
-    /// <exception cref="PromptSessionException">The tool's session could not be found or branched.</exception>
-    /// <exception cref="NotSupportedException">The tool cannot branch at a point.</exception>
+    /// <exception cref="PromptException">The tool's session could not be found or branched.</exception>
+    /// <exception cref="PromptException">The tool cannot branch at a point.</exception>
     async Task<PromptBranch> BranchFinished(PromptEngineStart source, DateTimeOffset before, CancellationToken cancellation = default)
     {
         if ((source.AiSessionId ?? source.ForkedFrom) is not { } origin)
@@ -165,7 +191,7 @@ internal interface IPromptEngine
             return new PromptBranch();
         }
 
-        await foreach (PromptHistoryEntry entry in ReadHistory(origin, cancellation))
+        await foreach (PromptHistoryEntry entry in ReadHistory(origin, null, cancellation))
         {
             // The newest thing the AI itself did before the moment; a prompt nothing answered is not an exchange.
             if (entry.Event is not PromptInputEvent && entry.Time < before)
@@ -190,10 +216,11 @@ internal interface IPromptEngine
     /// Reads the conversation the tool stored for a session.
     /// </summary>
     /// <param name="aiSessionId">The tool's session identifier.</param>
+    /// <param name="before">The point the reading starts at, whose entry and all newer ones are left out, or <see langword="null" /> for the newest entry. Its part does not count.</param>
     /// <param name="cancellation">Cancels the read.</param>
-    /// <returns>The entries, newest first, or none when the tool stored nothing. A tool that stores a file reads it from its end, so only what is enumerated is read.</returns>
-    /// <exception cref="PromptSessionException">The stored conversation cannot be read.</exception>
-    IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, CancellationToken cancellation = default)
+    /// <returns>The entries, newest first, or none when the tool stored nothing. A tool that stores a file reads it from its end, or from the point, so only what is enumerated is read.</returns>
+    /// <exception cref="PromptException">The stored conversation cannot be read.</exception>
+    IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, PromptHistoryPoint? before = null, CancellationToken cancellation = default)
         => AsyncEnumerable.Empty<PromptHistoryEntry>();
 
     /// <summary>
@@ -212,7 +239,7 @@ internal interface IPromptEngine
     /// <param name="folder">The full path of the working folder the conversation continues in.</param>
     /// <param name="cancellation">Cancels the move.</param>
     /// <returns>A task that completes once the tool would resume the conversation in the folder.</returns>
-    /// <exception cref="PromptSessionException">The conversation cannot be found.</exception>
+    /// <exception cref="PromptException">The conversation cannot be found.</exception>
     Task MoveSession(string aiSessionId, string folder, CancellationToken cancellation = default)
         => Task.CompletedTask;
 
@@ -240,32 +267,12 @@ internal interface IPromptEngine
         => Task.FromResult<IReadOnlyList<PromptModel>>([]);
 
     /// <summary>
-    /// Gets a value indicating whether the tool has a web search of its own that it can be allowed to use (<see cref="PromptEngineStart.Search" />). When it has not, a session that enables search is given the library's own <c>search_web</c> tool instead. The default is <see langword="false" />.
-    /// </summary>
-    bool NativeSearch => false;
-
-    /// <summary>
-    /// Gets a value indicating whether the model and its settings are fixed when the process starts, so that a process cannot serve a session after they change. The default is <see langword="false" />: the model and settings travel with every prompt.
-    /// </summary>
-    bool StartsWithModel => false;
-
-    /// <summary>
-    /// Gets the models to choose among when <see cref="GetModels" /> lists none (the tool could not be asked, or does not list its models), or an empty list when there are none to fall back on. The default is an empty list.
-    /// </summary>
-    IReadOnlyList<PromptModel> FallbackModels => [];
-
-    /// <summary>
     /// Tells whether a model is left out when a capability is resolved, because the hints in its name do not say its tier. When every model would be left out, all are picked among.
     /// </summary>
     /// <param name="model">A listed model.</param>
     /// <returns>Whether it is passed over. The default is no.</returns>
     bool IsPassedOver(PromptModel model)
         => false;
-
-    /// <summary>
-    /// Gets the name of the model the caller asked for at each capability, or <see langword="null" /> to pick by capability. The default is <see langword="null" />.
-    /// </summary>
-    PromptCapabilityModels? PreferredModels => null;
 
     /// <summary>
     /// Gets the values the caller asked for the settings of the model chosen for a capability (the size of the context window, say).
@@ -288,11 +295,6 @@ internal interface IPromptEngine
     }
 
     /// <summary>
-    /// Gets a value indicating whether the tool is tested through a process that holds a conversation (<see cref="CreateTest" />) instead of one that runs a single prompt (<see cref="CreateTestStart" />). The default is <see langword="false" />.
-    /// </summary>
-    bool TestsThroughProcess => false;
-
-    /// <summary>
     /// Describes the process that proves the tool works, for a tool with <see cref="TestsThroughProcess" />.
     /// </summary>
     /// <param name="apiKey">The API key to run with, or <see langword="null" /> to use the configured sign in.</param>
@@ -306,7 +308,7 @@ internal interface IPromptEngine
     /// </summary>
     /// <param name="cancellation">Cancels the read.</param>
     /// <returns>The windows the tool reports, which are the same kind for every tool; none by default, for a tool that has no subscription limits.</returns>
-    /// <exception cref="PromptSessionException">The tool did not report them.</exception>
+    /// <exception cref="PromptException">The tool did not report them.</exception>
     Task<IReadOnlyList<PromptWindow>> GetWindows(CancellationToken cancellation = default)
         => Task.FromResult<IReadOnlyList<PromptWindow>>([]);
 }

@@ -9,6 +9,8 @@ public sealed record FakePrompt
 
     private readonly List<string> steeringNotes = [];
 
+    private readonly List<PromptAttachment> steeringAttachments = [];
+
     /// <summary>
     /// Gets when the prompt started.
     /// </summary>
@@ -20,7 +22,7 @@ public sealed record FakePrompt
     public required string Text { get; init; }
 
     /// <summary>
-    /// Gets the input the session was given with <see cref="IPromptSession.Send(object, PromptSendOptions?, CancellationToken)" /> or a mixed request while the prompt ran, which the AI took into its work at once.
+    /// Gets the input the session was given with <see cref="IPromptSession.Send(string, PromptSendOptions?, CancellationToken)" /> or a mixed request while the prompt ran, which the AI took into its work at once.
     /// </summary>
     public IReadOnlyList<string> Steered
     {
@@ -48,6 +50,20 @@ public sealed record FakePrompt
     }
 
     /// <summary>
+    /// Gets the files that came with the input in <see cref="Steered" />.
+    /// </summary>
+    public IReadOnlyList<PromptAttachment> SteeredAttachments
+    {
+        get
+        {
+            lock (steering)
+            {
+                return [.. steeringAttachments];
+            }
+        }
+    }
+
+    /// <summary>
     /// Gets the files of the prompt, read when it was asked.
     /// </summary>
     public IReadOnlyList<PromptAttachment> Attachments { get; init; } = [];
@@ -68,17 +84,23 @@ public sealed record FakePrompt
     public PromptEffortTarget Effort { get; init; } = PromptEffort.High;
 
     /// <summary>
-    /// Gets the notes the session was told (with <see cref="IPromptSession.Send(object, PromptSendOptions?, CancellationToken)" />) since the prompt before this one, which are delivered with it.
+    /// Gets the notes the session was told (with <see cref="IPromptSession.Send(string, PromptSendOptions?, CancellationToken)" />) since the prompt before this one, which are delivered with it.
     /// </summary>
     public IReadOnlyList<string> Notes { get; init; } = [];
 
-    internal void Take(string text, IReadOnlyList<string> told)
+    /// <summary>
+    /// Adds input that was given while the prompt ran.
+    /// </summary>
+    /// <param name="text">The input.</param>
+    /// <param name="told">The notes that came with it.</param>
+    /// <param name="files">The files that came with it.</param>
+    internal void Take(string text, IReadOnlyList<string> told, IReadOnlyList<PromptAttachment> files)
     {
         lock (steering)
         {
             steering.Add(text);
-
             steeringNotes.AddRange(told);
+            steeringAttachments.AddRange(files);
         }
     }
 }

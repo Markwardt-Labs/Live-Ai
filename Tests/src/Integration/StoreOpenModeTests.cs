@@ -209,12 +209,45 @@ public sealed class StoreOpenModeTests : IAsyncLifetime
     public async Task AnUndefinedMode_IsRefused(string kind)
         => await Assert.ThrowsAnyAsync<ArgumentException>(() => Make(kind).Open("a.txt", (StoreOpenMode)99));
 
+    [Theory]
+    [MemberData(nameof(Kinds))]
+    public async Task Replace_ThatIsCancelledPartWay_LeavesTheOldContent(string kind)
+    {
+        IStore store = Make(kind);
+        await Put(store, "a.txt", "before");
+        using CancellationTokenSource cancel = new();
+        Stream stream = await store.Open("a.txt", StoreOpenMode.Replace);
+        await stream.WriteAsync("half"u8.ToArray());
+        await stream.FlushAsync();
+        Assert.Equal("before", await store.ReadText("a.txt"));
+        await cancel.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.WriteAsync("more"u8.ToArray(), cancel.Token).AsTask());
+        await stream.DisposeAsync();
+
+        Assert.Equal("before", await store.ReadText("a.txt"));
+        Assert.Equal(["a.txt"], (await store.List(string.Empty).ToListAsync()).Select(entry => entry.Path));
+    }
+
+    [Theory]
+    [MemberData(nameof(Kinds))]
+    public async Task Replace_OfANewFileThatIsCancelled_LeavesNothing(string kind)
+    {
+        IStore store = Make(kind);
+        Stream stream = await store.Open("a.txt", StoreOpenMode.Replace);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.WriteAsync("more"u8.ToArray(), new CancellationToken(true)).AsTask());
+        stream.Dispose();
+
+        Assert.Empty(await store.List(string.Empty).ToListAsync());
+    }
+
     [Fact]
     public async Task Memory_Flush_StoresWhatWasWrittenBeforeTheStreamIsDisposed()
     {
         IStore store = new MemoryStore();
 
-        await using Stream stream = await store.Open("a.txt", StoreOpenMode.Replace);
+        await using Stream stream = await store.Open("a.txt", StoreOpenMode.Create);
         await stream.WriteAsync("flushed"u8.ToArray());
         await stream.FlushAsync();
 

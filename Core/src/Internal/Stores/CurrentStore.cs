@@ -4,7 +4,7 @@ namespace Markwardt.LiveAi;
 /// A store that does everything on the store another object gives at that moment, so a caller can keep it while what it stands for is replaced.
 /// </summary>
 /// <param name="source">Gives the store to work on.</param>
-internal sealed class CurrentStore(Func<IStore> source) : IStore
+internal sealed class CurrentStore(Func<IStore> source) : IStore, IPathIdentity
 {
     /// <inheritdoc />
     public IAsyncEnumerable<StoreEntry> List(string directory, bool recursive = false, CancellationToken cancellation = default)
@@ -37,4 +37,8 @@ internal sealed class CurrentStore(Func<IStore> source) : IStore
     /// <inheritdoc />
     public Task Copy(string from, string to, CancellationToken cancellation = default)
         => source().Copy(from, to, cancellation);
+
+    /// <inheritdoc />
+    public (object? Holder, string Path) Identify(string path)
+        => source().IdentifyPath(path);
 }

@@ -8,7 +8,7 @@ public sealed class ShellToolTests : IDisposable
     private readonly PromptTool shell;
 
     public ShellToolTests()
-        => shell = new PromptLibraryTools().CreateShell(temp.Path, new PromptTasks());
+        => shell = new ShellTools().Create(temp.Path, new PromptTasks());
 
     public void Dispose()
         => temp.Dispose();
@@ -17,7 +17,7 @@ public sealed class ShellToolTests : IDisposable
         => RunJson(JsonSerializer.Serialize(new { command }), cancellation);
 
     private Task<string> RunJson(string json, CancellationToken cancellation)
-        => shell.Handler(JsonDocument.Parse(json).RootElement, cancellation);
+        => shell.Run(JsonDocument.Parse(json).RootElement, cancellation);
 
     [Fact]
     public void Tool_IsNamedShellAndDescribesItsArguments()
@@ -129,7 +129,7 @@ public sealed class ShellToolTests : IDisposable
     [Fact]
     public async Task Run_DoesNotWaitForABackgroundProcessThatKeepsTheOutputOpen()
     {
-        PromptTool quick = new PromptLibraryTools { ShellPipeGrace = TimeSpan.FromMilliseconds(100) }.CreateShell(temp.Path, new PromptTasks());
+        PromptTool quick = new ShellTools { PipeGrace = TimeSpan.FromMilliseconds(100) }.Create(temp.Path, new PromptTasks());
         DateTime begun = DateTime.UtcNow;
 
         string result = await Call(quick, new { command = "sleep 3 & echo started" });
@@ -155,5 +155,22 @@ public sealed class ShellToolTests : IDisposable
     }
 
     private Task<string> Call(PromptTool tool, object arguments)
-        => tool.Handler(JsonSerializer.SerializeToElement(arguments), default);
+        => tool.Run(JsonSerializer.SerializeToElement(arguments), default);
+
+    [Fact]
+    public async Task Run_PutsOutWhatTheCommandWritesWhileItRuns()
+    {
+        TaskCompletionSource<string> first = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock<IProgress<string>> output = new();
+        output.Setup(mock => mock.Report(It.IsAny<string>())).Callback<string>(text => first.TrySetResult(text));
+        string command = $"echo one; while [ ! -e '{temp.Combine("go")}' ]; do sleep 0.02; done; echo two";
+
+        Task<PromptToolResult> running = shell.Handler(new PromptToolCall { Arguments = JsonSerializer.SerializeToElement(new { command }), Output = output.Object }, CancellationToken.None);
+
+        Assert.Equal("one\n", await first.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.False(running.IsCompleted);
+        await File.WriteAllTextAsync(temp.Combine("go"), string.Empty);
+        Assert.Equal("one\ntwo\n(exit code 0)", (await running).Text);
+        output.Verify(mock => mock.Report("two\n"), Times.Once);
+    }
 }
