@@ -806,6 +806,8 @@ public sealed class SessionContractTests : IAsyncLifetime
     {
         IPromptSession session = await Create(kind);
         await Ask(session, "mk-say-alpha");
+        // What is running is told apart by time, so a small correction of the clock must not reach back to what came before.
+        await Task.Delay(250);
         Task<string> held = session.Request("mk-work-beta");
         await Busy();
 

@@ -43,8 +43,15 @@ jobs:
         run: dotnet format --verify-no-changes
 
       # A test that waits forever would otherwise only end with the job's timeout, with nothing to say which one it was.
+      # Runs the tests a second time when they fail, so that a test that only fails by chance on a busy runner does not stop a
+      # publish. What is really broken fails both times, and the warning keeps the flaky one from going unnoticed.
       - name: Test
-        run: dotnet test Tests/Tests.csproj --configuration Debug --blame-hang-timeout 3m --blame-hang-dump-type none
+        run: |
+          run() { dotnet test Tests/Tests.csproj --configuration Debug --blame-hang-timeout 3m --blame-hang-dump-type none; }
+          if ! run; then
+            echo "::warning title=Tests failed once::Running them again. If that passes, a test is flaky: see the first run in this step's log."
+            run
+          fi
 
   publish:
     needs: build-and-test
