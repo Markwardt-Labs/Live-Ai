@@ -81,6 +81,26 @@ public sealed record PromptEnvironment
     public IReadOnlyDictionary<Uri, string> LocalServerCommands { get; init; } = FrozenDictionary<Uri, string>.Empty;
 
     /// <summary>
+    /// Gets how many prompts run at once on the servers that differ from <see cref="LocalPrompts" />, by the address of each, none by default. A server is told apart by its host and port, and where several addresses share them the smallest number counts.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">A number is not positive.</exception>
+    public IReadOnlyDictionary<Uri, int> LocalServerPrompts
+    {
+        get;
+        init => field = value.Values.All(prompts => prompts > 0) ? value : throw new ArgumentOutOfRangeException(nameof(value), "At least one prompt has to run at once.");
+    } = FrozenDictionary<Uri, int>.Empty;
+
+    /// <summary>
+    /// Gets how long a server started by <see cref="LocalServerCommands" /> may take until it answers, five minutes by default, in which some load their model.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">It is not positive, or longer than a timer takes.</exception>
+    public TimeSpan LocalServerStartLimit
+    {
+        get;
+        init => field = value > TimeSpan.Zero && value.TotalMilliseconds < uint.MaxValue - 1 ? value : throw new ArgumentOutOfRangeException(nameof(value), value, "The time has to be positive, and no longer than a timer takes.");
+    } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
     /// Gets the environment variables that the tools' processes have besides those of this program, or without which they run where the value is <see langword="null" />. The MCP servers a tool starts have them too, as do the servers of <see cref="LocalServerCommands" />. What the library gives a tool stays as it is, so keys and addresses belong in the setup or above, and the folder a tool keeps its state in cannot be moved this way.
     /// </summary>
     public IReadOnlyDictionary<string, string?> ToolVariables { get; init; } = FrozenDictionary<string, string?>.Empty;
@@ -101,7 +121,7 @@ public sealed record PromptEnvironment
     public IToolProcessStarter? ToolProcesses { get; init; }
 
     /// <summary>
-    /// Gets the command line that starts the program of the package <c>Markwardt.LiveAi.Files</c> where <see cref="ToolProcesses" /> runs commands, such as <c>dotnet /opt/liveai/Markwardt.LiveAi.Files.dll</c>, or <see langword="null" /> for none, which is the default. With it, finding, searching, listing everything below a folder and copying within a workspace, and within a temporary folder the application chose (<see cref="PromptSessionOptions.TempFolder" />), are done there, so that only what the AI gets to see comes to this machine, for files that are mounts of files elsewhere. It has to have the same version as this library. It is started in the workspace folder, and when it does not work, these tools fail and say why.
+    /// Gets the command line that starts the program of the package <c>Markwardt.LiveAi.Files</c> where <see cref="ToolProcesses" /> runs commands, such as <c>dotnet /opt/liveai/Markwardt.LiveAi.Files.dll</c>, or <see langword="null" /> for none, which is the default. With it, finding, searching, listing everything below a folder, copying and deleting folders within a workspace, and within a temporary folder the application chose (<see cref="PromptSessionOptions.TempFolder" />), are done there, so that only what the AI gets to see comes to this machine, for files that are mounts of files elsewhere. A mount that shows a link as what it leads to needs it, as a folder deleted without it takes what its links lead to with it. It has to have the same version as this library. It is started in the workspace folder, and when it does not work, these tools fail and say why.
     /// </summary>
     public string? FileToolCommand { get; init; }
 
@@ -126,6 +146,8 @@ public sealed record PromptEnvironment
         builder.Append(", LocalCommand = ").Append(LocalCommand);
         builder.Append(", LocalPrompts = ").Append(LocalPrompts);
         builder.Append(", LocalServerCommands = ").Append(string.Join(", ", LocalServerCommands.Keys));
+        builder.Append(", LocalServerPrompts = ").Append(string.Join(", ", LocalServerPrompts.Select(server => $"{server.Key}: {server.Value}")));
+        builder.Append(", LocalServerStartLimit = ").Append(LocalServerStartLimit);
         builder.Append(", ToolVariables = ").Append(string.Join(", ", ToolVariables.Keys));
         builder.Append(", CommandVariables = ").Append(string.Join(", ", CommandVariables.Keys));
         builder.Append(", ImageGeneration = ").Append(ImageGeneration);

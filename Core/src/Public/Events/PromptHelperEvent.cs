@@ -11,6 +11,16 @@ public sealed record PromptHelperEvent : PromptEvent
     public required string Id { get; init; }
 
     /// <summary>
+    /// Gets the identifier of the <c>delegate</c> call that started the helper (<see cref="PromptToolCallEvent.Id" />), or <see langword="null" /> when it is not known.
+    /// </summary>
+    public string? CallId { get; init; }
+
+    /// <summary>
+    /// Gets the identifier of the background task the helper is (<see cref="PromptTaskEvent.Id" />), or <see langword="null" /> for a helper the AI waits for.
+    /// </summary>
+    public string? TaskId { get; init; }
+
+    /// <summary>
     /// Gets the name of the helper (<see cref="PromptHelper.Name" />), by which the application knows its setup and account, or <see langword="null" /> for one on the session's own model.
     /// </summary>
     public string? Helper { get; init; }

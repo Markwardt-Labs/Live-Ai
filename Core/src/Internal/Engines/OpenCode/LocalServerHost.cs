@@ -12,10 +12,11 @@ internal interface ILocalServerHost : IDisposable
     /// <param name="command">The command line that starts it.</param>
     /// <param name="variables">What the application sets or removes for it.</param>
     /// <param name="answers">Tells whether it answers.</param>
+    /// <param name="limit">How long the server may take until it answers, or <see langword="null" /> for <see cref="LocalServerHost.Limit" />.</param>
     /// <param name="cancellation">Cancels the wait, which leaves the server running.</param>
     /// <returns>A task that completes when the server answers.</returns>
     /// <exception cref="PromptException">The server could not be started, ended, or did not answer in time (<see cref="PromptFailureKind.Connection" />), or the prompter was closed.</exception>
-    Task Start(Uri address, string command, IReadOnlyDictionary<string, string?> variables, Func<CancellationToken, Task<bool>> answers, CancellationToken cancellation = default);
+    Task Start(Uri address, string command, IReadOnlyDictionary<string, string?> variables, Func<CancellationToken, Task<bool>> answers, TimeSpan? limit = null, CancellationToken cancellation = default);
 }
 
 /// <inheritdoc />
@@ -24,7 +25,10 @@ internal sealed class LocalServerHost(ITurnRunner runner) : ILocalServerHost
 {
     private readonly object gate = new();
 
-    private readonly Dictionary<Uri, (Process Process, Task<string> Errors)> started = [];
+    private readonly Dictionary<Uri, (Process Process, Task<string> Errors, ProcessGroup Group)> started = [];
+
+    // Every command that was run and may still have something running, also one that ended and left its server behind.
+    private readonly List<(Process Process, ProcessGroup Group)> launched = [];
 
     private bool isDisposed;
 
@@ -38,29 +42,57 @@ internal sealed class LocalServerHost(ITurnRunner runner) : ILocalServerHost
     /// </summary>
     internal TimeSpan Interval { get; init; } = TimeSpan.FromMilliseconds(200);
 
+    /// <summary>
+    /// Gets how long the server is still waited for once its process has ended, since another may be starting the same server, or the command may have left it running behind.
+    /// </summary>
+    internal TimeSpan Grace { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Gets the folder the shells write the numbers of their process groups to.
+    /// </summary>
+    internal string NumberFolder { get; init; } = Path.GetTempPath();
+
     /// <inheritdoc />
-    public async Task Start(Uri address, string command, IReadOnlyDictionary<string, string?> variables, Func<CancellationToken, Task<bool>> answers, CancellationToken cancellation = default)
+    public async Task Start(Uri address, string command, IReadOnlyDictionary<string, string?> variables, Func<CancellationToken, Task<bool>> answers, TimeSpan? limit = null, CancellationToken cancellation = default)
     {
-        (Process process, Task<string> errors) = Launch(address, command, variables);
-        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        limit.CancelAfter(Limit);
+        (Process process, Task<string> errors, ProcessGroup group) = Launch(address, command, variables);
+        using CancellationTokenSource waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        TimeSpan allowed = limit ?? Limit;
+        waiting.CancelAfter(allowed);
+        long? ended = null;
 
         try
         {
-            while (!await answers(limit.Token))
+            while (!await answers(waiting.Token))
             {
                 if (process.IsGone)
+                {
+                    ended ??= Stopwatch.GetTimestamp();
+                }
+
+                if (ended is { } since && Stopwatch.GetElapsedTime(since) >= Grace)
                 {
                     string reason = await errors.ReadEnding();
                     throw Failed(address, reason.Length > 0 ? $"it ended: {reason}" : "it ended");
                 }
 
-                await Task.Delay(Interval, limit.Token);
+                await Task.Delay(Interval, waiting.Token);
             }
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw Failed(address, $"it did not answer within {Limit.TotalMinutes:0.#} minutes");
+            // One that ended says why, also where the limit is shorter than it is still waited for.
+            if (process.IsGone && await errors.ReadEnding() is { Length: > 0 } reason)
+            {
+                throw Failed(address, $"it ended: {reason}");
+            }
+
+            throw Failed(address, $"it did not answer within {allowed.TotalMinutes:0.##} minutes");
+        }
+        finally
+        {
+            // By now the shell has told its number, which is all its file is for.
+            group.Settle();
         }
     }
 
@@ -71,16 +103,41 @@ internal sealed class LocalServerHost(ITurnRunner runner) : ILocalServerHost
         {
             isDisposed = true;
 
-            foreach ((Process process, _) in started.Values)
+            foreach ((Process process, ProcessGroup group) in launched)
             {
-                process.End();
+                // The number of a group whose command ended long ago, and left nothing, may be someone else's by now.
+                bool isRunning = !process.IsGone;
+
+                if (isRunning)
+                {
+                    process.End();
+                }
+
+                // Also what a command left running behind it.
+                if (isRunning || group.IsRunning)
+                {
+                    group.End();
+                }
+
+                group.Settle();
             }
 
+            launched.Clear();
             started.Clear();
         }
     }
 
-    private (Process Process, Task<string> Errors) Launch(Uri address, string command, IReadOnlyDictionary<string, string?> variables)
+    // One whose command ended and left nothing is done with. The caller holds the lock.
+    private void Forget()
+    {
+        foreach ((Process process, ProcessGroup group) in launched.Where(entry => entry.Process.IsGone && !entry.Group.IsRunning).ToList())
+        {
+            group.Settle();
+            launched.Remove((process, group));
+        }
+    }
+
+    private (Process Process, Task<string> Errors, ProcessGroup Group) Launch(Uri address, string command, IReadOnlyDictionary<string, string?> variables)
     {
         lock (gate)
         {
@@ -89,11 +146,12 @@ internal sealed class LocalServerHost(ITurnRunner runner) : ILocalServerHost
                 throw new PromptException(PromptFailureKind.Disposed, "The prompter was closed.");
             }
 
-            if (started.TryGetValue(address, out (Process Process, Task<string> Errors) running) && !running.Process.IsGone)
+            if (started.TryGetValue(address, out (Process Process, Task<string> Errors, ProcessGroup Group) running) && !running.Process.IsGone)
             {
                 return running;
             }
 
+            string leader = Path.Combine(NumberFolder, $"liveai-{Guid.NewGuid():N}.pid");
             ProcessStartInfo start = new(OperatingSystem.IsWindows() ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/sh") { WorkingDirectory = Path.GetTempPath() };
 
             if (OperatingSystem.IsWindows())
@@ -102,15 +160,22 @@ internal sealed class LocalServerHost(ITurnRunner runner) : ILocalServerHost
             }
             else
             {
+                // The shell leads the group the command runs in, and tells its number before it becomes the shell of the command.
                 start.ArgumentList.Add("-c");
+                start.ArgumentList.Add("{ echo $$ >\"$1\"; } 2>/dev/null; exec /bin/sh -c \"$0\"");
                 start.ArgumentList.Add(command);
+                start.ArgumentList.Add(leader);
             }
 
             start.Give(variables);
+            Forget();
             Process process = runner.Start("The model server", start);
+            ProcessGroup group = new(leader);
+            group.Add(process);
+            launched.Add((process, group));
             process.CloseInput();
             _ = process.StandardOutput.ReadTail();
-            return started[address] = (process, process.StandardError.ReadTail());
+            return started[address] = (process, process.StandardError.ReadTail(), group);
         }
     }
 

@@ -52,7 +52,7 @@ public sealed class FakeOpenCode(TempFolder temp)
               exit 0;;
             session)
               case "$2" in
-              delete) echo "deleted";;
+              delete) if [ -f "@TEMP@/delete-error.txt" ]; then cat "@TEMP@/delete-error.txt" >&2; exit 1; fi; echo "deleted";;
               esac
               exit 0;;
             api)

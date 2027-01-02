@@ -511,7 +511,7 @@ public sealed class FakePromptSession : IPromptSession
     public FakePromptSession ReplyWith(Func<FakePrompt, IEnumerable<PromptEvent>> answer)
     {
         ArgumentNullException.ThrowIfNull(answer);
-        return AnswerWith((prompt, _) => answer(prompt).ToAsyncEnumerable());
+        return AnswerWith((prompt, ending) => Played(answer(prompt), ending));
     }
 
     /// <summary>
@@ -571,8 +571,8 @@ public sealed class FakePromptSession : IPromptSession
 
                 try
                 {
-                    PromptToolCall made = new() { Arguments = given, Output = live };
-                    result = refusal ?? await Task.Run(() => ToolCallScope.Run(place, () => runner.Run(tool, made, Engine.Accepts("image/png"), call.Token), call.Token), CancellationToken.None).WaitAsync(call.Token);
+                    PromptToolCall made = new() { Arguments = given, Output = live, CallId = () => id };
+                    result = refusal ?? await Task.Run(() => ToolCallScope.Run(place, () => runner.Run(tool, made, Engine.Accepts("image/png"), call.Token), () => id, call.Token), CancellationToken.None).WaitAsync(call.Token);
                 }
                 catch (Exception exception)
                 {
@@ -633,6 +633,10 @@ public sealed class FakePromptSession : IPromptSession
     /// <inheritdoc />
     public IDisposable Watch(Action<PromptEvent> watcher)
         => output.Watch(watcher);
+
+    /// <inheritdoc />
+    public Task Delivered(CancellationToken cancellation = default)
+        => output.Delivered(cancellation);
 
     /// <inheritdoc />
     public IAsyncEnumerable<PromptEvent> Events(CancellationToken cancellation = default)
@@ -1530,6 +1534,49 @@ public sealed class FakePromptSession : IPromptSession
         yield return new PromptMessageEvent { Text = await answer.WaitAsync(cancellation), Work = run.Id };
     }
 
+    // The call of the tool that answers a request which is mixed into the work, as a session shows it.
+    private void Responded(Queued item, string answer, PromptRun run)
+    {
+        string request = $"r{Guid.NewGuid():N}"[..13];
+        JsonNode? given = item.Schema is null ? JsonValue.Create(answer) : JsonNode.Parse(answer);
+        JsonElement input = JsonElement.Parse(new JsonObject { ["request_id"] = request, ["answer"] = given }.ToJsonString());
+
+        foreach (PromptEvent happened in (PromptEvent[])[new PromptToolCallEvent { Id = $"respond-{request}", Server = "liveai", Name = LibraryToolNames.Respond, Input = input }, new PromptToolResultEvent { Id = $"respond-{request}", Output = "Recorded." }])
+        {
+            if (IsReported(happened))
+            {
+                Publish(happened, run);
+            }
+        }
+    }
+
+    // A script may take its time over an event, which a stop does not wait for, so it is asked for each on another thread.
+    private async IAsyncEnumerable<PromptEvent> Played(IEnumerable<PromptEvent> script, [EnumeratorCancellation] CancellationToken cancellation = default)
+    {
+        IEnumerator<PromptEvent> events = script.GetEnumerator();
+        Task<bool> next = Task.FromResult(false);
+
+        try
+        {
+            while (await (next = Task.Run(events.MoveNext, CancellationToken.None)).WaitAsync(cancellation))
+            {
+                yield return events.Current;
+            }
+        }
+        finally
+        {
+            // One that is still busy is left to end by itself.
+            if (next.IsCompleted)
+            {
+                events.Dispose();
+            }
+            else
+            {
+                _ = next.ContinueWith(_ => events.Dispose(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            }
+        }
+    }
+
     /// <summary>
     /// Runs the request in a copy of the session that is thrown away, so this one is not touched.
     /// </summary>
@@ -1794,6 +1841,7 @@ public sealed class FakePromptSession : IPromptSession
                 }
                 else if (answer is not null)
                 {
+                    Responded(item, answer, run);
                     item.Completion!.TrySetResult(item.Schema is { } followed ? schemas.Read(followed, answer).Answer : answer);
                 }
                 else

@@ -673,7 +673,15 @@ internal sealed class PromptToolService : IPromptToolService
 
         foreach (PromptSegment segment in found.Where(segment => !kept.Contains(segment.AiSessionId!)))
         {
-            await EngineOf(segment, record).DeleteSession(segment.AiSessionId!, cancellation);
+            try
+            {
+                await EngineOf(segment, record).DeleteSession(segment.AiSessionId!, cancellation);
+            }
+            catch (PromptException exception) when (exception.Failure.Kind == PromptFailureKind.ToolMissing)
+            {
+                // Nothing there can delete it, which is not to keep the session from being deleted.
+                log.StorageProblem(record.Id.ToString("N"), $"A conversation of the session is left behind: {exception.Message}");
+            }
         }
     }
 

@@ -103,7 +103,7 @@ public interface IPrompter : IAsyncDisposable
     Task<IReadOnlyList<PromptSessionInfo>> List(CancellationToken cancellation = default);
 
     /// <summary>
-    /// Deletes a stored session for good: the link to the tool's conversation, the conversation itself, and the workspace folder the library made for it, with whatever the AI wrote there, so nothing is left to clean up. The tool it ran on is read from the session. A session this prompter has open is closed first, which cancels its prompt. A workspace folder the caller gave is not touched.
+    /// Deletes a stored session for good: the link to the tool's conversation, the conversation itself, and the workspace folder the library made for it, with whatever the AI wrote there, so nothing is left to clean up; only where the tool is missing is a conversation it keeps left behind, which is logged. The tool it ran on is read from the session. A session this prompter has open is closed first, which cancels its prompt. A workspace folder the caller gave is not touched.
     /// </summary>
     /// <param name="id">The identifier of the session.</param>
     /// <param name="cancellation">Cancels the deletion.</param>
@@ -136,10 +136,10 @@ public interface IPrompter : IAsyncDisposable
     /// </summary>
     /// <param name="setup">The service.</param>
     /// <param name="cancellation">Cancels the listing.</param>
-    /// <returns>The models, by the name the service takes.</returns>
+    /// <returns>The models, in the order of their names, with what each can do.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="setup" /> is <see langword="null" />.</exception>
     /// <exception cref="PromptException">The service does not answer (<see cref="PromptFailureKind.Connection" />) or refused, for the reason the failure gives, the setup lacks what is needed to ask it (<see cref="PromptFailureKind.Configuration" />), or it is a generator of the application's own (<see cref="PromptFailureKind.Unsupported" />).</exception>
-    Task<IReadOnlyList<string>> ListModels(PromptImageSetup setup, CancellationToken cancellation = default);
+    Task<IReadOnlyList<PromptImageModel>> ListModels(PromptImageSetup setup, CancellationToken cancellation = default);
 
     /// <summary>
     /// Says what a choice of model and effort comes to on a tool right now, without creating a session or sending a prompt. A session makes the same choice when its prompt starts, from the models the tool lists then.
@@ -167,7 +167,7 @@ public interface IPrompter : IAsyncDisposable
     /// </summary>
     /// <param name="setup">The tool, and the account or key it signs in with (the key of the environment when the setup has neither). The workspace is ignored.</param>
     /// <param name="cancellation">Cancels the read.</param>
-    /// <returns>The status, which holds what is wrong as well.</returns>
+    /// <returns>The status, which holds what is wrong as well. It is about the program that sessions run, the command of the environment (<see cref="PromptEnvironment.ClaudeCommand" /> and so on), also when <see cref="IPromptTools.Find" /> finds the tool elsewhere. A setup for local models need not name a model.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="setup" /> is <see langword="null" />.</exception>
     /// <exception cref="PromptException">The setup cannot be run (<see cref="PromptFailureKind.Configuration" />).</exception>
     Task<PromptToolStatus> GetStatus(PromptSetup setup, CancellationToken cancellation = default);
@@ -268,21 +268,7 @@ public static class PrompterExtensions
             (JsonElement schema, bool wrapped) = PromptJson.Output(type);
             PromptRequestOptions request = options?.Request ?? new();
             PromptResult result = await prompter.Ask(setup, prompt, (options ?? new()) with { Request = request with { Schema = schema, AllowedValues = PromptJson.Placed(request.AllowedValues, wrapped) } }, cancellation);
-            PromptResult<T> typed = new() { End = result.End, Text = result.Text, LastMessage = result.LastMessage, Usage = result.Usage, Failure = result.Failure };
-
-            if (result.End is not (PromptEnd.Answered or PromptEnd.Empty))
-            {
-                return typed;
-            }
-
-            try
-            {
-                return typed with { Value = PromptJson.Deserialize(result.Text.Length > 0 ? [result.Text] : [], wrapped, type) };
-            }
-            catch (PromptException exception)
-            {
-                return typed with { End = PromptEnd.Failed, Failure = exception.Failure };
-            }
+            return result.Read(type, wrapped);
         }
     }
 }
@@ -446,7 +432,16 @@ public sealed class Prompter : IPrompter
         try
         {
             CheckOpen();
-            return await session.Ask(prompt, options?.Request, cancellation);
+            using IDisposable? watching = options?.Watcher is { } watcher ? session.Watch(watcher) : null;
+
+            try
+            {
+                return await session.Ask(prompt, options?.Request, cancellation);
+            }
+            finally
+            {
+                await session.Delivered(cancellation);
+            }
         }
         finally
         {
@@ -654,7 +649,7 @@ public sealed class Prompter : IPrompter
     }
 
     /// <inheritdoc />
-    public Task<IReadOnlyList<string>> ListModels(PromptImageSetup setup, CancellationToken cancellation = default)
+    public Task<IReadOnlyList<PromptImageModel>> ListModels(PromptImageSetup setup, CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(setup);
         return setup.ListModels(cancellation).Reported(default, cancellation);
@@ -712,9 +707,10 @@ public sealed class Prompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         PromptEnvironment environment = Environment;
-        IProviderDefinition definition = definitions.Create(setup, environment);
+        PromptSetup asked = AskingOnly(setup);
+        IProviderDefinition definition = definitions.Create(asked, environment);
         definition.Check();
-        PromptHelperRoute route = Route(definition, setup, definition.Taken, environment);
+        PromptHelperRoute route = Route(definition, asked, definition.Taken, environment);
         IPromptEngine engine = route.Service.Engine;
         PromptToolStatus status = new() { IsInstalled = false, LowestVersion = engine.Support?.Lowest, TestedVersion = engine.Support?.Tested };
 
@@ -754,12 +750,17 @@ public sealed class Prompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         PromptEnvironment environment = Environment;
-        IProviderDefinition definition = definitions.Create(setup, environment);
+        PromptSetup asked = AskingOnly(setup);
+        IProviderDefinition definition = definitions.Create(asked, environment);
         definition.Check();
         definition.CheckAccountFolder();
-        PromptHelperRoute route = Route(definition, setup, definition.Taken, environment);
+        PromptHelperRoute route = Route(definition, asked, definition.Taken, environment);
         return route.ApiKey is null ? await route.Service.Engine.GetWindows(cancellation).Reported(default, cancellation) : [];
     }
+
+    // A question about the tool needs no model, which a setup for local models has to name to be run.
+    private PromptSetup AskingOnly(PromptSetup setup)
+        => setup is LocalSetup { Model: null, Models: null } local ? local with { Model = "none" } : setup;
 
     // What is stored of a session that is just being closed is only complete once it is.
     private async Task<PromptSessionLink> Linked(string id, CancellationToken cancellation)
@@ -807,7 +808,7 @@ public sealed class Prompter : IPrompter
         {
             if (!services.TryGetValue(key, out PromptToolService? service))
             {
-                services[key] = service = new PromptToolService(engines?.Invoke(setup) ?? definition.CreateEngine(), store, opener, runner, time, Route, logger) { Places = places.Of(definition, () => Environment.LocalPrompts) };
+                services[key] = service = new PromptToolService(engines?.Invoke(setup) ?? definition.CreateEngine(), store, opener, runner, time, Route, logger) { Places = places.Of(definition, () => Environment.PromptsOn(definition.LocalServer)) };
             }
 
             return service;

@@ -56,6 +56,11 @@ internal interface IPromptSessionRules
     /// <exception cref="ArgumentOutOfRangeException">It is not positive, or longer than a timer takes.</exception>
     void CheckIdleRelease(TimeSpan? idle);
 
+    /// <summary>
+    /// Refuses a time between status updates that cannot be kept.
+    /// </summary>
+    /// <param name="interval">The time, or <see langword="null" />.</param>
+    /// <exception cref="ArgumentOutOfRangeException">It is not positive, or longer than a timer takes.</exception>
     void CheckStatusInterval(TimeSpan? interval);
 
     /// <summary>

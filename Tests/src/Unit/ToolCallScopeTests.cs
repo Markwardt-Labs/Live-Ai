@@ -24,7 +24,7 @@ public sealed class ToolCallScopeTests
         TaskCompletionSource back = new();
         place.Setup(mock => mock.Return(It.IsAny<CancellationToken>())).Returns(back.Task);
 
-        Task<string> call = ToolCallScope.Run(place.Object, Waiting);
+        Task<string> call = ToolCallScope.Run(place.Object, Waiting, null);
         await Task.Delay(50);
         Assert.False(call.IsCompleted);
         back.SetResult();
@@ -40,7 +40,7 @@ public sealed class ToolCallScopeTests
         {
             await Waiting();
             throw new InvalidOperationException("broke");
-        }));
+        }, null));
 
         Lent(Times.Once());
     }
@@ -48,7 +48,7 @@ public sealed class ToolCallScopeTests
     [Fact]
     public async Task ACallThatDoesNotWait_KeepsThePlace()
     {
-        await ToolCallScope.Run(place.Object, () => Task.FromResult("done"));
+        await ToolCallScope.Run(place.Object, () => Task.FromResult("done"), null);
 
         Lent(Times.Never());
     }
@@ -64,7 +64,7 @@ public sealed class ToolCallScopeTests
         {
             left = Task.Run(async () =>
             {
-                ToolCallScope.Leave();
+                ToolCallScope.Leave("task-1");
                 await Waiting();
             });
             late = Task.Run(async () =>
@@ -73,7 +73,7 @@ public sealed class ToolCallScopeTests
                 await Waiting();
             });
             return left.ContinueWith(static _ => "done", TaskScheduler.Default);
-        });
+        }, null);
         over.SetResult();
         await late;
 
@@ -81,9 +81,25 @@ public sealed class ToolCallScopeTests
     }
 
     [Fact]
+    public async Task WorkStartedByACall_KnowsTheCallAlsoInTheBackground()
+    {
+        string? id = null;
+
+        ToolOrigin? origin = await ToolCallScope.Run(null, () => Task.Run(() =>
+        {
+            ToolCallScope.Leave("task-3");
+            return ToolCallScope.Origin;
+        }), () => id);
+        id = "call-1";
+
+        Assert.Equal("task-3", origin?.TaskId);
+        Assert.Equal("call-1", origin?.CallId);
+    }
+
+    [Fact]
     public async Task OutsideOfACall_NothingHappens()
     {
         Assert.Equal("done", await Waiting());
-        Assert.Equal("done", await ToolCallScope.Run(null, Waiting));
+        Assert.Equal("done", await ToolCallScope.Run(null, Waiting, null));
     }
 }

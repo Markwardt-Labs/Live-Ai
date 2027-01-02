@@ -50,7 +50,7 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         historyDue = record.Earlier.Count > 0;
         calls = new PromptToolCalls(Time, Shown);
         tasks = new PromptTasks(Time, files.BeginCommand, starter, record.Tasks.Select(task => int.TryParse(task.Id.AsSpan(task.Id.IndexOf('-') + 1), NumberStyles.None, CultureInfo.InvariantCulture, out int number) ? number : 0).DefaultIfEmpty().Max(), calls.BeginTask, this.environment.CommandVariables);
-        PromptToolHandlers handlers = new() { Respond = answers.Tool, Ask = Ask, Delegate = Delegate, FileLimit = () => settings.Storage.FileLimit, Place = () => Place };
+        PromptToolHandlers handlers = new() { Respond = answers.Tool, Ask = Ask, Delegate = Delegate, Helpers = () => settings.Helpers, FileLimit = () => settings.Storage.FileLimit, Place = () => Place };
         tools = new PromptToolSet(toolHost, libraryTools, tasks, handlers, calls, count => log.ToolServerStarted(Id, count), generators ?? (setup => setup.CreateGenerator()), () => this.environment.ImageGeneration, starter);
         inputs = new PromptInputQueue(answers, OnStateEntered, taken => log.Steered(Id, taken), TaskResults, Work, SaveImages);
         idle = new IdleClock(Time, () => settings.IdleRelease, Tidy);
@@ -376,6 +376,10 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         ArgumentNullException.ThrowIfNull(options);
         settings.Apply(options);
     }
+
+    /// <inheritdoc />
+    public Task Delivered(CancellationToken cancellation = default)
+        => output.Delivered(cancellation);
 
     /// <inheritdoc />
     public IDisposable Watch(Action<PromptEvent> watcher)
@@ -1841,13 +1845,14 @@ internal sealed class PromptSession : IPromptSession, IPromptExecutor
         }
 
         string run = Guid.NewGuid().ToString("N");
+        ToolOrigin? origin = ToolCallScope.Origin;
         PromptProvider provider = Engine.Provider;
         bool isFailureTold = false;
 
         void Tell(PromptEvent happened)
         {
             isFailureTold |= happened is PromptFailureEvent;
-            Publish(new PromptHelperEvent { Id = run, Helper = choice?.Name, Provider = provider, Happened = happened with { Work = work?.Id }, Work = work?.Id }, work?.Aside);
+            Publish(new PromptHelperEvent { Id = run, CallId = origin?.CallId, TaskId = origin?.TaskId, Helper = choice?.Name, Provider = provider, Happened = happened with { Work = work?.Id }, Work = work?.Id }, work?.Aside);
         }
 
         await delegating.WaitAsync(cancellation);

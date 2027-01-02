@@ -98,9 +98,25 @@ public sealed class ListModelsTests
             ]
             """);
 
-        IReadOnlyList<string> models = await new Prompter().ListModels(new LocalImageSetup { Server = new Uri(server.Root) });
+        IReadOnlyList<PromptImageModel> models = await new Prompter().ListModels(new LocalImageSetup { Server = new Uri(server.Root) });
 
-        Assert.Equal(["animePastel.safetensors [aa11bb22cc]", "v1-5-pruned.safetensors [6ce0161689]"], models.Order());
+        Assert.Equal(["animePastel.safetensors [aa11bb22cc]", "v1-5-pruned.safetensors [6ce0161689]"], models.Select(model => model.Id).Order());
+        Assert.All(models, model => Assert.True(model.Features.HasFlag(PromptImageFeatures.Editing | PromptImageFeatures.Strength)));
+        Assert.All(models, model => Assert.Empty(model.Automatic));
+    }
+
+    [Fact]
+    public async Task OpenAi_SaysWhichModelAnUnnamedCapabilityComesTo()
+    {
+        using FakeModelServer server = new FakeModelServer().Answer("/v1/models", """{"data":[{"id":"gpt-image-2","created":5},{"id":"gpt-image-2.6-flare","created":2},{"id":"gpt-image-3-flare","created":3},{"id":"gpt-image-2.6-sunburst","created":2}]}""");
+
+        IReadOnlyList<PromptImageModel> models = await new Prompter().ListModels(new OpenAiImageSetup { ApiKey = "key", BaseUrl = new Uri($"{server.Root.TrimEnd('/')}/v1") });
+
+        Assert.Equal([PromptImageCapability.Fast], models.Single(model => model.Id == "gpt-image-3-flare").Automatic);
+        Assert.Equal([PromptImageCapability.Strong], models.Single(model => model.Id == "gpt-image-2.6-sunburst").Automatic);
+        Assert.Empty(models.Single(model => model.Id == "gpt-image-2.6-flare").Automatic);
+        Assert.False(models.Single(model => model.Id == "gpt-image-2").Features.HasFlag(PromptImageFeatures.Transparency));
+        Assert.All(models, model => Assert.True(model.Features.HasFlag(PromptImageFeatures.Editing | PromptImageFeatures.References)));
     }
 
     [Fact]
@@ -118,7 +134,7 @@ public sealed class ListModelsTests
     {
         using FakeModelServer server = new FakeModelServer().Answer("/sdapi/v1/sd-models", """[{"title":"sd_turbo","model_name":"sd_turbo"}]""");
 
-        string title = Assert.Single(await new Prompter().ListModels(new LocalImageSetup { Server = new Uri(server.Root) }));
+        string title = Assert.Single(await new Prompter().ListModels(new LocalImageSetup { Server = new Uri(server.Root) })).Id;
 
         new LocalImageSetup { Models = PromptImageModels.All(title) }.Validate();
     }

@@ -369,7 +369,7 @@ sealed class ContainerStarter : IToolProcessStarter
 
 `ToolProcesses` starts the AI's commands, for example in a container; `Confines` says that nothing the AI writes may be trusted here. A real starter also maps `command.WorkingFolder`, makes `command.TempFolder` available with its path in `LIVEAI_TEMP` (where the commands cannot see a folder of this machine, choose one with `TempFolder` of the options that shows a folder of theirs, such as a mount), and sets and removes what `command.Variables` says. The file tools still work on the workspace folder of the session, so that folder has to show the same files, for example as a mount.
 
-`FileToolCommand` is optional and saves bringing files over such a mount only to look through them: finding, searching, listing everything and copying inside the workspace, and inside a temporary folder you chose, are then done there by the program of the package `Markwardt.LiveAi.Files`, with the same results. Its README tells how to put it into an image; it needs .NET there, no network, and the version of the library. If it does not work, those tools fail and say why.
+`FileToolCommand` is optional and saves bringing files over such a mount only to look through them: finding, searching, listing everything, copying and deleting folders inside the workspace, and inside a temporary folder you chose, are then done there by the program of the package `Markwardt.LiveAi.Files`, with the same results. The end of a session waits up to five minutes for it to empty your temporary folder. Give it where your mount shows a link as what it leads to (such as `sshfs -o follow_symlinks`): without it, deleting a folder that holds such a link, also the emptying of your temporary folder when a session ends, deletes what the link leads to. Its README tells how to put it into an image; it needs .NET there, no network, and the version of the library. If it does not work, those tools fail and say why.
 
 ## Letting the AI look at images and read the web
 
@@ -441,7 +441,7 @@ prompter.Reconfigure(prompter.Environment with { ImageGeneration = new OpenAiIma
 
 A named model is used as it is, and what the service says when it refuses it is what you get. With Stable Diffusion they are the checkpoints of `Models`, which needs both. With one model for both (`PromptImageModels.All(...)`) the AI is not offered the choice. Only the switches are stored with the session; the service and its key come from the environment of the prompter when the session is created or loaded, or from `session.Transient.ImageGeneration`, which takes its place for that session, its helpers and its branches, and like `Search` is given again at each load.
 
-An image costs money or a graphics card for a while. The key is given by your code (read it from where you keep secrets), lives in the environment and is not stored with sessions, and is never logged. The setup only says how to reach the service. What to draw, the size, the quality, the count, a negative prompt and a seed are for the AI to ask for through the tool, and the generator can also be used without a session. For Stable Diffusion the quality becomes a number of steps the library chooses (8, 20 and 35), so a turbo model that wants fewer is not tuned for. A checkpoint is named by the title the server lists, which `prompter.ListModels(new LocalImageSetup { Server = server })` returns (it fails as `Connection` when the server does not answer); for an `OpenAiImageSetup` it returns the image models the key can use.
+An image costs money or a graphics card for a while. The key is given by your code (read it from where you keep secrets), lives in the environment and is not stored with sessions, and is never logged. The setup only says how to reach the service. What to draw, the size, the quality, the count, a negative prompt and a seed are for the AI to ask for through the tool, and the generator can also be used without a session. For Stable Diffusion the quality becomes a number of steps the library chooses (8, 20 and 35), so a turbo model that wants fewer is not tuned for. A checkpoint is named by the title the server lists, the `Id` of a model that `prompter.ListModels(new LocalImageSetup { Server = server })` returns (it fails as `Connection` when the server does not answer). For an `OpenAiImageSetup` it returns the image models the key can use. Each `PromptImageModel` says what it can do (`Features`) and, for OpenAI, for which capabilities it is used when you name none (`Automatic`).
 
 An application can make images itself with the same generators, and give the AI one of its own (`new CustomImageSetup { Generator = ... }`, an `IPromptImageGenerator` whose `Features` decide what the tool offers):
 
@@ -550,7 +550,7 @@ await foreach (PromptEvent happened in events)
 }
 ```
 
-`session.Usage` adds up the tokens; no cost in money is reported. It includes what helpers used, which `PromptUsageEvent`s and `PromptResult.Usage` do not. To count that against the helper's provider and account, read `PromptHelperEvent`, which also carries the usage windows and failures of helpers:
+`session.Usage` adds up the tokens; no cost in money is reported. It includes what helpers used, which `PromptUsageEvent`s and `PromptResult.Usage` do not. To count that against the helper's provider and account, read `PromptHelperEvent`, which also carries the usage windows and failures of helpers. Its `CallId` is the `delegate` call that started the helper and its `TaskId` the background task it is, if any; `PromptTaskEvent.CallId` ties a task to its call in the same way, and `PromptToolCallEvent.IsAnswer` marks the calls with which the AI answers a mixed request:
 
 ```csharp
 session.Watch(happened =>
@@ -634,7 +634,7 @@ await using (IPromptSignIn signIn = await prompter.Accounts.SignIn(work))
 IPromptSession session = await prompter.Create(work with { WorkspacePath = "/path/to/project" });
 ```
 
-An account is a folder with a sign-in and its sessions, so any number of them can be used side by side. `Get` says who it is, `SignOut` keeps the folder and `Forget` deletes it with its conversations. A setup without an `Account` is for the machine's own sign-in, which `SignIn` and `SignOut` only change with `allowMachine: true`.
+An account is a folder with a sign-in and its sessions, so any number of them can be used side by side. `Get` says who it is, `SignOut` keeps the folder and `Forget` deletes it with its conversations. `Forget` only deletes a folder that `SignIn` made; `Adopt` takes over one that was signed in to some other way. Neither takes a folder that is or holds your home folder or the machine's sign-in. A setup without an `Account` is for the machine's own sign-in, which `SignIn` and `SignOut` only change with `allowMachine: true`.
 
 ## Giving the AI services linked to the account
 
@@ -1026,6 +1026,8 @@ PromptToolResult result = await fake.CallTool("find_customer", """{"name":"Acme"
 
 Pass a `TimeProvider` (`new FakePrompter { Time = clock }`) to run the clock of the sessions on a time the test advances. The fake session answers from a script and records the prompts, and the requests it gives out are the real ones, so options and structured answers behave as in production. `FailServer("issues", "401")` makes an MCP server of the application's one that cannot be connected to. A prompt that has no scripted answer fails and shows the prompt. `Created` and `Tests` record the setups the code under test passed.
 
+`session.Start<T>` is `Start` with an answer of a type, whose `Result` has the `Value`; `PromptAskOptions.Watcher` is told the events of a question; and `session.Delivered()` waits until the watchers have been given everything, also after the session was closed.
+
 A question of `Ask` is scripted in `OnCreate` too, which is called for each one, and `prompter.Asked` has the session of each, with its `Setup`, `Configuration` and `Prompts`.
 
 ## Logging what sessions do
@@ -1065,6 +1067,8 @@ A server takes one prompt at a time, whichever session it is from, as a second o
 ```csharp
 prompter.Reconfigure(prompter.Environment with { LocalPrompts = 2 });
 ```
+
+`LocalServerPrompts` sets another number for single servers, by their address (of which the host and port tell them apart), and `LocalServerStartLimit` how long a server that `LocalServerCommands` starts may take to answer (five minutes by default).
 
 While a tool of a prompt waits for other work (a helper, a background task, a request your tool makes to a session), that work may use the prompt's place.
 

@@ -80,6 +80,13 @@ internal sealed class FileServer(string folder, IFileScanner? scanner = null, st
                     return new FileAnswer { Matches = await scanner.Search(store, request.Pattern ?? string.Empty, request.Path, request.Glob, request.IgnoreCase, request.Without, request.IncludesIgnored, cancellation) };
                 case FileRequestKind.List:
                     return new FileAnswer { Entries = await store.List(request.Path, true, cancellation).ToListAsync(cancellation) };
+                case FileRequestKind.Delete:
+                    (DiskStore holder, string deleted) = Route(request.Path, request.Temp, workspace, temporary);
+                    await holder.Delete(deleted, cancellation);
+                    return new FileAnswer();
+                case FileRequestKind.Clear:
+                    Clear(request.Names ?? [], cancellation);
+                    return new FileAnswer();
                 default:
                     (DiskStore source, string from) = Route(request.Path, request.Temp, workspace, temporary);
                     (DiskStore target, string to) = Route(request.To ?? string.Empty, request.Temp, workspace, temporary);
@@ -90,6 +97,46 @@ internal sealed class FileServer(string folder, IFileScanner? scanner = null, st
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             return new FileAnswer { Failure = FileFailure.From(exception) };
+        }
+    }
+
+    // Each goes, also when another cannot. A link is removed without what it leads to, which only here can be told from a folder.
+    private void Clear(IReadOnlyList<string> names, CancellationToken cancellation = default)
+    {
+        string root = Temporary().Folder;
+        List<string> failures = [];
+
+        foreach (string name in names)
+        {
+            cancellation.ThrowIfCancellationRequested();
+
+            if (name is "" or "." or ".." || Path.GetFileName(name) != name)
+            {
+                throw new ArgumentException($"'{name}' is not the name of an entry.");
+            }
+
+            string path = Path.Combine(root, name);
+
+            try
+            {
+                if (new FileInfo(path).LinkTarget is null && Directory.Exists(path))
+                {
+                    new DirectoryInfo(path).Remove();
+                }
+                else
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                failures.Add(exception.Message);
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new IOException(string.Join(' ', failures));
         }
     }
 

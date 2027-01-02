@@ -21,7 +21,7 @@ internal sealed record FileRequest
     public required bool IsSandboxed { get; init; }
 
     /// <summary>
-    /// Gets the folder to look through, or what is copied.
+    /// Gets the folder to look through, or what is copied or deleted.
     /// </summary>
     public required string Path { get; init; }
 
@@ -29,6 +29,11 @@ internal sealed record FileRequest
     /// Gets the first part of the paths that are in the temporary folder of the session, or <see langword="null" /> when none is.
     /// </summary>
     public string? Temp { get; init; }
+
+    /// <summary>
+    /// Gets the names of the entries of the temporary folder that are removed, or <see langword="null" /> for none.
+    /// </summary>
+    public IReadOnlyList<string>? Names { get; init; }
 
     /// <summary>
     /// Gets where a copy goes.

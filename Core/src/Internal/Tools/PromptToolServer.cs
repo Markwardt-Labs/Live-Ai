@@ -279,7 +279,7 @@ internal sealed class PromptToolServer(IReadOnlyList<PromptTool> tools, HttpList
             }
             else
             {
-                work = Task.Run(() => runner.Run(tool, new PromptToolCall { Arguments = arguments, Output = live }, reported.ShowsImages, token), CancellationToken.None);
+                work = Task.Run(() => runner.Run(tool, new PromptToolCall { Arguments = arguments, Output = live, CallId = () => live.CallId }, reported.ShowsImages, token), CancellationToken.None);
                 running.Add(work);
             }
         }

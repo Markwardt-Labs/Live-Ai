@@ -218,6 +218,49 @@ public sealed class AccountTests : IDisposable
     }
 
     [Fact]
+    public async Task Adopt_LetsAFolderThatHoldsASignInBeForgotten()
+    {
+        PromptSetup setup = Setup(PromptProvider.Codex);
+        Directory.CreateDirectory(temp.Combine("account"));
+        File.WriteAllText(temp.Combine("account/mine.txt"), "mine");
+
+        await PromptAssert.Fails(PromptFailureKind.Authentication, () => prompter.Accounts.Adopt(setup));
+        await SignIn(setup);
+        await prompter.Accounts.Adopt(setup);
+
+        Assert.True(await prompter.Accounts.Forget(setup));
+        Assert.False(Directory.Exists(temp.Combine("account")));
+        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Accounts.Adopt(Setup(PromptProvider.Codex, null)));
+    }
+
+    [Theory]
+    [InlineData("alias/machine")]
+    [InlineData("alias/machine/")]
+    [InlineData("")]
+    public async Task AdoptAndForget_NeverTakeTheMachinesFolderOrOneThatHoldsIt(string account)
+    {
+        await SignIn(Setup(PromptProvider.Codex, null), true);
+        Directory.CreateSymbolicLink(temp.Combine("alias"), temp.Path);
+        PromptSetup setup = Setup(PromptProvider.Codex, account);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Accounts.Adopt(setup));
+        await Assert.ThrowsAsync<ArgumentException>(() => prompter.Accounts.Forget(setup));
+
+        Assert.True(Directory.Exists(temp.Combine("machine")));
+        Assert.Empty(Directory.EnumerateFiles(temp.Path, ".liveai-account", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task Adopt_OfACopilotFolderWithoutASignIn_ChangesNothingInIt()
+    {
+        Directory.CreateDirectory(temp.Combine("account"));
+
+        await PromptAssert.Fails(PromptFailureKind.Authentication, () => prompter.Accounts.Adopt(Setup(PromptProvider.Copilot)));
+
+        Assert.Empty(Directory.EnumerateFileSystemEntries(temp.Combine("account")));
+    }
+
+    [Fact]
     public async Task Forget_LeavesAFolderTheLibraryDidNotMake()
     {
         Directory.CreateDirectory(temp.Combine("account"));
@@ -300,6 +343,15 @@ public sealed class AccountTests : IDisposable
 
         await PromptAssert.Fails(PromptFailureKind.Unsupported, () => prompter.Accounts.Get(setup));
         Assert.Empty(await prompter.GetWindows(setup));
+    }
+
+    [Fact]
+    public async Task LocalModels_NeedNoModelToBeAskedAbout()
+    {
+        prompter.Reconfigure(prompter.Environment with { LocalCommand = temp.Combine("missing") });
+
+        Assert.False((await prompter.GetStatus(new LocalSetup())).IsInstalled);
+        Assert.Empty(await prompter.GetWindows(new LocalSetup()));
     }
 
     [Fact]

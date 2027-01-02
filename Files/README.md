@@ -1,6 +1,6 @@
 # Markwardt.LiveAi.Files
 
-A small program for applications that use [Markwardt.LiveAi](https://www.nuget.org/packages/Markwardt.LiveAi) with a workspace on another machine or in a container. It does what looks through or moves many files (find, search, recursive listing, copy), in the workspace and in a temporary folder the application chose, where the files are, so that only what the AI gets to see comes to the library. The library starts it; it is of no use by hand.
+A small program for applications that use [Markwardt.LiveAi](https://www.nuget.org/packages/Markwardt.LiveAi) with a workspace on another machine or in a container. It does what looks through or moves many files (find, search, recursive listing, copy, deleting folders), in the workspace and in a temporary folder the application chose, where the files are, so that only what the AI gets to see comes to the library. The library starts it; it is of no use by hand.
 
 It needs the .NET runtime 10 or later there, and no network. **Its version has to be that of the library.**
 
@@ -10,8 +10,8 @@ Let the build of the application fetch the package and copy the program out of i
 
 ```xml
 <ItemGroup>
-  <PackageDownload Include="Markwardt.LiveAi.Files" Version="[3.0.0]" />
-  <None Include="$(NuGetPackageRoot)/markwardt.liveai.files/3.0.0/tools/net10.0/any/**" LinkBase="liveai-files" CopyToOutputDirectory="PreserveNewest" />
+  <PackageDownload Include="Markwardt.LiveAi.Files" Version="[4.0.0]" />
+  <None Include="$(NuGetPackageRoot)/markwardt.liveai.files/4.0.0/tools/net10.0/any/**" LinkBase="liveai-files" CopyToOutputDirectory="PreserveNewest" />
 </ItemGroup>
 ```
 

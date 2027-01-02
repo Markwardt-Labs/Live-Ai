@@ -13,6 +13,14 @@ internal interface IOpenAiImageCatalog
     PromptImageFeatures GetFeatures(string model);
 
     /// <summary>
+    /// Finds the model that is used for a capability no model was named for: the newest of its kind that can make transparent backgrounds.
+    /// </summary>
+    /// <param name="offered">The models the service offers, or <see langword="null" /> when they are not known.</param>
+    /// <param name="capability">The capability.</param>
+    /// <returns>The name of the model, which is a fixed one when none of those offered fits.</returns>
+    string Choose(IReadOnlyList<PromptImageModel>? offered, PromptImageCapability capability);
+
+    /// <summary>
     /// Makes the exception for an error answer.
     /// </summary>
     /// <param name="text">The body of the answer.</param>
@@ -42,6 +50,19 @@ internal sealed class OpenAiImageCatalog(string apiKey, Uri baseUrl, HttpClient 
     /// <inheritdoc />
     public PromptImageFeatures GetFeatures(string model)
         => model.Equals("gpt-image-2", StringComparison.OrdinalIgnoreCase) || model.StartsWith("gpt-image-2-", StringComparison.OrdinalIgnoreCase) ? PromptImageFeatures.None : PromptImageFeatures.Transparency;
+
+    /// <inheritdoc />
+    public string Choose(IReadOnlyList<PromptImageModel>? offered, PromptImageCapability capability)
+    {
+        (string hint, string fallback) = capability == PromptImageCapability.Strong ? ("sunburst", "gpt-image-2.6-sunburst") : ("flare", "gpt-image-2.6-flare");
+
+        return offered?
+            .Where(model => model.Features.HasFlag(PromptImageFeatures.Transparency) && model.Id.Contains(hint, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(model => model.Created ?? DateTimeOffset.MinValue)
+            .ThenBy(model => model.Id.Length)
+            .Select(model => model.Id)
+            .FirstOrDefault() ?? fallback;
+    }
 
     /// <inheritdoc />
     public PromptException Refusal(string text, HttpResponseMessage response)

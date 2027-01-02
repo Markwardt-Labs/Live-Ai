@@ -46,9 +46,9 @@ internal static class PromptImageSetupExtensions
         /// Lists the models of the service.
         /// </summary>
         /// <param name="cancellation">Cancels the listing.</param>
-        /// <returns>The models, by the name the service takes.</returns>
+        /// <returns>The models, in the order of their names.</returns>
         /// <exception cref="PromptException">The service did not list them, or is a generator of the application's own (<see cref="PromptFailureKind.Unsupported" />).</exception>
-        public async Task<IReadOnlyList<string>> ListModels(CancellationToken cancellation = default)
+        public async Task<IReadOnlyList<PromptImageModel>> ListModels(CancellationToken cancellation = default)
         {
             using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(30) };
 
@@ -62,7 +62,15 @@ internal static class PromptImageSetupExtensions
                 _ => throw PromptException.BadSetup($"{options.GetType().Name} is not a kind of image options the library knows.")
             };
 
-            return [.. models.Select(model => model.Id)];
+            if (options is not OpenAiImageSetup chosen)
+            {
+                return [.. models.Select(model => model with { Features = model.Features | PromptImageFeatures.Editing | PromptImageFeatures.Mask | PromptImageFeatures.Strength })];
+            }
+
+            OpenAiImageCatalog catalog = new(chosen.ApiKey, chosen.BaseUrl ?? openAiAddress, http);
+            PromptImageCapability[] capabilities = [PromptImageCapability.Fast, PromptImageCapability.Strong];
+
+            return [.. models.Select(model => model with { Features = model.Features | PromptImageFeatures.Editing | PromptImageFeatures.Mask | PromptImageFeatures.References, Automatic = [.. capabilities.Where(capability => catalog.Choose(models, capability) == model.Id)] })];
         }
 
         /// <summary>
@@ -75,7 +83,7 @@ internal static class PromptImageSetupExtensions
             {
                 CustomImageSetup custom => custom.Generator,
                 OpenAiImageSetup openAi => new OpenAiCapabilityImageGenerator(openAi.ApiKey, openAi.Models, openAi.BaseUrl ?? openAiAddress),
-                LocalImageSetup stable => new StableDiffusionImageGenerator(stable.Server, stable.Models!, 1024, 1024, [8, 20, 35], 7, null, new HttpClient(new SocketsHttpHandler()) { Timeout = TimeSpan.FromMinutes(10) }),
+                LocalImageSetup stable => new StableDiffusionImageGenerator(stable.Server, stable.Models!, 1024, 1024, [8, 20, 35], 7, null, new HttpClient(SharedHttp.Handler, false) { Timeout = TimeSpan.FromMinutes(10) }),
                 _ => throw PromptException.BadSetup($"{options.GetType().Name} is not a kind of image options the library knows.")
             };
     }

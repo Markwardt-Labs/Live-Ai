@@ -51,6 +51,7 @@ public sealed class PromptToolSetTests
                 delegated.Add(helper);
                 return Task.FromResult("done");
             },
+            Helpers = () => settings.Helpers,
             FileLimit = () => 1
         };
         tools = new PromptToolSet(host.Object, library.Object, Mock.Of<IPromptTasks>(), handlers, calls, _ => { }, _ => new FakeImageGenerator(), () => null);
@@ -64,6 +65,19 @@ public sealed class PromptToolSetTests
 
     private PromptHelper Helper(string name)
         => new() { Name = name, Description = "d", Setup = new ClaudeSetup() };
+
+    [Fact]
+    public async Task AHelperThatWasTakenAway_IsRefusedWhileThePromptThatShowedItRuns()
+    {
+        settings.Delegation = PromptDelegation.Open;
+        settings.Helpers = [Helper("deep")];
+        await Serve();
+        settings.Helpers = [];
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => delegating!("task", false, "deep", CancellationToken.None));
+
+        Assert.Empty(delegated);
+    }
 
     [Fact]
     public async Task Serve_Again_KeepsTheServerAndEveryTool()
@@ -127,16 +141,18 @@ public sealed class PromptToolSetTests
     }
 
     [Fact]
-    public async Task Delegating_GivesTheHelperThatWasChosenAmongThoseOfThePrompt()
+    public async Task Delegating_GivesTheHelperThatWasChosenAmongThoseOfTheSession()
     {
         settings.Helpers = [Helper("quick"), Helper("deep")];
         await Serve();
-        settings.Helpers = [];
+        // A change, and a new one, count from the next prompt.
+        settings.Helpers = [Helper("quick"), Helper("deep") with { Description = "changed" }, Helper("other")];
 
         await delegating!("task", false, "DEEP", CancellationToken.None);
         await delegating("task", false, null, CancellationToken.None);
 
         Assert.Equal(["deep", null], delegated.Select(helper => helper?.Name));
+        Assert.Equal("d", delegated[0]!.Description);
         InvalidOperationException refused = await Assert.ThrowsAsync<InvalidOperationException>(() => delegating("task", false, "other", CancellationToken.None));
         Assert.Contains("quick, deep", refused.Message, StringComparison.Ordinal);
     }

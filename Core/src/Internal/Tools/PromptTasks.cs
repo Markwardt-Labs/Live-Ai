@@ -420,7 +420,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
 
             Prune();
             string id = $"task-{++counter}";
-            BackgroundTask task = new(id, description, clock) { Number = counter };
+            BackgroundTask task = new(id, description, clock) { Number = counter, Origin = ToolCallScope.Origin };
             tasks[id] = task;
             return task;
         }
@@ -485,7 +485,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
     {
         try
         {
-            string result = await Task.Run(() => Apart(run, task.Source.Token), CancellationToken.None);
+            string result = await Task.Run(() => Apart(task.Id, run, task.Source.Token), CancellationToken.None);
             task.Result = result;
             End(task, "finished", PromptTaskOutcome.Finished);
         }
@@ -501,9 +501,9 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
     }
 
     // The call that started it does not wait for it.
-    private Task<string> Apart(Func<CancellationToken, Task<string>> run, CancellationToken cancellation)
+    private Task<string> Apart(string id, Func<CancellationToken, Task<string>> run, CancellationToken cancellation)
     {
-        ToolCallScope.Leave();
+        ToolCallScope.Leave(id);
         return run(cancellation);
     }
 
@@ -518,7 +518,7 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         try
         {
             task.Live?.Dispose();
-            Ended?.Invoke(new PromptTaskEvent { Id = task.Id, Description = task.Description, IsHelper = task.IsHelper, Outcome = outcome, ExitCode = exitCode });
+            Ended?.Invoke(new PromptTaskEvent { Id = task.Id, CallId = task.Origin?.CallId, Description = task.Description, IsHelper = task.IsHelper, Outcome = outcome, ExitCode = exitCode });
         }
         finally
         {
@@ -615,6 +615,8 @@ internal sealed class PromptTasks(TimeProvider? time = null, Func<ICommandHold>?
         public string Id { get; } = id;
 
         public int Number { get; init; }
+
+        public ToolOrigin? Origin { get; init; }
 
         public string Description { get; } = description;
 

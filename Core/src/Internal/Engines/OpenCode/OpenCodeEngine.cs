@@ -175,7 +175,16 @@ internal sealed class OpenCodeEngine(string command = "opencode", IEnumerable<st
 
     /// <inheritdoc />
     public async Task DeleteSession(string aiSessionId, CancellationToken cancellation = default)
-        => _ = await Command(["session", "delete", "--standalone", aiSessionId], Path.GetTempPath(), cancellation);
+    {
+        try
+        {
+            await Command(["session", "delete", "--standalone", aiSessionId], Path.GetTempPath(), cancellation);
+        }
+        catch (PromptException exception) when (exception.Message.Contains("Session not found", StringComparison.Ordinal))
+        {
+            // It is gone already.
+        }
+    }
 
     /// <inheritdoc />
     public async IAsyncEnumerable<PromptHistoryEntry> ReadHistory(string aiSessionId, PromptHistoryPoint? before = null, [EnumeratorCancellation] CancellationToken cancellation = default)

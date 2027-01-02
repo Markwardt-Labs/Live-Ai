@@ -33,6 +33,14 @@ internal static class PromptEnvironmentExtensions
         }
 
         /// <summary>
+        /// Gives how many prompts run at once on a local server.
+        /// </summary>
+        /// <param name="server">The address of the server, or <see langword="null" /> for none.</param>
+        /// <returns>The smallest number given for its host and port, which are what share the places, or else the general one.</returns>
+        public int PromptsOn(Uri? server)
+            => environment.LocalServerPrompts.Where(other => other.Key.Authority == server?.Authority).Select(other => (int?)other.Value).Min() ?? environment.LocalPrompts;
+
+        /// <summary>
         /// Refuses an image generation setup that cannot be used by a session that may use it.
         /// </summary>
         /// <param name="allowed">Whether the session allows image generation.</param>

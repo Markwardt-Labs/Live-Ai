@@ -93,6 +93,168 @@ public sealed class FakePromptSessionTests
     }
 
     [Fact]
+    public async Task AMixedRequestIsAnsweredThroughTheRespondTool()
+    {
+        FakePromptSession session = Session().Reply("yes");
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+
+        await session.Request("well?", new PromptRequestOptions { Mode = PromptRequestMode.Mixed });
+
+        await Eventually(() => recorder.Values.OfType<PromptToolResultEvent>().Any());
+        PromptToolCallEvent call = Assert.Single(recorder.Values.OfType<PromptToolCallEvent>());
+        Assert.Equal(("liveai", "respond", "yes"), (call.Server, call.Name, call.Input.GetProperty("answer").GetString()));
+        Assert.True(call.IsAnswer);
+        Assert.False(string.IsNullOrEmpty(call.Input.GetProperty("request_id").GetString()));
+    }
+
+    [Fact]
+    public async Task AMixedRequestWithASchema_IsAnsweredWithAnObject()
+    {
+        FakePromptSession session = Session().Reply(new Answer("fine", 2));
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+
+        await session.Request<Answer>("rate", new PromptRequestOptions { Mode = PromptRequestMode.Mixed });
+
+        await Eventually(() => recorder.Values.OfType<PromptToolResultEvent>().Any());
+        Assert.Equal(JsonValueKind.Object, Assert.Single(recorder.Values.OfType<PromptToolCallEvent>()).Input.GetProperty("answer").ValueKind);
+    }
+
+    [Fact]
+    public async Task AMixedRequestWithoutDetails_ReportsNoCall()
+    {
+        FakePromptSession session = Session().Reply("yes");
+        session.Transient.IsDetailReported = false;
+        Recorder<PromptEvent> recorder = new();
+        recorder.Watch(session);
+
+        await session.Request("well?", new PromptRequestOptions { Mode = PromptRequestMode.Mixed });
+        await session.Delivered();
+
+        Assert.DoesNotContain(recorder.Values, happened => happened is PromptToolCallEvent or PromptToolResultEvent);
+    }
+
+    [Fact]
+    public async Task ATypedStart_GivesTheAnswerOfTheType()
+    {
+        FakePromptSession session = Session().Reply(new Answer("fine", 2));
+
+        IPromptWork<Answer> work = session.Start<Answer>("rate");
+        PromptResult<Answer> result = await work.Result;
+
+        Assert.Equal((PromptEnd.Answered, new Answer("fine", 2)), (result.End, result.Value));
+        Assert.Equal(result.Text, (await ((IPromptWork)work).Result).Text);
+    }
+
+    [Fact]
+    public async Task ATypedStartThatIsAnsweredOtherwise_IsInvalidOutput()
+    {
+        FakePromptSession session = Session().Reply("not that");
+
+        PromptResult<Answer> result = await session.Start<Answer>("rate").Result;
+
+        Assert.Equal((PromptEnd.Failed, PromptFailureKind.InvalidOutput), (result.End, result.Failure!.Kind));
+    }
+
+    [Fact]
+    public async Task AQuestion_ReportsItsEventsToTheWatcher()
+    {
+        FakePrompter prompter = new() { OnCreate = session => session.Reply("yes") };
+        ConcurrentQueue<PromptEvent> seen = new();
+
+        await prompter.Ask(new ClaudeSetup(), "well?", new PromptAskOptions { Watcher = seen.Enqueue });
+
+        Assert.Contains(seen, happened => happened is PromptMessageEvent { Text: "yes" });
+    }
+
+    [Fact]
+    public async Task ATypedResultThatWasReadBefore_StillTellsThatAToolWaitsForIt()
+    {
+        using ManualResetEventSlim release = new();
+        FakePromptSession session = Session().ReplyWith(_ => Busy(release));
+        IPromptWork<Answer> work = session.Start<Answer>("rate");
+        _ = work.Result;
+        Mock<IPromptPlace> place = new();
+
+        await ToolCallScope.Run(place.Object, () =>
+        {
+            _ = work.Result;
+            return Task.FromResult(true);
+        }, null);
+        release.Set();
+        await work.Result;
+
+        place.Verify(mock => mock.Lend(), Times.Once);
+    }
+
+    [Fact]
+    public async Task ACancelledQuestion_DoesNotWaitForAWatcherThatIsBlocked()
+    {
+        using ManualResetEventSlim release = new();
+        using CancellationTokenSource cancellation = new();
+        FakePrompter prompter = new() { OnCreate = session => session.Reply("yes") };
+        Action<PromptEvent> blocked = _ =>
+        {
+            cancellation.Cancel();
+            release.Wait();
+        };
+
+        Task asking = prompter.Ask(new ClaudeSetup(), "well?", new PromptAskOptions { Watcher = blocked }, cancellation.Token);
+
+        try
+        {
+            await Task.WhenAny(asking).WaitAsync(TimeSpan.FromMinutes(1));
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task ASessionOfAnAccount_IsListedWithIt()
+    {
+        FakePrompter prompter = new();
+        prompter.Accounts.Set(new ClaudeSetup { Account = "/accounts/work" }, new PromptAccount());
+        await prompter.Create(new ClaudeSetup { Account = "/accounts/work" });
+
+        Assert.Equal("/accounts/work", Assert.Single(await prompter.List()).Account);
+    }
+
+    [Fact]
+    public async Task AToolThatIsTooOld_IsToldByTheStatus()
+    {
+        FakePrompter prompter = new();
+        prompter.Tools.Version = new Version(1, 0);
+        prompter.Tools.LowestVersion = new Version(2, 0);
+
+        PromptToolStatus status = await prompter.GetStatus(new ClaudeSetup());
+
+        Assert.Equal((PromptFailureKind.ToolMissing, "unsupported_version", new Version(2, 0)), (status.Failure!.Kind, status.Failure.Code, status.LowestVersion));
+    }
+
+    [Fact]
+    public async Task AnInterruptDoesNotWaitForAScriptThatIsStillBusy()
+    {
+        ManualResetEventSlim release = new();
+        FakePromptSession session = Session().ReplyWith(_ => Busy(release));
+        await session.Send("work");
+        await Eventually(() => session.State == PromptSessionState.Working && session.Prompts.Count == 1);
+
+        await session.Interrupt().WaitAsync(TimeSpan.FromSeconds(10));
+        await Eventually(() => session.State == PromptSessionState.Waiting);
+
+        release.Set();
+    }
+
+    private IEnumerable<PromptEvent> Busy(ManualResetEventSlim release)
+    {
+        release.Wait();
+        yield return new PromptMessageEvent { Text = "late" };
+    }
+
+    [Fact]
     public async Task AMixedRequestWhoseAnswerDoesNotFollowItsSchemaFails()
     {
         FakePromptSession session = Session().Reply("no json");

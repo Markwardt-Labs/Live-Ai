@@ -78,6 +78,13 @@ public interface IPromptSession : IDisposable, IAsyncDisposable
     IDisposable Watch(Action<PromptEvent> watcher);
 
     /// <summary>
+    /// Waits until the watchers there are now have been called with everything that has happened so far, also once the session is closed, after which nothing more happens. A watcher that calls it does not wait, as it would wait for itself.
+    /// </summary>
+    /// <param name="cancellation">Ends the wait early, without an exception.</param>
+    /// <returns>A task that completes when the watchers have been called.</returns>
+    Task Delivered(CancellationToken cancellation = default);
+
+    /// <summary>
     /// Gives the same events as <see cref="Watch" />, in the same order, to be read in a loop at the pace of the caller. It has every event from this call on, and ends when the session is closed. No request waits for it to be read.
     /// </summary>
     /// <param name="cancellation">Cancels the reading.</param>
@@ -419,6 +426,40 @@ public static class PromptSessionExtensions
         public Task Send<TInput>(TInput input, JsonTypeInfo<TInput> inputType, CancellationToken cancellation)
             where TInput : notnull
             => session.Send(PromptJson.Serialize(input, inputType), null, cancellation);
+
+        /// <summary>
+        /// Starts a prompt whose answer is a <typeparamref name="TOutput" />, as <see cref="IPromptSession.Start" /> does.
+        /// </summary>
+        /// <typeparam name="TOutput">The type of the answer, as for the typed requests.</typeparam>
+        /// <param name="input">The prompt.</param>
+        /// <param name="options">How to run it, or <see langword="null" /> for the session's defaults. Its schema is replaced by the one of the type.</param>
+        /// <returns>The work, whose result has the answer. One that is not a <typeparamref name="TOutput" /> is a failure of the kind <see cref="PromptFailureKind.InvalidOutput" />.</returns>
+        /// <exception cref="ArgumentException">As for <see cref="IPromptSession.Start" />.</exception>
+        /// <exception cref="PromptException">As for <see cref="IPromptSession.Start" />.</exception>
+        [RequiresUnreferencedCode("The types are read and written by reflection, which trimming can remove members of. Give their JsonTypeInfo instead.")]
+        [RequiresDynamicCode("The types are read and written by code made at run time, which native AOT does not support. Give their JsonTypeInfo instead.")]
+        public IPromptWork<TOutput> Start<TOutput>(string input, PromptRequestOptions? options = null)
+            => session.Typed(input, PromptJson.Reflected<TOutput>(), options);
+
+        /// <summary>
+        /// Starts a prompt whose answer is a <typeparamref name="TOutput" />, read by generated code, as <see cref="IPromptSession.Start" /> does.
+        /// </summary>
+        /// <typeparam name="TOutput">The type of the answer, as for the typed requests.</typeparam>
+        /// <param name="input">The prompt.</param>
+        /// <param name="outputType">How the answer is read, as for the typed requests.</param>
+        /// <param name="options">How to run it, or <see langword="null" /> for the session's defaults. Its schema is replaced by the one of the type.</param>
+        /// <returns>The work, whose result has the answer. One that is not a <typeparamref name="TOutput" /> is a failure of the kind <see cref="PromptFailureKind.InvalidOutput" />.</returns>
+        /// <exception cref="ArgumentException">As for <see cref="IPromptSession.Start" />.</exception>
+        /// <exception cref="PromptException">As for <see cref="IPromptSession.Start" />.</exception>
+        public IPromptWork<TOutput> Start<TOutput>(string input, JsonTypeInfo<TOutput> outputType, PromptRequestOptions? options = null)
+            => session.Typed(input, PromptJson.Unified(outputType), options);
+
+        private IPromptWork<TOutput> Typed<TOutput>(string input, JsonTypeInfo<TOutput> type, PromptRequestOptions? options)
+        {
+            (JsonElement schema, bool wrapped) = PromptJson.Output(type);
+            IPromptWork work = session.Start(input, (options ?? new()) with { Schema = schema, AllowedValues = PromptJson.Placed(options?.AllowedValues, wrapped) });
+            return new TypedPromptWork<TOutput>(work, type, wrapped);
+        }
 
         private async Task<TOutput> Answer<TOutput>(string input, JsonTypeInfo<TOutput> type, PromptRequestOptions? options, CancellationToken cancellation)
         {

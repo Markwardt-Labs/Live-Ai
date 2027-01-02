@@ -243,7 +243,7 @@ internal sealed class PromptToolSet(IPromptToolHost host, IPromptLibraryTools li
 
     // What waits for other work can tell by it which call of which prompt waits.
     private PromptTool Called(PromptTool tool)
-        => Keep($"call {tool.Name}", tool, () => tool with { Handler = (call, cancellation) => ToolCallScope.Run(handlers.Place(), () => tool.Handler(call, cancellation), cancellation) });
+        => Keep($"call {tool.Name}", tool, () => tool with { Handler = (call, cancellation) => ToolCallScope.Run(handlers.Place(), () => tool.Handler(call, cancellation), call.CallId, cancellation) });
 
     private TMade Keep<TMade>(string name, object? source, Func<TMade> make)
         where TMade : notnull
@@ -288,7 +288,9 @@ internal sealed class PromptToolSet(IPromptToolHost host, IPromptLibraryTools li
             settings = current;
         }
 
-        IReadOnlyList<PromptHelper> helpers = settings?.Helpers ?? [];
+        // One the application took away while the prompt runs is not used any more, though the AI was shown it.
+        IReadOnlyList<PromptHelper> shown = settings?.Helpers ?? [];
+        IReadOnlyList<PromptHelper> helpers = handlers.Helpers?.Invoke() is { } now ? [.. shown.Where(helper => now.Any(other => string.Equals(other.Name, helper.Name, StringComparison.OrdinalIgnoreCase)))] : shown;
         string names = string.Join(", ", helpers.Select(helper => helper.Name));
 
         if (settings is null || settings.Delegation == PromptDelegation.Off)

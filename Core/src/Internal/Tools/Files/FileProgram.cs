@@ -48,6 +48,24 @@ internal interface IFileProgram
     /// <returns>A task that completes once everything is copied.</returns>
     /// <exception cref="IOException">The program does not work, among other reasons.</exception>
     Task Copy(string from, string to, CancellationToken cancellation = default);
+
+    /// <summary>
+    /// Deletes a file, or a folder with everything in it. A link is deleted without what it leads to.
+    /// </summary>
+    /// <param name="path">The file or folder.</param>
+    /// <param name="cancellation">Cancels the work and ends the program, which leaves what it had not reached.</param>
+    /// <returns>A task that completes once it is gone.</returns>
+    /// <exception cref="IOException">The program does not work, among other reasons.</exception>
+    Task Delete(string path, CancellationToken cancellation = default);
+
+    /// <summary>
+    /// Removes entries of the temporary folder with everything in them, also what is marked read-only. A link is removed without what it leads to.
+    /// </summary>
+    /// <param name="names">The names of the entries.</param>
+    /// <param name="cancellation">Cancels the work and ends the program.</param>
+    /// <returns>A task that completes once they are gone.</returns>
+    /// <exception cref="IOException">The program does not work, or an entry could not be removed.</exception>
+    Task Clear(IReadOnlyList<string> names, CancellationToken cancellation = default);
 }
 
 /// <inheritdoc />
@@ -75,7 +93,7 @@ internal sealed class FileProgram(DiskStore workspace, string command, Func<IToo
     public TimeSpan LookLimit { get; init; } = TimeSpan.FromMinutes(10);
 
     /// <summary>
-    /// Gets how long the program may copy.
+    /// Gets how long the program may copy or delete.
     /// </summary>
     public TimeSpan CopyLimit { get; init; } = TimeSpan.FromHours(1);
 
@@ -110,8 +128,26 @@ internal sealed class FileProgram(DiskStore workspace, string command, Func<IToo
     public async Task Copy(string from, string to, CancellationToken cancellation = default)
         => await Run(Request(FileRequestKind.Copy, from, to), cancellation);
 
+    /// <inheritdoc />
+    public async Task Delete(string path, CancellationToken cancellation = default)
+        => await Run(Request(FileRequestKind.Delete, path), cancellation);
+
+    /// <inheritdoc />
+    public async Task Clear(IReadOnlyList<string> names, CancellationToken cancellation = default)
+        => await Run(Request(FileRequestKind.Clear, PromptStorageNames.Temp) with { Names = names }, cancellation);
+
     private FileRequest Request(FileRequestKind kind, string path, string? to = null)
-        => new() { Kind = kind, Folders = [.. workspace.Names.Select(name => name.Replace(Path.DirectorySeparatorChar, '/'))], IsSandboxed = workspace.IsSandboxed, Path = path, To = to, Temp = temp?.Invoke() is not null && (IsTemp(path) || to is not null && IsTemp(to)) ? PromptStorageNames.Temp : null };
+    {
+        bool isTemp = temp is not null && (IsTemp(path) || to is not null && IsTemp(to));
+
+        // Without its folder the path would be taken for one in the workspace.
+        if (isTemp && temp?.Invoke() is null)
+        {
+            throw new IOException("The temporary folder of the session is not there any more.");
+        }
+
+        return new() { Kind = kind, Folders = [.. workspace.Names.Select(name => name.Replace(Path.DirectorySeparatorChar, '/'))], IsSandboxed = workspace.IsSandboxed, Path = path, To = to, Temp = isTemp ? PromptStorageNames.Temp : null };
+    }
 
     // The workspace has no such path of its own, since the temporary folder hides what is there under its name.
     private bool IsTemp(string path)
@@ -127,7 +163,7 @@ internal sealed class FileProgram(DiskStore workspace, string command, Func<IToo
     private async Task<FileAnswer> Run(FileRequest request, CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
-        bool isCopy = request.Kind == FileRequestKind.Copy;
+        bool isLong = request.Kind is FileRequestKind.Copy or FileRequestKind.Delete or FileRequestKind.Clear;
         using IShellCommand running = Start(out FileChannel channel);
         ShellOutput errors = new();
         Task reading = shell.ReadErrors(running.Process, errors);
@@ -137,7 +173,7 @@ internal sealed class FileProgram(DiskStore workspace, string command, Func<IToo
         {
             FileGreeting greeting = await Within(token => channel.Receive(FileJson.Default.FileGreeting, greetingLimit, token), StartLimit, cancellation);
             Check(greeting);
-            answer = await Within(token => Exchange(channel, request, token), isCopy ? CopyLimit : LookLimit, cancellation);
+            answer = await Within(token => Exchange(channel, request, token), isLong ? CopyLimit : LookLimit, cancellation);
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException or TimeoutException or NotSupportedException)
         {
@@ -153,7 +189,7 @@ internal sealed class FileProgram(DiskStore workspace, string command, Func<IToo
         }
         finally
         {
-            await End(running, isCopy ? CopyGrace : LookGrace);
+            await End(running, isLong ? CopyGrace : LookGrace);
         }
 
         return answer.Failure is { } failure ? throw failure.ToException() : answer;

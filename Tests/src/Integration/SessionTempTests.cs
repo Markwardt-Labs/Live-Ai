@@ -30,7 +30,7 @@ public sealed class SessionTempTests : IAsyncLifetime
     {
         foreach (SessionTemp item in made)
         {
-            item.Dispose();
+            await item.DisposeAsync();
         }
 
         foreach (StoragePool pool in pools)
@@ -133,7 +133,7 @@ public sealed class SessionTempTests : IAsyncLifetime
     [InlineData("inside")]
     [InlineData("unusable")]
     [InlineData("none")]
-    public void WhenTheDataFolderCannotTakeIt_ItIsUnderTheSharedFolder(string data)
+    public async Task WhenTheDataFolderCannotTakeIt_ItIsUnderTheSharedFolder(string data)
     {
         File.WriteAllText(temp.Combine("file"), string.Empty);
         SessionTemp item = Make(data == "inside" ? System.IO.Path.Combine(Workspace, "data/0123456789abcdef0123456789abcdef") : temp.Combine("file/session"), noData: data == "none");
@@ -148,7 +148,7 @@ public sealed class SessionTempTests : IAsyncLifetime
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(folder));
         }
 
-        item.Dispose();
+        await item.DisposeAsync();
 
         // The look for leftovers that making the folder began can hold the lock for a moment, and then it is the one that removes the folder.
         Assert.True(SpinWait.SpinUntil(() => Directory.GetFileSystemEntries(Shared).Length == 0, TimeSpan.FromSeconds(30)));
@@ -170,7 +170,7 @@ public sealed class SessionTempTests : IAsyncLifetime
         {
             SessionTemp item = Make(temp.Combine("file/session"), noData: true);
             Assert.NotNull(item.Make());
-            item.Dispose();
+            await item.DisposeAsync();
         }
 
         await stop.CancelAsync();
@@ -216,7 +216,7 @@ public sealed class SessionTempTests : IAsyncLifetime
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void ALinkInPlaceOfTheFolder_IsNotFollowedWhenTheStorageIsRemoved(bool crashed)
+    public async Task ALinkInPlaceOfTheFolder_IsNotFollowedWhenTheStorageIsRemoved(bool crashed)
     {
         string outside = temp.Combine("outside");
         Directory.CreateDirectory(outside);
@@ -234,7 +234,7 @@ public sealed class SessionTempTests : IAsyncLifetime
             item.Make();
             Directory.Delete(Folder);
             Directory.CreateSymbolicLink(Folder, outside);
-            item.Dispose();
+            await item.DisposeAsync();
         }
 
         Assert.False(Directory.Exists(Folder));
@@ -321,12 +321,12 @@ public sealed class SessionTempTests : IAsyncLifetime
     }
 
     [Fact]
-    public void Dispose_RemovesTheFolder_AndThereIsNoneAfterwards()
+    public async Task Dispose_RemovesTheFolder_AndThereIsNoneAfterwards()
     {
         SessionTemp item = Make();
         Put(item, "a.txt");
 
-        item.Dispose();
+        await item.DisposeAsync();
 
         Assert.False(Directory.Exists(Folder));
         Assert.Null(item.Make());

@@ -292,6 +292,22 @@ internal static class ProviderDefinitionExtensions
         }
 
         /// <summary>
+        /// Refuses to delete or take over a folder that holds the user's own files: the home folder, a folder the machine's sign-in can be in, or one that holds either.
+        /// </summary>
+        /// <exception cref="ArgumentException">The account is such a folder.</exception>
+        public void CheckOwnFolder()
+        {
+            StringComparison comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            string account = Real(definition.Account!);
+            string inside = Path.EndsInDirectorySeparator(account) ? account : account + Path.DirectorySeparatorChar;
+
+            if (definition.MachineFolders.Append(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)).Where(folder => folder.Length > 0).Select(folder => Real(folder)).Any(folder => string.Equals(folder, account, comparison) || folder.StartsWith(inside, comparison)))
+            {
+                throw new ArgumentException("The folder of the account holds the user's own files or the machine's sign-in. Name a folder of its own.", "setup");
+            }
+        }
+
+        /// <summary>
         /// Refuses preferred models that leave a capability blank.
         /// </summary>
         /// <exception cref="PromptException">A capability is blank.</exception>
@@ -326,17 +342,25 @@ internal static class ProviderDefinitionExtensions
             => new() { Kind = PromptFailureKind.Authentication, Message = $"There is no account at '{account}'. Sign in to it first.", Code = "missing_account", IsRetryable = false };
     }
 
-    private static string Real(string folder)
+    // Every link on the way is followed, not only one at the end.
+    private static string Real(string folder, int depth = 0)
     {
         string path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
 
+        if (depth > 40 || Path.GetDirectoryName(path) is not { } parent)
+        {
+            return path;
+        }
+
+        string entry = Path.Combine(Real(parent, depth + 1), Path.GetFileName(path));
+
         try
         {
-            return new DirectoryInfo(path) is { Exists: true } found && found.ResolveLinkTarget(true) is { } target ? Path.TrimEndingDirectorySeparator(target.FullName) : path;
+            return new DirectoryInfo(entry) is { LinkTarget: not null } link && link.ResolveLinkTarget(true) is { } target ? Real(target.FullName, depth + 1) : entry;
         }
         catch (IOException)
         {
-            return path;
+            return entry;
         }
     }
 }

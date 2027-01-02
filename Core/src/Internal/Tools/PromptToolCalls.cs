@@ -62,7 +62,7 @@ internal sealed class PromptToolCalls(TimeProvider clock, Action<PromptToolOutpu
     public ILiveOutput Begin(string? id, string name, JsonElement arguments)
     {
         Call call = new(name, arguments) { Id = id };
-        call.Output = new LiveOutput(clock, text => publish(new PromptToolOutputEvent { CallId = call.Id, Text = text }));
+        call.Output = new LiveOutput(clock, text => publish(new PromptToolOutputEvent { CallId = call.Id, Text = text })) { Call = () => call.Id };
 
         lock (gate)
         {

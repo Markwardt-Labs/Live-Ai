@@ -180,7 +180,7 @@ Every provider is written with no time limits. By default OpenCode gives up on a
 
 ## Starting the model server
 
-`LocalServerHost` starts the command `PromptEnvironment.LocalServerCommands` has for an address, when a connection to it is refused (not when it answers badly or slowly), and waits up to five minutes until it listens. It belongs to the prompter, so its sessions share the server, and ends with it, after them; the process is tied to the application like those of the tools. A command that ends before the server listens is a `Connection` failure with its error output.
+`LocalServerHost` starts the command `PromptEnvironment.LocalServerCommands` has for an address, when a connection to it is refused (not when it answers badly or slowly), and waits until it listens, for `LocalServerStartLimit` (five minutes by default). It belongs to the prompter, so its sessions share the server, and ends with it, after them, with whatever the command left running in its process group; the process is tied to the application like those of the tools. A command that has ended with nothing listening five seconds later is a `Connection` failure with its error output; that long is still waited, since another application may be starting the same server, or the command may have left it running behind.
 
 ## Choosing the model
 

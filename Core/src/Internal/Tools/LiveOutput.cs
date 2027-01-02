@@ -6,6 +6,11 @@ namespace Markwardt.LiveAi;
 internal interface ILiveOutput : IProgress<string>, IDisposable
 {
     /// <summary>
+    /// Gets the identifier the provider's tool gave the call, or <see langword="null" /> when it is not known.
+    /// </summary>
+    string? CallId { get; }
+
+    /// <summary>
     /// Passes on what was put out so far and what comes from now on.
     /// </summary>
     void Open();
@@ -33,6 +38,14 @@ internal sealed class LiveOutput(TimeProvider clock, Action<string> publish) : I
     private bool isOpen;
 
     private bool isEnded;
+
+    /// <summary>
+    /// Gets what tells the identifier of the call, or <see langword="null" /> for output that is not of a call.
+    /// </summary>
+    public Func<string?>? Call { get; init; }
+
+    /// <inheritdoc />
+    public string? CallId => Call?.Invoke();
 
     /// <inheritdoc />
     public void Open()

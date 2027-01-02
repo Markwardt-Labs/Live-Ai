@@ -86,7 +86,7 @@ internal sealed class PromptSessionFiles : IPromptSessionFiles
         this.tempName = tempName;
         this.reach = reach;
         workspace = new DiskStore(Path.GetFullPath(folder), true);
-        places = new PromptSharedFiles(pool.Create("session"), new SessionTemp(pool, () => Folder, chosen: chosenTemp), new ReadGrants());
+        places = new PromptSharedFiles(pool.Create("session"), new SessionTemp(pool, () => Folder, chosen: chosenTemp, program: () => reach?.Invoke(Workspace, () => chosenTemp)), new ReadGrants());
         places.Temp.Claim();
     }
 
@@ -119,6 +119,17 @@ internal sealed class PromptSessionFiles : IPromptSessionFiles
             lock (gate)
             {
                 return isBorrowed;
+            }
+        }
+    }
+
+    private DiskStore Workspace
+    {
+        get
+        {
+            lock (gate)
+            {
+                return workspace;
             }
         }
     }
@@ -233,7 +244,7 @@ internal sealed class PromptSessionFiles : IPromptSessionFiles
             temp = places.Temp;
         }
 
-        temp.Dispose();
+        await temp.DisposeAsync();
         await pool.DisposeAsync();
     }
 }

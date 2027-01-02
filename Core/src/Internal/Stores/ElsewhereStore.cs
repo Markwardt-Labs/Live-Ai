@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The files of the workspace where the application's commands may run on another machine: what looks through or moves many files is done there by a program, if the application put one there, and everything else on the folder as it is seen here.
+/// The files of the workspace where the application's commands may run on another machine: what looks through, moves or deletes many files is done there by a program, if the application put one there, and everything else on the folder as it is seen here.
 /// </summary>
 /// <param name="inner">The workspace as it is seen here.</param>
 /// <param name="program">Gives the program there, or <see langword="null" /> when there is none and everything is done here.</param>
@@ -33,7 +33,12 @@ internal sealed class ElsewhereStore(DiskStore inner, Func<IFileProgram?> progra
 
     /// <inheritdoc />
     public Task Delete(string path, CancellationToken cancellation = default)
-        => inner.Delete(path, cancellation);
+    {
+        string full = Path.TrimEndingDirectorySeparator(inner.Full(path));
+
+        // A link that is seen as one here is removed here, since the way to it for the program could follow it.
+        return Locate(path) is { } part && Directory.Exists(full) && new DirectoryInfo(full).LinkTarget is null ? part.Program.Delete(part.Path, cancellation) : inner.Delete(path, cancellation);
+    }
 
     /// <inheritdoc />
     public Task Move(string from, string to, CancellationToken cancellation = default)

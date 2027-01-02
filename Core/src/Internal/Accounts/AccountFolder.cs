@@ -12,6 +12,12 @@ internal interface IAccountFolder
     void Make();
 
     /// <summary>
+    /// Marks a folder that is there already, so that it can be deleted.
+    /// </summary>
+    /// <exception cref="PromptException">It is a link, or cannot be written.</exception>
+    void Adopt();
+
+    /// <summary>
     /// Refuses a folder that is not to be deleted.
     /// </summary>
     /// <returns>Whether there is a folder.</returns>
@@ -26,10 +32,13 @@ internal interface IAccountFolder
 }
 
 /// <inheritdoc />
-/// <param name="path">The folder.</param>
-internal sealed class AccountFolder(string path) : IAccountFolder
+/// <param name="folder">The folder.</param>
+internal sealed class AccountFolder(string folder) : IAccountFolder
 {
-    private readonly string mark = Path.Combine(path, ".liveai-account");
+    // With a separator at its end a link would not be seen as one.
+    private readonly string path = Path.TrimEndingDirectorySeparator(folder);
+
+    private readonly string mark = Path.Combine(folder, ".liveai-account");
 
     /// <inheritdoc />
     public void Make()
@@ -53,6 +62,24 @@ internal sealed class AccountFolder(string path) : IAccountFolder
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new PromptException($"The folder of the account could not be made: {exception.Message}", exception);
+        }
+    }
+
+    /// <inheritdoc />
+    public void Adopt()
+    {
+        if (new DirectoryInfo(path).LinkTarget is not null)
+        {
+            throw new PromptException("The folder of the account is a link, so it is not taken over.");
+        }
+
+        try
+        {
+            File.WriteAllText(mark, string.Empty);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new PromptException($"The folder of the account could not be taken over: {exception.Message}", exception);
         }
     }
 

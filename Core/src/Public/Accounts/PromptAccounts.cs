@@ -41,14 +41,25 @@ public interface IPromptAccounts
     Task SignOut(PromptSetup setup, bool allowMachine = false, CancellationToken cancellation = default);
 
     /// <summary>
-    /// Signs an account out and deletes its folder with the tool's conversations. The library's sessions on it can only be deleted afterwards. Dispose those that are open first. Only a folder that <see cref="SignIn" /> made is deleted, and never the machine's own.
+    /// Takes over the folder of an account that was signed in to without <see cref="SignIn" />, such as with the tool itself, so that <see cref="Forget" /> can delete it with everything in it. Only a folder that holds a sign-in is taken, and never one that is or holds the home folder or a folder of the machine's sign-in.
+    /// </summary>
+    /// <param name="setup">The tool and the account.</param>
+    /// <param name="cancellation">Cancels the work.</param>
+    /// <returns>A task that completes once the folder is taken over.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="setup" /> is <see langword="null" />.</exception>
+    /// <exception cref="ArgumentException">The setup is for the machine's own sign-in, or its folder is or holds the home folder or a folder of that sign-in.</exception>
+    /// <exception cref="PromptException">The setup is for local models, which have no account (<see cref="PromptFailureKind.Unsupported" />), or its account is not a full path (<see cref="PromptFailureKind.Configuration" />); or the account is not signed in to (<see cref="PromptFailureKind.Authentication" />), or the tool is missing or did not answer.</exception>
+    Task Adopt(PromptSetup setup, CancellationToken cancellation = default);
+
+    /// <summary>
+    /// Signs an account out and deletes its folder with the tool's conversations. Afterwards the library's sessions on it can no longer be used, only deleted, so dispose those that are open before. Only a folder that <see cref="SignIn" /> made or <see cref="Adopt" /> took over is deleted, and never the machine's own.
     /// </summary>
     /// <param name="setup">The tool and the account.</param>
     /// <param name="cancellation">Cancels the sign-out.</param>
     /// <returns><see langword="true" /> when the folder was there and is gone, <see langword="false" /> when there was none.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="setup" /> is <see langword="null" />.</exception>
-    /// <exception cref="ArgumentException">The setup is for the machine's own sign-in.</exception>
-    /// <exception cref="PromptException">The setup is for local models, which have no account (<see cref="PromptFailureKind.Unsupported" />), or its account is not a full path (<see cref="PromptFailureKind.Configuration" />); or the folder was not made by <see cref="SignIn" />, or the account could not be signed out or deleted.</exception>
+    /// <exception cref="ArgumentException">The setup is for the machine's own sign-in, or its folder is or holds the home folder or a folder of that sign-in.</exception>
+    /// <exception cref="PromptException">The setup is for local models, which have no account (<see cref="PromptFailureKind.Unsupported" />), or its account is not a full path (<see cref="PromptFailureKind.Configuration" />); or the folder was neither made by <see cref="SignIn" /> nor taken over by <see cref="Adopt" />, or the account could not be signed out or deleted.</exception>
     Task<bool> Forget(PromptSetup setup, CancellationToken cancellation = default);
 
     /// <summary>

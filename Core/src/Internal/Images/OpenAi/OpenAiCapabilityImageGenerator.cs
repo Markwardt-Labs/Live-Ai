@@ -49,7 +49,7 @@ internal sealed class OpenAiCapabilityImageGenerator(string apiKey, PromptImageM
             }
 
             (string model, bool isSettled) = models?.For(capability) is { } named ? (named, true) : await Choose(capability, cancellation);
-            IPromptImageGenerator generator = new OpenAiImageGenerator(apiKey, model, baseUrl, new HttpClient(handler ?? new SocketsHttpHandler(), handler is null) { Timeout = TimeSpan.FromMinutes(5) });
+            IPromptImageGenerator generator = new OpenAiImageGenerator(apiKey, model, baseUrl, new HttpClient(handler ?? SharedHttp.Handler, false) { Timeout = TimeSpan.FromMinutes(5) });
 
             // A fallback chosen because the models could not be listed serves this request only.
             if (isSettled)
@@ -67,17 +67,9 @@ internal sealed class OpenAiCapabilityImageGenerator(string apiKey, PromptImageM
 
     private async Task<(string Model, bool IsSettled)> Choose(PromptImageCapability capability, CancellationToken cancellation)
     {
-        (string hint, string fallback) = capability == PromptImageCapability.Strong ? ("sunburst", "gpt-image-2.6-sunburst") : ("flare", "gpt-image-2.6-flare");
         IReadOnlyList<PromptImageModel>? offered = await Models(cancellation);
-
-        string? newest = offered?
-            .Where(model => model.Features.HasFlag(PromptImageFeatures.Transparency) && model.Id.Contains(hint, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(model => model.Created ?? DateTimeOffset.MinValue)
-            .ThenBy(model => model.Id.Length)
-            .Select(model => model.Id)
-            .FirstOrDefault();
-
-        return (newest ?? fallback, offered is not null);
+        using HttpClient unused = new(SharedHttp.Handler, false);
+        return (new OpenAiImageCatalog(apiKey, baseUrl, unused).Choose(offered, capability), offered is not null);
     }
 
     private async Task<IReadOnlyList<PromptImageModel>?> Models(CancellationToken cancellation)
@@ -89,7 +81,7 @@ internal sealed class OpenAiCapabilityImageGenerator(string apiKey, PromptImageM
 
         try
         {
-            using HttpClient http = handler is null ? new HttpClient { Timeout = TimeSpan.FromSeconds(30) } : new HttpClient(handler, false) { Timeout = TimeSpan.FromSeconds(30) };
+            using HttpClient http = new(handler ?? SharedHttp.Handler, false) { Timeout = TimeSpan.FromSeconds(30) };
             return listed = await new OpenAiImageCatalog(apiKey, baseUrl, http).List(cancellation);
         }
         catch (PromptException)

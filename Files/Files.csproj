@@ -19,7 +19,7 @@
     <ToolCommandName>liveai-files</ToolCommandName>
     <PackageId>Markwardt.LiveAi.Files</PackageId>
     <Authors>Chris Markwardt</Authors>
-    <Description>Finds, searches, lists and copies files where the commands of an AI run, as a companion of Markwardt.LiveAi for workspaces on another machine or in a container: only what the AI gets to see goes back to the library. Started by the library, not by hand.</Description>
+    <Description>Finds, searches, lists, copies and deletes files where the commands of an AI run, as a companion of Markwardt.LiveAi for workspaces on another machine or in a container: only what the AI gets to see goes back to the library. Started by the library, not by hand.</Description>
     <PackageTags>ai;agent;container;files;search</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -33,7 +33,7 @@
   <!-- The very code of the library, so that the results are the same there as here. -->
   <ItemGroup>
     <Compile Include="../Core/src/Internal/Tools/Files/BoundedReader.cs;../Core/src/Internal/Tools/Files/FileAnswer.cs;../Core/src/Internal/Tools/Files/FileChannel.cs;../Core/src/Internal/Tools/Files/FileFailure.cs;../Core/src/Internal/Tools/Files/FileFailureKind.cs;../Core/src/Internal/Tools/Files/FileGreeting.cs;../Core/src/Internal/Tools/Files/FileJson.cs;../Core/src/Internal/Tools/Files/FileMatch.cs;../Core/src/Internal/Tools/Files/FileRequest.cs;../Core/src/Internal/Tools/Files/FileRequestKind.cs;../Core/src/Internal/Tools/Files/FileScanner.cs;../Core/src/Internal/Tools/Files/FolderWalker.cs;../Core/src/Internal/Tools/Files/IgnoreRules.cs" LinkBase="Shared" />
-    <Compile Include="../Core/src/Internal/Stores/DiskBacked.cs;../Core/src/Internal/Stores/DiskStore.cs;../Core/src/Internal/Stores/PathIdentity.cs;../Core/src/Internal/Stores/ReplaceStream.cs;../Core/src/Internal/Stores/StoreBoundaries.cs;../Core/src/Internal/Stores/StorePaths.cs;../Core/src/Internal/Stores/StoreTransfer.cs;../Core/src/Internal/Stores/UnixFiles.cs" LinkBase="Shared" />
+    <Compile Include="../Core/src/Internal/Storage/FolderExtensions.cs;../Core/src/Internal/Stores/DiskBacked.cs;../Core/src/Internal/Stores/DiskStore.cs;../Core/src/Internal/Stores/PathIdentity.cs;../Core/src/Internal/Stores/ReplaceStream.cs;../Core/src/Internal/Stores/StoreBoundaries.cs;../Core/src/Internal/Stores/StorePaths.cs;../Core/src/Internal/Stores/StoreTransfer.cs;../Core/src/Internal/Stores/UnixFiles.cs" LinkBase="Shared" />
     <Compile Include="../Core/src/Internal/Utilities/TextExtensions.cs;../Core/src/Public/Stores/Store.cs;../Core/src/Public/Stores/StoreEntry.cs;../Core/src/Public/Stores/StoreOpenMode.cs" LinkBase="Shared" />
   </ItemGroup>
 

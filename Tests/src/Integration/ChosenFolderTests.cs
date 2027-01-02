@@ -39,9 +39,9 @@ public sealed class ChosenFolderTests : IAsyncLifetime
     }
 
     [Fact]
-    public void AChosenTemporaryFolder_IsTheOneFromTheStartAndNothingElseIsMade()
+    public async Task AChosenTemporaryFolder_IsTheOneFromTheStartAndNothingElseIsMade()
     {
-        using SessionTemp item = Temporary();
+        await using SessionTemp item = Temporary();
 
         Assert.True(item.IsChosen);
         Assert.Equal(Chosen, item.Existing);
@@ -53,7 +53,7 @@ public sealed class ChosenFolderTests : IAsyncLifetime
     [Fact]
     public async Task AChosenTemporaryFolderThatIsGone_IsNotMadeAgainAndReportedOnce()
     {
-        using SessionTemp item = Temporary();
+        await using SessionTemp item = Temporary();
         SessionTempStore files = new(item);
         Directory.Delete(Chosen);
 
@@ -66,7 +66,7 @@ public sealed class ChosenFolderTests : IAsyncLifetime
     }
 
     [Fact]
-    public void Dispose_EmptiesAChosenTemporaryFolderAndKeepsIt()
+    public async Task Dispose_EmptiesAChosenTemporaryFolderAndKeepsIt()
     {
         File.WriteAllText(Path.Combine(Other, "kept.txt"), "kept");
         SessionTemp item = Temporary();
@@ -76,7 +76,7 @@ public sealed class ChosenFolderTests : IAsyncLifetime
         File.SetAttributes(Path.Combine(Chosen, "sub/deeper/a.txt"), FileAttributes.ReadOnly);
         Directory.CreateSymbolicLink(Path.Combine(Chosen, "link"), Other);
 
-        item.Dispose();
+        await item.DisposeAsync();
 
         Assert.True(Directory.Exists(Chosen));
         Assert.Empty(Directory.GetFileSystemEntries(Chosen));
@@ -85,9 +85,9 @@ public sealed class ChosenFolderTests : IAsyncLifetime
     }
 
     [Fact]
-    public void Sweep_RemovesWhatIsUnusedInAChosenFolderWithoutWritingBesideIt()
+    public async Task Sweep_RemovesWhatIsUnusedInAChosenFolderWithoutWritingBesideIt()
     {
-        using SessionTemp item = Temporary();
+        await using SessionTemp item = Temporary();
         Directory.CreateDirectory(Path.Combine(Chosen, "old"));
         File.WriteAllText(Path.Combine(Chosen, "old/a.txt"), "x");
         File.WriteAllText(Path.Combine(Chosen, "used.txt"), "x");
@@ -347,7 +347,7 @@ public sealed class ChosenFolderTests : IAsyncLifetime
     }
 
     [Fact]
-    public void TheMark_IsThereWhileTheSessionIsAndOutlivesTheSweepAndACommandThatRemovesIt()
+    public async Task TheMark_IsThereWhileTheSessionIsAndOutlivesTheSweepAndACommandThatRemovesIt()
     {
         string marker = Path.Combine(Chosen, SessionTemp.MarkerName);
         SessionTemp item = Temporary();
@@ -367,7 +367,7 @@ public sealed class ChosenFolderTests : IAsyncLifetime
         }
 
         Assert.True(File.Exists(marker));
-        item.Dispose();
+        await item.DisposeAsync();
         Assert.Empty(Directory.GetFileSystemEntries(Chosen));
     }
 

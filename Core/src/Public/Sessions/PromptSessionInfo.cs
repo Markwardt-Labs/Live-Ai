@@ -16,6 +16,11 @@ public sealed record PromptSessionInfo
     public required PromptProvider Provider { get; init; }
 
     /// <summary>
+    /// Gets the account the setup of the session names (<see cref="ClaudeSetup.Account" /> and so on), or <see langword="null" /> when it names none and for local models.
+    /// </summary>
+    public string? Account { get; init; }
+
+    /// <summary>
     /// Gets when the session was last loaded, which starts as when it was created (or branched), and by which <see cref="IPrompter.List" /> orders the sessions, the most recent first.
     /// </summary>
     public required DateTimeOffset LastLoaded { get; init; }

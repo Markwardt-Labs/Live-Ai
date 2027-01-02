@@ -28,7 +28,7 @@ internal sealed class LocalDefinition(LocalSetup setup, PromptEnvironment enviro
     public Uri? EnvironmentAddress => null;
 
     /// <inheritdoc />
-    public string EngineKey => $"local|{environment.LocalCommand}|{(Server, PreferredModels, setup.Contexts)}|{Variables.Key}|{Line}";
+    public string EngineKey => $"local|{environment.LocalCommand}|{(Server, PreferredModels, setup.Contexts)}|{Variables.Key}|{Line}|{environment.LocalServerStartLimit}";
 
     /// <inheritdoc />
     public Uri? LocalServer => Server;
@@ -45,7 +45,7 @@ internal sealed class LocalDefinition(LocalSetup setup, PromptEnvironment enviro
     /// <summary>
     /// Gets what starts the server when nothing listens at its address, or <see langword="null" /> when it is not to be started.
     /// </summary>
-    internal Func<Func<CancellationToken, Task<bool>>, CancellationToken, Task>? StartServer => servers is not null && Line is { } line ? (answers, cancellation) => servers.Start(Server, line, environment.ToolVariables, answers, cancellation) : null;
+    internal Func<Func<CancellationToken, Task<bool>>, CancellationToken, Task>? StartServer => servers is not null && Line is { } line ? (answers, cancellation) => servers.Start(Server, line, environment.ToolVariables, answers, environment.LocalServerStartLimit, cancellation) : null;
 
     // An address is written with or without a slash at its end.
     private string? Line => environment.LocalServerCommands.Where(server => server.Key.ToString().TrimEnd('/') == Server.ToString().TrimEnd('/')).Select(server => server.Value).FirstOrDefault();

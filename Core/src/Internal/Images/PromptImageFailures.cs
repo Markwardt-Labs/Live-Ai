@@ -27,7 +27,8 @@ internal static class PromptImageFailures
                 _ => PromptFailureKind.Unknown
             };
 
-            return new PromptException(kind, message, code);
+            // A model that is gone is a matter of the setup, which the application can put right.
+            return code == "model_not_found" ? new PromptException(PromptFailureKind.Configuration, message, "missing_model") : new PromptException(kind, message, code);
         }
     }
 

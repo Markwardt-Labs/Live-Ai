@@ -234,7 +234,7 @@ public sealed class ElsewhereTests : IDisposable
     [Theory]
     [InlineData("echo nonsense", "did not answer as that program does")]
     [InlineData("echo '{\"name\":\"other\",\"protocol\":1}'; cat >/dev/null", "did not answer as that program does")]
-    [InlineData("echo '{\"name\":\"Markwardt.LiveAi.Files\",\"protocol\":1}'; cat >/dev/null", "it speaks version 1 of their protocol, and the library version 2")]
+    [InlineData("echo '{\"name\":\"Markwardt.LiveAi.Files\",\"protocol\":1}'; cat >/dev/null", "it speaks version 1 of their protocol, and the library version 3")]
     [InlineData("echo 'no such program' >&2; exit 127", "ended without an answer. It wrote: no such program")]
     [InlineData("yes", "did not answer as that program does")]
     [InlineData("yes | tr -d '\\n'", "answered more than can be taken")]
@@ -247,7 +247,7 @@ public sealed class ElsewhereTests : IDisposable
     [InlineData("exec sleep 60", "did not answer within 1 seconds")]
     public async Task AProgramThatDoesNotWork_FailsAndSaysWhy(string command, string expected)
     {
-        FileProgram program = new(new DiskStore(workspace.Here), command.Replace("{hello}", "echo '{\"name\":\"Markwardt.LiveAi.Files\",\"protocol\":2}'"), () => workspace) { StartLimit = TimeSpan.FromSeconds(1), LookLimit = TimeSpan.FromSeconds(1), AnswerLimit = 100000 };
+        FileProgram program = new(new DiskStore(workspace.Here), command.Replace("{hello}", "echo '{\"name\":\"Markwardt.LiveAi.Files\",\"protocol\":3}'"), () => workspace) { StartLimit = TimeSpan.FromSeconds(1), LookLimit = TimeSpan.FromSeconds(1), AnswerLimit = 100000 };
 
         IOException exception = await Assert.ThrowsAsync<IOException>(() => program.Find("*", string.Empty, []));
 
@@ -272,7 +272,7 @@ public sealed class ElsewhereTests : IDisposable
     [InlineData("")]
     public async Task AListedPathThatLeadsOut_IsRefused(string path)
     {
-        workspace.Command = $"echo '{{\"name\":\"Markwardt.LiveAi.Files\",\"protocol\":2}}'; echo '{{\"entries\":[{{\"path\":\"{path}\",\"isDirectory\":false}}]}}'; cat >/dev/null";
+        workspace.Command = $"echo '{{\"name\":\"Markwardt.LiveAi.Files\",\"protocol\":3}}'; echo '{{\"entries\":[{{\"path\":\"{path}\",\"isDirectory\":false}}]}}'; cat >/dev/null";
 
         IOException exception = await Assert.ThrowsAsync<IOException>(async () => await workspace.Store().List(string.Empty, true).ToListAsync());
 

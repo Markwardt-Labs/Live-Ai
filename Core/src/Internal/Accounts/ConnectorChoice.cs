@@ -17,7 +17,7 @@ internal static class ConnectorChoice
             => [.. names.Select(name => (listed.FirstOrDefault(connector => connector.Id == name) ?? listed.FirstOrDefault(connector => string.Equals(connector.Name, name, StringComparison.OrdinalIgnoreCase))) switch
             {
                 null => throw Missing($"The account has no connector named '{name}'."),
-                { IsUsable: false } => throw Missing($"The connector '{name}' has to be connected again with the provider."),
+                { IsUsable: false } unusable => throw Missing($"The connector '{unusable.Name}' has to be connected again with the provider."),
                 PromptConnector found => found
             }).Distinct()];
     }

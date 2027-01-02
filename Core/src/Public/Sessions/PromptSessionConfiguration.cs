@@ -40,7 +40,7 @@ public interface IPromptSessionConfiguration
     bool IsWebAllowed { get; set; }
 
     /// <summary>
-    /// Gets or sets a value indicating whether the AI can make images, with the service the environment names (<see cref="PromptEnvironment.ImageGeneration" />, an <see cref="OpenAiImageSetup" /> or a <see cref="LocalImageSetup" />). It is <see langword="false" /> by default. While it is <see langword="true" /> and the environment has an image generation setup, the AI is offered <c>generate_image</c>, which saves each image as a file where the AI says and never replaces a file, and only what the service supports; without a setup in the environment the AI has no such tool. The model is the library's choice. Images can cost money or take a graphics card for minutes, so the AI is told to ask for only what it needs. The setup is that of the environment the session was created or loaded in, so the key and the service are never stored with the session, only this switch is, and the name <c>generate_image</c> is taken.
+    /// Gets or sets a value indicating whether the AI can make images, with the session's image service (<see cref="IPromptSessionTransientConfiguration.ImageGeneration" />) or, without one, the environment's (<see cref="PromptEnvironment.ImageGeneration" />). It is <see langword="false" /> by default. While it is <see langword="true" /> and there is such a setup, the AI is offered <c>generate_image</c>, which saves each image as a file where the AI says and never replaces a file, and only what the service supports; without a setup the AI has no such tool. The model is the library's choice. Images can cost money or take a graphics card for minutes, so the AI is told to ask for only what it needs. The setup, with its key, is never stored with the session, only this switch is, and the name <c>generate_image</c> is taken.
     /// </summary>
     bool IsImageGenerationAllowed { get; set; }
 
@@ -83,7 +83,7 @@ public interface IPromptSessionConfiguration
     bool IsReceiptConfirmed { get; set; }
 
     /// <summary>
-    /// Gets or sets the helpers the AI can choose by name, none by default. Assign the whole list; show the user what is in it and leave out what is switched off, since the list is the only limit. It is stored with the session, with the API keys in its setups in plain text like the session's own, and branches keep it. A change applies from the next prompt, ending a kept process if needed.
+    /// Gets or sets the helpers the AI can choose by name, none by default. Assign the whole list; show the user what is in it and leave out what is switched off, since the list is the only limit. It is stored with the session, with the API keys in its setups in plain text like the session's own, and branches keep it. A change applies from the next prompt, ending a kept process if needed, except that a helper that is taken out is refused at once.
     /// </summary>
     /// <exception cref="ArgumentNullException">Assigning <see langword="null" />.</exception>
     /// <exception cref="ArgumentException">A helper is <see langword="null" />, has a name that is not allowed or is used twice, a blank description, or no setup, model or effort.</exception>

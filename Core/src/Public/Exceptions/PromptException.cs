@@ -120,14 +120,14 @@ public sealed class PromptException : Exception
     }
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="PromptException" /> class for a failure of some kind.
+    /// Initializes a new instance of the <see cref="PromptException" /> class for a failure of some kind, which counts as retryable as its kind does.
     /// </summary>
     /// <param name="kind">The kind.</param>
     /// <param name="message">What went wrong.</param>
     /// <param name="code">What tells it from others of the kind, if anything does.</param>
     /// <param name="output">The text the AI had written, if any.</param>
     /// <param name="innerException">The error behind it, if any.</param>
-    internal PromptException(PromptFailureKind kind, string message, string? code = null, string? output = null, Exception? innerException = null)
+    public PromptException(PromptFailureKind kind, string message, string? code = null, string? output = null, Exception? innerException = null)
         : this(new PromptFailure { Kind = kind, Message = message, Code = code, IsRetryable = kind.IsRetryable }, output, innerException)
     {
     }

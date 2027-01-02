@@ -11,6 +11,11 @@ public sealed record PromptTaskEvent : PromptEvent
     public required string Id { get; init; }
 
     /// <summary>
+    /// Gets the identifier of the tool call that started the task (<see cref="PromptToolCallEvent.Id" />), or <see langword="null" /> when it is not known.
+    /// </summary>
+    public string? CallId { get; init; }
+
+    /// <summary>
     /// Gets what the task ran: the command line, or what the helper was asked.
     /// </summary>
     public required string Description { get; init; }

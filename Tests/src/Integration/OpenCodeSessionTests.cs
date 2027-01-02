@@ -717,6 +717,41 @@ public sealed class OpenCodeSessionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Delete_WithoutTheTool_DeletesTheSessionAllTheSame()
+    {
+        server.OnPrompt = _ => server.Reply("ok");
+        IPromptSession session = await Create();
+        await session.Request("one");
+        string id = session.Id;
+        await session.DisposeAsync();
+
+        Assert.True(await Service(Engine(command: temp.Combine("no-such-tool"))).Delete(id));
+    }
+
+    [Theory]
+    [InlineData("Session not found: ses_fake", true)]
+    [InlineData("The database is locked.", false)]
+    public async Task Delete_WhenTheToolCannot_FailsUnlessItNoLongerHasTheConversation(string error, bool isDeleted)
+    {
+        server.OnPrompt = _ => server.Reply("ok");
+        IPromptToolService service = Service(Engine());
+        IPromptSession session = await service.Create(new PromptToolServiceOptions { WorkspacePath = temp.Path });
+        await session.Request("one");
+        string id = session.Id;
+        await session.DisposeAsync();
+        await File.WriteAllTextAsync(temp.Combine("delete-error.txt"), error);
+
+        if (isDeleted)
+        {
+            Assert.True(await service.Delete(id));
+        }
+        else
+        {
+            Assert.Contains(error, (await Assert.ThrowsAsync<PromptException>(() => service.Delete(id))).Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public async Task GetHistory_ReadsOnePageAtATimeAndOlderPagesFromWhereTheyStart()
     {
         string Page(int newest) => $"{{\"data\":[{string.Join(',', Enumerable.Range(0, Math.Min(50, newest)).Select(back => $"{{\"id\":\"msg_{newest - back}\",\"type\":\"user\",\"text\":\"input {newest - back}\",\"time\":{{\"created\":{(newest - back) * 1000}}}}}"))}]}}";

@@ -1,7 +1,7 @@
 namespace Markwardt.LiveAi;
 
 /// <summary>
-/// The temporary folder of the session as the AI's file tools see it: a sandbox on the folder, so that no link leads out of it, which makes the folder again for whatever writes into it (unless the application chose it), reads a missing one as empty and tells it what is used. Where the application chose the folder and its commands run elsewhere, what looks through or copies many files is done there.
+/// The temporary folder of the session as the AI's file tools see it: a sandbox on the folder, so that no link leads out of it, which makes the folder again for whatever writes into it (unless the application chose it), reads a missing one as empty and tells it what is used. Where the application chose the folder and its commands run elsewhere, what looks through, copies or deletes many files is done there.
 /// </summary>
 /// <param name="temp">The temporary folder of the session.</param>
 /// <param name="name">The first part of a path in the folder as the AI writes it.</param>
@@ -44,7 +44,10 @@ internal sealed class SessionTempStore(ISessionTemp temp, string? name = null, F
 
     /// <inheritdoc />
     public Task Delete(string path, CancellationToken cancellation = default)
-        => Found(path).Delete(path, cancellation);
+    {
+        DiskStore disk = Found(path);
+        return Locate(path) is { } part && Directory.Exists(disk.Full(path)) ? part.Program.Delete(part.Path, cancellation) : disk.Delete(path, cancellation);
+    }
 
     /// <inheritdoc />
     public Task Move(string from, string to, CancellationToken cancellation = default)

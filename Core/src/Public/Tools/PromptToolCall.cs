@@ -15,6 +15,11 @@ public sealed record PromptToolCall
     /// </summary>
     public IProgress<string> Output { get; init; } = new SilentOutput();
 
+    /// <summary>
+    /// Gets what tells the identifier the provider's tool gave the call, which can arrive while the call runs.
+    /// </summary>
+    internal Func<string?>? CallId { get; init; }
+
     private sealed class SilentOutput : IProgress<string>
     {
         public void Report(string value)

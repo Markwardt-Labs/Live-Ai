@@ -21,6 +21,11 @@ internal sealed record PromptToolHandlers
     public required Func<string, bool, PromptHelper?, CancellationToken, Task<string>> Delegate { get; init; }
 
     /// <summary>
+    /// Gets what gives the helpers of the session as they are now, by which those the prompt was started with and that were taken out since are refused, or <see langword="null" /> to keep to all of them.
+    /// </summary>
+    public Func<IReadOnlyList<PromptHelper>>? Helpers { get; init; }
+
+    /// <summary>
     /// Gets the most bytes a download may have, at the moment of the download.
     /// </summary>
     public required Func<long> FileLimit { get; init; }

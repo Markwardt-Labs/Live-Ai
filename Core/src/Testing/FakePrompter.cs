@@ -162,7 +162,7 @@ public sealed class FakePrompter : IPrompter
     /// <summary>
     /// Gets or sets what <see cref="ListModels(PromptImageSetup, CancellationToken)" /> returns for each image service: nothing by default.
     /// </summary>
-    public Func<PromptImageSetup, IReadOnlyList<string>> ImageModels { get; set; } = _ => [];
+    public Func<PromptImageSetup, IReadOnlyList<PromptImageModel>> ImageModels { get; set; } = _ => [];
 
     /// <summary>
     /// Gets or sets what <see cref="Resolve" /> returns: by default the model asked for, or <c>Fake</c> and the capability, at the level asked for.
@@ -247,7 +247,16 @@ public sealed class FakePrompter : IPrompter
         {
             CheckOpen();
             OnCreate?.Invoke(session);
-            return await session.Ask(prompt, options?.Request, cancellation);
+            using IDisposable? watching = options?.Watcher is { } watcher ? session.Watch(watcher) : null;
+
+            try
+            {
+                return await session.Ask(prompt, options?.Request, cancellation);
+            }
+            finally
+            {
+                await session.Delivered(cancellation);
+            }
         }
         finally
         {
@@ -467,7 +476,7 @@ public sealed class FakePrompter : IPrompter
     }
 
     /// <inheritdoc />
-    public Task<IReadOnlyList<string>> ListModels(PromptImageSetup setup, CancellationToken cancellation = default)
+    public Task<IReadOnlyList<PromptImageModel>> ListModels(PromptImageSetup setup, CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(setup);
         cancellation.ThrowIfCancellationRequested();
@@ -514,7 +523,7 @@ public sealed class FakePrompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         cancellation.ThrowIfCancellationRequested();
-        IProviderDefinition definition = definitions.Create(setup, Environment);
+        IProviderDefinition definition = definitions.Create(AskingOnly(setup), Environment);
         definition.Check();
 
         if (Tools.Find(definition.Provider) is not { } path)
@@ -522,7 +531,12 @@ public sealed class FakePrompter : IPrompter
             return new PromptToolStatus { IsInstalled = false, Failure = new PromptFailure { Kind = PromptFailureKind.ToolMissing, Message = $"There is no program '{definition.Command}'.", IsRetryable = false } };
         }
 
-        PromptToolStatus status = new() { IsInstalled = true, Path = path, Version = Tools.Version };
+        PromptToolStatus status = new() { IsInstalled = true, Path = path, Version = Tools.Version, LowestVersion = Tools.LowestVersion };
+
+        if (Tools.Version is { } version && Tools.LowestVersion is { } lowest && version < lowest)
+        {
+            status = status with { Failure = new PromptFailure { Kind = PromptFailureKind.ToolMissing, Message = $"The tool is version {version}, and {lowest} or later is needed.", Code = "unsupported_version", IsRetryable = false } };
+        }
 
         if (definition.KeyWith(definition.Taken) is not null)
         {
@@ -543,7 +557,7 @@ public sealed class FakePrompter : IPrompter
     {
         ArgumentNullException.ThrowIfNull(setup);
         cancellation.ThrowIfCancellationRequested();
-        IProviderDefinition definition = definitions.Create(setup, Environment);
+        IProviderDefinition definition = definitions.Create(AskingOnly(setup), Environment);
         definition.Check();
         CheckAccount(definition);
         return Task.FromResult(definition.KeyWith(definition.Taken) is null ? Windows(setup) : []);
@@ -564,12 +578,19 @@ public sealed class FakePrompter : IPrompter
         await asks.Ended();
     }
 
+    // As the real one does: a question about the tool needs no model.
+    private PromptSetup AskingOnly(PromptSetup setup)
+        => setup is LocalSetup { Model: null, Models: null } local ? local with { Model = "none" } : setup;
+
     // The caller holds the lock.
     private PromptSessionInfo Describe(FakePromptSession session)
-        => new() { Id = session.Id, Provider = session.Provider, LastLoaded = loaded[session.Id], LastUsed = session.LastPrompted is { } prompted && prompted > loaded[session.Id] ? prompted : loaded[session.Id], WorkspacePath = session.WorkspacePath, Labels = session.Configuration.Labels };
+        => new() { Id = session.Id, Provider = session.Provider, LastLoaded = loaded[session.Id], LastUsed = session.LastPrompted is { } prompted && prompted > loaded[session.Id] ? prompted : loaded[session.Id], WorkspacePath = session.WorkspacePath, Labels = session.Configuration.Labels, Account = session.Setup.AccountFolder };
 
     private IPromptPlaces? Places(PromptSetup setup)
-        => places.Of(definitions.Create(setup, Environment), () => Environment.LocalPrompts);
+    {
+        IProviderDefinition definition = definitions.Create(setup, Environment);
+        return places.Of(definition, () => Environment.PromptsOn(definition.LocalServer));
+    }
 
     private void CheckOpen()
     {

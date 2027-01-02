@@ -25,6 +25,11 @@ public sealed class FakePromptTools : IPromptTools
     public Version? Version { get; set; }
 
     /// <summary>
+    /// Gets or sets the lowest version the tools are supported in, none by default, below which <see cref="Version" /> makes one too old.
+    /// </summary>
+    public Version? LowestVersion { get; set; }
+
+    /// <summary>
     /// Gets the tools that were installed, in order.
     /// </summary>
     public IReadOnlyList<PromptProvider> Installed => [.. installed];

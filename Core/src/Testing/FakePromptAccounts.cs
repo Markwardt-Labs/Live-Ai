@@ -99,11 +99,29 @@ public sealed class FakePromptAccounts : IPromptAccounts
     }
 
     /// <inheritdoc />
+    public Task Adopt(PromptSetup setup, CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        IProviderDefinition definition = Defined(setup);
+        definition.CheckChange(false);
+        definition.CheckOwnFolder();
+
+        if (!accounts.ContainsKey(Key(definition)))
+        {
+            throw new PromptException(PromptFailureKind.Authentication, "The account is not signed in to, so its folder is not taken over.", "missing_account");
+        }
+
+        made[Key(definition)] = default;
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
     public Task<bool> Forget(PromptSetup setup, CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
         IProviderDefinition definition = Defined(setup);
         definition.CheckChange(false);
+        definition.CheckOwnFolder();
         accounts.TryRemove(Key(definition), out _);
         return Task.FromResult(made.TryRemove(Key(definition), out _));
     }
@@ -121,7 +139,7 @@ public sealed class FakePromptAccounts : IPromptAccounts
         ArgumentNullException.ThrowIfNull(setup);
         IProviderDefinition definition = definitions.Create(setup, environment());
         definition.CheckAccount();
-        return definition.Provider == PromptProvider.Local ? throw new ArgumentException("Local models have no account.", nameof(setup)) : definition;
+        return definition.Provider == PromptProvider.Local ? throw new PromptException(PromptFailureKind.Unsupported, "Local models have no account.") : definition;
     }
 
     private (PromptProvider Provider, string? Folder) Key(IProviderDefinition definition)

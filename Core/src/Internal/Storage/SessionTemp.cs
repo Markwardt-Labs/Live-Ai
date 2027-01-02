@@ -3,7 +3,7 @@ namespace Markwardt.LiveAi;
 /// <summary>
 /// The temporary folder of a session, outside the workspace, where the AI and the commands it runs put data that is wanted only for a while. The top level files and folders in it that were not used for a while are removed, and all of them with the session. One the library makes is made again whenever it is found missing and is removed with the session; one the application chose is never made or removed, and has a file in it (<see cref="SessionTemp.MarkerName" />) while it is in use, which says that what is in it is the library's to remove.
 /// </summary>
-internal interface ISessionTemp : IDisposable
+internal interface ISessionTemp : IAsyncDisposable
 {
     /// <summary>
     /// Gets a value indicating whether the application chose the folder.
@@ -58,7 +58,8 @@ internal interface ISessionTemp : IDisposable
 /// <param name="workspace">Gives the full path of the workspace as it is now.</param>
 /// <param name="shared">The folder under which the folders of sessions are made when the data folder cannot take them, or <see langword="null" /> for <see cref="SharedFolder" />.</param>
 /// <param name="chosen">The folder the application chose, or <see langword="null" /> for the library's own.</param>
-internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, string? shared = null, string? chosen = null) : ISessionTemp
+/// <param name="program">Gives the program that removes folders where the commands run, or <see langword="null" /> when there is none. A folder the application chose can be a mount that shows a link there as what it leads to, so its folders are removed by that program, which sees the link.</param>
+internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, string? shared = null, string? chosen = null, Func<IFileProgram?>? program = null) : ISessionTemp
 {
     /// <summary>
     /// Gets the folder under the temporary folder of the system that takes the folders of sessions the data folder cannot take, one for each user of the machine.
@@ -160,6 +161,17 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
     private readonly IChosenFolderLocks locks = new ChosenFolderLocks(shared);
 
     private bool abandoned;
+
+    // The removals a sweep started where the commands run, one after another.
+    private Task removing = Task.CompletedTask;
+
+    // Gives up on removals that are still waited for long after the session was closed.
+    private readonly CancellationTokenSource ending = new();
+
+    /// <summary>
+    /// Gets how long the end of the session waits for folders to be removed where the commands run, after which what is left stays in the marked folder.
+    /// </summary>
+    internal TimeSpan ClearLimit { get; init; } = TimeSpan.FromMinutes(5);
 
     /// <inheritdoc />
     public bool IsChosen => given is not null;
@@ -263,8 +275,10 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
     }
 
     /// <inheritdoc />
-    public void Dispose()
+    public async ValueTask DisposeAsync()
     {
+        Task sweeping;
+
         lock (gate)
         {
             if (disposed)
@@ -273,22 +287,41 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
             }
 
             disposed = true;
+            sweeping = removing;
+        }
 
-            if (given is not null)
+        if (given is null)
+        {
+            Remove();
+            return;
+        }
+
+        ITimer giving = pool.Time.CreateTimer(_ => ending.Cancel(), null, ClearLimit, Timeout.InfiniteTimeSpan);
+
+        try
+        {
+            await sweeping;
+
+            if (!abandoned)
             {
-                if (!abandoned)
-                {
-                    Empty(given);
-                }
-                else if (claimed && IsBare(given))
-                {
-                    Unmark(given);
-                }
-
-                taken?.Dispose();
-                return;
+                await Empty(given);
             }
+            else if (claimed && IsBare(given))
+            {
+                Unmark(given);
+            }
+        }
+        finally
+        {
+            await giving.DisposeAsync();
+            taken?.Dispose();
+        }
+    }
 
+    private void Remove()
+    {
+        lock (gate)
+        {
             try
             {
                 if (primary is not null)
@@ -338,7 +371,7 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
     }
 
     // What is in the folder goes and the folder stays, since it can be a mount. A link is removed without what it leads to.
-    private void Empty(string path)
+    private async Task Empty(string path)
     {
         try
         {
@@ -348,12 +381,18 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
             }
 
             bool isEmptied = true;
+            IFileProgram? there = program?.Invoke();
+            List<string> folders = [];
 
             foreach (string item in Directory.EnumerateFileSystemEntries(path).Where(item => !IsKept(Path.GetFileName(item))).ToList())
             {
                 try
                 {
-                    if (IsFolder(item))
+                    if (IsFolder(item) && there is not null)
+                    {
+                        folders.Add(Path.GetFileName(item));
+                    }
+                    else if (IsFolder(item))
                     {
                         new DirectoryInfo(item).Remove();
                     }
@@ -369,6 +408,11 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
                 }
             }
 
+            if (there is not null && folders.Count > 0)
+            {
+                isEmptied &= await Clear(there, folders);
+            }
+
             // Last, so that a folder with something left in it is still taken again.
             if (isEmptied)
             {
@@ -379,6 +423,29 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
         {
             pool.Report($"The temporary folder '{path}' could not be emptied ({exception.Message}).");
         }
+    }
+
+    private async Task<bool> Clear(IFileProgram there, IReadOnlyList<string> names)
+    {
+        try
+        {
+            await there.Clear(names, ending.Token);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            // A starter of the application's can throw anything, which must not keep the session from closing.
+            pool.Report($"What was in the temporary folder of the session could not be removed ({exception.Message}).");
+            return false;
+        }
+    }
+
+    private async Task ClearAfter(Task before, IFileProgram there, IReadOnlyList<string> names)
+    {
+        await before;
+        // Not on the timer or whoever swept, which starting the program would keep waiting.
+        await Task.Yield();
+        await Clear(there, names);
     }
 
     // Says whether this made the mark. A link in its place is not written through.
@@ -556,7 +623,22 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
                 }
             }
 
-            foreach (DirectoryInfo unused in Settle(path, found, now, remove))
+            List<DirectoryInfo> taken = Settle(path, found, now, remove);
+
+            if (taken.Count > 0 && given is not null && program?.Invoke() is { } there)
+            {
+                lock (gate)
+                {
+                    if (!disposed)
+                    {
+                        removing = ClearAfter(removing, there, [.. taken.Select(folder => folder.Name)]);
+                    }
+                }
+
+                return;
+            }
+
+            foreach (DirectoryInfo unused in taken)
             {
                 try
                 {
@@ -630,8 +712,17 @@ internal sealed class SessionTemp(IStoragePool pool, Func<string> workspace, str
         {
             if (IsFolder(item))
             {
-                // Nothing beside a folder of the application's is the library's to write in.
-                unused.Add(given is null ? new DirectoryInfo(item).Detach(Path.Combine(Path.GetDirectoryName(path)!, StoragePool.RemovedName)) : new DirectoryInfo(item));
+                // Nothing beside a folder of the application's is the library's to write in, so there it gets another name, under the lock, and what is made under the old one meanwhile stays.
+                if (given is null)
+                {
+                    unused.Add(new DirectoryInfo(item).Detach(Path.Combine(Path.GetDirectoryName(path)!, StoragePool.RemovedName)));
+                }
+                else
+                {
+                    string aside = Path.Combine(path, $".liveai-removed-{Guid.NewGuid():N}");
+                    Directory.Move(item, aside);
+                    unused.Add(new DirectoryInfo(aside));
+                }
             }
             else
             {

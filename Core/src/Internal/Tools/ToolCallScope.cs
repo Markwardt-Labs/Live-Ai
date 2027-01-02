@@ -7,6 +7,13 @@ internal sealed class ToolCallScope
 {
     private static readonly AsyncLocal<ToolCallScope?> current = new();
 
+    private static readonly AsyncLocal<ToolOrigin?> origin = new();
+
+    /// <summary>
+    /// Gets which call and background task the code that asks was started by, or <see langword="null" /> outside of a call of a tool.
+    /// </summary>
+    public static ToolOrigin? Origin => origin.Value;
+
     /// <summary>
     /// Runs a tool.
     /// </summary>
@@ -14,11 +21,13 @@ internal sealed class ToolCallScope
     /// <param name="place">The place of the prompt the call belongs to, or <see langword="null" /> for one that needs none.</param>
     /// <param name="tool">The tool.</param>
     /// <param name="cancellation">The token of the call.</param>
+    /// <param name="call">Tells the identifier of the call, or <see langword="null" /> when nothing does.</param>
     /// <returns>The result of the tool.</returns>
-    public static async Task<TResult> Run<TResult>(IPromptPlace? place, Func<Task<TResult>> tool, CancellationToken cancellation = default)
+    public static async Task<TResult> Run<TResult>(IPromptPlace? place, Func<Task<TResult>> tool, Func<string?>? call, CancellationToken cancellation = default)
     {
-        ToolCallScope call = new(place);
-        current.Value = call;
+        origin.Value = new ToolOrigin(call, null);
+        ToolCallScope scope = new(place);
+        current.Value = scope;
 
         try
         {
@@ -26,7 +35,7 @@ internal sealed class ToolCallScope
         }
         finally
         {
-            await call.End(cancellation);
+            await scope.End(cancellation);
         }
     }
 
@@ -39,8 +48,12 @@ internal sealed class ToolCallScope
     /// <summary>
     /// Makes the code that asks no longer part of the call it was started by, as is work that goes on in the background.
     /// </summary>
-    public static void Leave()
-        => current.Value = null;
+    /// <param name="task">The identifier of the background task the work is.</param>
+    public static void Leave(string task)
+    {
+        current.Value = null;
+        origin.Value = new ToolOrigin(origin.Value?.Call, task);
+    }
 
     private ToolCallScope(IPromptPlace? place)
         => this.place = place;

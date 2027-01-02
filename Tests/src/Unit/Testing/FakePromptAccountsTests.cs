@@ -56,6 +56,16 @@ public sealed class FakePromptAccountsTests
     }
 
     [Fact]
+    public async Task LocalModels_HaveNoAccountAndNeedNoModelToBeAskedAbout()
+    {
+        IPrompter real = prompter;
+
+        Assert.True((await real.GetStatus(new LocalSetup())).IsInstalled);
+        Assert.Empty(await real.GetWindows(new LocalSetup()));
+        await PromptAssert.Fails(PromptFailureKind.Unsupported, () => real.Accounts.Get(new LocalSetup { Model = "m" }));
+    }
+
+    [Fact]
     public async Task Tools_AreThereUnlessTheTestSaysOtherwise()
     {
         prompter.Tools.Place(PromptProvider.Codex, null);

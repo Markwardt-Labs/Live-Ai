@@ -6,6 +6,12 @@ namespace Markwardt.LiveAi;
 public sealed record PromptToolCallEvent : PromptEvent
 {
     /// <summary>
+    /// Gets a value indicating whether the call is the AI answering a request that was mixed into its work (<see cref="PromptRequestMode.Mixed" />), and so is no part of the work itself.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsAnswer => Server == "liveai" && Name == "respond";
+
+    /// <summary>
     /// Gets the identifier that ties the call to its <see cref="PromptToolResultEvent" />.
     /// </summary>
     public required string Id { get; init; }

@@ -273,7 +273,7 @@ internal sealed record PromptSessionLink
     /// </summary>
     /// <returns>The description.</returns>
     public PromptSessionInfo ToInfo()
-        => new() { Id = Id.ToString("N"), Provider = Provider, LastLoaded = LastLoaded, LastUsed = LastPrompted > LastLoaded ? LastPrompted.Value : LastLoaded, WorkspacePath = WorkingFolder, Labels = Labels };
+        => new() { Id = Id.ToString("N"), Provider = Provider, Account = Setup?.AccountFolder, LastLoaded = LastLoaded, LastUsed = LastPrompted > LastLoaded ? LastPrompted.Value : LastLoaded, WorkspacePath = WorkingFolder, Labels = Labels };
 
     /// <summary>
     /// Gives all that a caller can know of the stored session.

@@ -7,9 +7,17 @@ What an application has to change for a new major version. Nothing old is kept b
 - **Capability of an image request:** `PromptImageRequest.Capability` is a `PromptImageCapability?`, `Fast` or `Strong`, not a `PromptCapability?`. Use `Fast` where you had `Fast` or `Balanced`, and `Strong` where you had `Strong` or `Max`. Without one a generator now uses the fast model.
 - **Stable Diffusion models:** `LocalImageSetup.Models` is a `PromptImageModels`, with `Fast` and `Strong` in place of four names. In JSON, `models` has `fast` and `strong`; drop `balanced` and `max`.
 - **OpenAI models:** `Fast` is the newest Flare model, not the discontinued mini one. `OpenAiImageSetup` can name `Models` and a `BaseUrl`.
-- **Own implementations of the interfaces:** `IPromptSessionConfiguration.IsImageEditingAllowed` and `IPromptSessionTransientConfiguration.ImageGeneration` are new.
+- **Image model list:** `prompter.ListModels(imageSetup)` gives `PromptImageModel`s in place of names; the name is their `Id`. `FakePrompter.ImageModels` gives them too.
+- **Own implementations of the interfaces:** `IPromptSessionConfiguration.IsImageEditingAllowed`, `IPromptSessionTransientConfiguration.ImageGeneration`, `IPromptSession.Delivered` and `IPromptAccounts.Adopt` are new.
+- **Removed helpers:** one taken out of `Configuration.Helpers` while a prompt runs is refused at once, where that prompt could still use it.
+- **Forgetting an account:** `Forget` refuses, with an `ArgumentException`, a folder that holds your home folder or the machine's sign-in, also through links anywhere in its path.
+- **An image model that is gone** fails as `Configuration` with the code `missing_model`, not as `InvalidRequest`, where the service says so.
+- **Deleting an OpenCode session** succeeds when its conversation is gone already, or the tool is; the conversation is then left behind and that is logged.
 - **Own image generators:** they keep working without editing. To be offered images, report `PromptImageFeatures.Editing` and read `PromptImageRequest.Images`.
 - **Events:** helpers are now reported with `PromptHelperEvent`. A `switch` over the events gets a case it did not have.
+- **File program:** with a `FileToolCommand`, folders are deleted by it too, so that a link on a mount that follows links is not gone into. A program of 3.0 does not fit and has to be replaced.
+- **Local server commands:** one that ends before its server listens is no longer a failure at once; the server is still waited for five seconds.
+- **Fakes:** `FakePrompter.Accounts` refuses local models with a `PromptException` (`Unsupported`), as the real one does, not with an `ArgumentException`. A mixed request also reports `PromptToolCallEvent` and `PromptToolResultEvent` of `respond`.
 
 ## From 2.2 or 2.3 to 3.0
 

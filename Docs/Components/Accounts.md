@@ -14,7 +14,7 @@ Copilot normally stores tokens in the system's keychain, which all its folders s
 
 ## Whose sign-in
 
-A setup without an account, or with one of the folders the machine's sign-in can be in (that of the environment, of the tool's variable and the usual one, with links followed), is for the machine's own sign-in, which only changes with `allowMachine`. A sign-in marks an empty folder it makes with `.liveai-account`, and `Forget` deletes nothing without that mark. No other call makes the folder, since the tools would leave files in it.
+A setup without an account, or with one of the folders the machine's sign-in can be in (that of the environment, of the tool's variable and the usual one, with links followed), is for the machine's own sign-in, which only changes with `allowMachine`. A sign-in marks an empty folder it makes with `.liveai-account`, and `Forget` deletes nothing without that mark. `Adopt` puts the mark on a folder of the application's choosing, only when the tool says that it holds a sign-in, so that a mistaken path is not taken over (a Copilot folder without its file is not even looked into, as reading it makes things there). `Adopt` and `Forget` refuse the machine's folders, the home folder and any folder that holds one of them, with links followed at every step of the path. No other call makes the folder, since the tools would leave files in it.
 
 ## Connectors
 

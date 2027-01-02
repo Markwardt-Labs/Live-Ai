@@ -44,11 +44,31 @@ internal sealed class PromptAccounts(Func<PromptEnvironment> environment, TimePr
     }
 
     /// <inheritdoc />
+    public async Task Adopt(PromptSetup setup, CancellationToken cancellation = default)
+    {
+        IProviderDefinition definition = Defined(setup);
+        IProviderAccount account = Open(definition);
+        definition.CheckChange(false);
+        definition.CheckOwnFolder();
+
+        // Reading an account of GitHub Copilot makes things in its folder, so one without its file is not looked into.
+        bool isEmpty = definition.Provider == PromptProvider.Copilot && !File.Exists(Path.Combine(definition.Account!, "config.json"));
+
+        if (isEmpty || definition.MissingAccount() is not null || await account.Read(cancellation) is null)
+        {
+            throw new PromptException(PromptFailureKind.Authentication, "The account is not signed in to, so its folder is not taken over.", "missing_account");
+        }
+
+        new AccountFolder(definition.Account!).Adopt();
+    }
+
+    /// <inheritdoc />
     public async Task<bool> Forget(PromptSetup setup, CancellationToken cancellation = default)
     {
         IProviderDefinition definition = Defined(setup);
         IProviderAccount account = Open(definition);
         definition.CheckChange(false);
+        definition.CheckOwnFolder();
         IAccountFolder folder = new AccountFolder(definition.Account!);
 
         if (!folder.Check())
